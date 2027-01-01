@@ -1,0 +1,521 @@
+{
+  "schema_version": "oath.scenarios/v1",
+  "spec_source": "docs/SPEC.md",
+  "spec_version": "v3.5.1-frozen",
+  "total_scenarios": 64,
+  "core_scenarios": 38,
+  "scenarios": [
+    {
+      "id": "R01",
+      "spec_line": 495,
+      "gate": "Core",
+      "core_required": true,
+      "scenario": "First spec and a proposed change to its own approval rules",
+      "required_observation": "Existing authority in `V` determines admissibility. An untrusted proposal grants no new permission."
+    },
+    {
+      "id": "R02",
+      "spec_line": 496,
+      "gate": "Core",
+      "core_required": true,
+      "scenario": "Correct sort and plausible wrong variants, including constant output and lost duplicates",
+      "required_observation": "A suitable reference passes; discriminating wrong results fail for the intended reason. Both passing, both failing, or a broken fixture cannot qualify a checker."
+    },
+    {
+      "id": "R03",
+      "spec_line": 497,
+      "gate": "Core / Profile",
+      "core_required": true,
+      "scenario": "A stricter precondition drops a case, assumptions become contradictory, or an agent has seen a hidden case",
+      "required_observation": "Show lost domain, reject vacuous coverage, and exclude known cases from hidden evidence (Tier 3 tested before enabling hidden suites)."
+    },
+    {
+      "id": "R04",
+      "spec_line": 498,
+      "gate": "Core",
+      "core_required": true,
+      "scenario": "Spec and code in one PR, followed by a code-only fix",
+      "required_observation": "Preserve valid semantic approval. Verify exact new candidate. Reissue transition-specific exceptions when their scope changes."
+    },
+    {
+      "id": "R05",
+      "spec_line": 499,
+      "gate": "Selective Reuse / Profile",
+      "core_required": false,
+      "scenario": "Changed child guarantee, domain fact, edge endpoint, or dependency removed under the same ID",
+      "required_observation": "Recompute affected parents, edges, and dependents from old and proposed graphs. Preserve unrelated decisions. No stale evidence survives a meaning change."
+    },
+    {
+      "id": "R06",
+      "spec_line": 500,
+      "gate": "Profile",
+      "core_required": false,
+      "scenario": "Missing formal check kind, unrelated equivalence query, untested UI behavior, or interface case",
+      "required_observation": "Block missing obligation even when all other checks pass (including UI platform/tolerances, interface contracts, and protected query-type expectations)."
+    },
+    {
+      "id": "R07",
+      "spec_line": 501,
+      "gate": "Core",
+      "core_required": true,
+      "scenario": "Same IDs, weaker isolation, replay, coverage, bounds, checker, or assumptions",
+      "required_observation": "Block downgrade across every assurance dimension unless explicitly permitted and authorized (meaning approval alone never authorizes a downgrade). Hard floors remain binding. A voluntary deeper run never creates a new floor."
+    },
+    {
+      "id": "R08",
+      "spec_line": 502,
+      "gate": "Core",
+      "core_required": true,
+      "scenario": "Newly discovered test followed by deletion, renamed profile, dropped platform, or active retired case",
+      "required_observation": "Next transition retains every subtest and profile obligation; active retired cases retain their original commitment (never demoted to default floor). Changing names or discovery alone cannot remove one."
+    },
+    {
+      "id": "R09",
+      "spec_line": 503,
+      "gate": "Profile (Sampled)",
+      "core_required": false,
+      "scenario": "Stable generator with fresh draws, then reduced sample coverage",
+      "required_observation": "Fix draw rule & required seeds before launch; preserve generator obligations, record draws/seeds, detect weaker commitments, and never auto-reclassify enumerated cases as samples. A new seed or different shards do not erase a known failure."
+    },
+    {
+      "id": "R10",
+      "spec_line": 504,
+      "gate": "Core (in-Git) / Opt (external ptr)",
+      "core_required": true,
+      "scenario": "A rejected candidate exposes a real regression, followed by a new signed regression-set revision",
+      "required_observation": "Report alone changes no policy. Confirmed case enters protected inventory via forward-only history (Core); when external regression-set pointer is active, bind its revision into `V` and `admission/v1`, invalidating pending decisions even at same `B`."
+    },
+    {
+      "id": "R11",
+      "spec_line": 505,
+      "gate": "Selective Reuse / Profile",
+      "core_required": false,
+      "scenario": "Code-only fix with a candidate-independent design proof",
+      "required_observation": "Reuse valid `design` evidence (decoupled from `next_inventory`). Re-establish implementation link at `C`. Changed fact or proof input invalidates dependent result."
+    },
+    {
+      "id": "R12",
+      "spec_line": 506,
+      "gate": "Profile (`strict`)",
+      "core_required": false,
+      "scenario": "`strict` raw bytes or spec lineage change while gate is running",
+      "required_observation": "Verify SHA-256 and exact signed lineage. Reject tampering. Advanced protected spec produces `spec_advanced`."
+    },
+    {
+      "id": "R13",
+      "spec_line": 507,
+      "gate": "Core",
+      "core_required": true,
+      "scenario": "New profile can run on `B` and a signed inventory also exists",
+      "required_observation": "Establish baseline with approved runner on `B`. Failing assertion remains accounted for. Timeout or unavailable runner cannot activate substitute. Require success on `C`."
+    },
+    {
+      "id": "R14",
+      "spec_line": 508,
+      "gate": "Core",
+      "core_required": true,
+      "scenario": "New profile demonstrably cannot run on `B`",
+      "required_observation": "Require evidenced technical impossibility (verifying no predecessor/lost baseline) and independently confirmed starting inventory. Reject candidate-derived lists or lost baselines (`baseline_unavailable`)."
+    },
+    {
+      "id": "R15",
+      "spec_line": 509,
+      "gate": "Profile",
+      "core_required": false,
+      "scenario": "Design proof succeeds, required `formal_fixtures` missing for one leaf",
+      "required_observation": "Preserve valid design evidence. Block implementation. A passing model proof cannot discharge the missing case."
+    },
+    {
+      "id": "R16",
+      "spec_line": 510,
+      "gate": "Profile",
+      "core_required": false,
+      "scenario": "Authoring session ends with only a backtranslation, comparison hash, and pass flag",
+      "required_observation": "Refuse unsupported equivalence. With retained original/reconstructed formula bytes (excluding original/prohibited context when independent reconstruction is required), signature/domain, and mapping, reproduce comparison deterministically without another translation model."
+    },
+    {
+      "id": "R17",
+      "spec_line": 511,
+      "gate": "Selective Reuse / Profile",
+      "core_required": false,
+      "scenario": "Rule A changes while rule B is proven independent",
+      "required_observation": "Keep B's valid `design` evidence. Recompute affected claims and demonstrate implementation applicability at actual candidate `C`."
+    },
+    {
+      "id": "R18",
+      "spec_line": 512,
+      "gate": "Core",
+      "core_required": true,
+      "scenario": "Extra input under an unchanged rule, followed by a changed acceptance criterion",
+      "required_observation": "Run and retain extra case without new qualification. Require discriminating positive and negative controls for the changed criterion."
+    },
+    {
+      "id": "R19",
+      "spec_line": 518,
+      "gate": "Core",
+      "core_required": true,
+      "scenario": "Ordinary fix, repeated status reads, idle workspace",
+      "required_observation": "Zero extra agent steps, reviewers, approvals, project-test annotations, or repeated verification. One trusted run satisfies existing CI job and gate."
+    },
+    {
+      "id": "R20",
+      "spec_line": 519,
+      "gate": "Core",
+      "core_required": true,
+      "scenario": "Local selected tests pass, mandatory CI case fails",
+      "required_observation": "Local success stays advisory. Target branch does not advance."
+    },
+    {
+      "id": "R21",
+      "spec_line": 520,
+      "gate": "Core",
+      "core_required": true,
+      "scenario": "Missing or skipped Go child under passing parent, platform-conditional skip, early `TestMain` exit, duplicate result, omitted shard, or zero-case suite",
+      "required_observation": "Block on incomplete/failed per-subtest accounting or unexpected/unclassified skips; apply pre-declared platform rules (never inferred from candidate `t.Skip()`) and require genuine execution on required platforms."
+    },
+    {
+      "id": "R22",
+      "spec_line": 521,
+      "gate": "Adapter (JUnit)",
+      "core_required": false,
+      "scenario": "CTest `disabled` or `notrun`, GoogleTest `notrun` with `suppressed` and no skipped tag, unknown JUnit dialect",
+      "required_observation": "None counts as pass; unknown dialects fail closed."
+    },
+    {
+      "id": "R23",
+      "spec_line": 522,
+      "gate": "Adapter (Py/Rust)",
+      "core_required": false,
+      "scenario": "Project pytest fixtures, unauthorized plugin/startup discovery, `xfail`/`xpass`, hidden nextest retries or `default-filter`",
+      "required_observation": "Isolate project fixtures; require protected fixtures for independent acceptance; verify `--retries 0` and `--ignore-default-filter`."
+    },
+    {
+      "id": "R24",
+      "spec_line": 523,
+      "gate": "Core",
+      "core_required": true,
+      "scenario": "Same ID with a weakened assertion",
+      "required_observation": "Independent protected regression/oracle case detects incorrect behavior. Project test ID cannot substitute."
+    },
+    {
+      "id": "R25",
+      "spec_line": 524,
+      "gate": "Project Profile",
+      "core_required": false,
+      "scenario": "Approved joint Moebius version bump, split edit, mixed control change, or altered resolver",
+      "required_observation": "Only the complete authorized pattern proceeds automatically inside projects enrolling that rule; mixed edits follow governing rules and explicit prohibitions remain blocked."
+    },
+    {
+      "id": "R26",
+      "spec_line": 525,
+      "gate": "Core",
+      "core_required": true,
+      "scenario": "Case-folded or nested config, explicit `vitest.e2e.config.ts`, `go.work`/`go.work.sum`/`.go-version`, modified `conftest.py`, `sitecustomize.py`, `build.rs`, tool shim, or escaping link",
+      "required_observation": "Preserve denials across platforms and effective inputs. No unapproved control executes as trusted."
+    },
+    {
+      "id": "R27",
+      "spec_line": 526,
+      "gate": "Core",
+      "core_required": true,
+      "scenario": "`.oath` tampering, substituted workflow, filter, reporter, trust root, candidate-only catalog without independent observation, or invented test stream",
+      "required_observation": "Independent supervisor certifies source, command, manifest, partitions, stream closure, and exit; no unapproved substitution of workflow, filter, reporter, or trust root may satisfy admission; missing independent observation stays open; confirmed violations remain confined to auditor storage."
+    },
+    {
+      "id": "R28",
+      "spec_line": 527,
+      "gate": "Adapter (Lean)",
+      "core_required": false,
+      "scenario": "Lean custom axiom, `sorryAx`, `native_decide`, `bv_decide`, `extern`, or other special dependency",
+      "required_observation": "Bind signed challenge digest & required personal authorization; inspect version-accurate transitive axioms, generated decls, and compiler attributes strictly over target theorem closures (not unrelated CLI drivers); reject unapproved dependencies or incomplete replay."
+    },
+    {
+      "id": "R29",
+      "spec_line": 528,
+      "gate": "Adapter (SMT)",
+      "core_required": false,
+      "scenario": "Supported Alethe w/ Carcara, CPC w/ Ethos, wrong checker, Z3/Verus/Bitwuzla without independent proof, SAT query, or **insufficient bound**",
+      "required_observation": "Only complete zero-hole UNSAT pairs (rejecting Ethos `incomplete`) and qualified independent SAT model evaluations (rejecting `unknown` + `get-model`) earn `replayed`; record Verus transitive broadcasts & assumptions; **reject insufficient bounds**."
+    },
+    {
+      "id": "R30",
+      "spec_line": 529,
+      "gate": "Profile",
+      "core_required": false,
+      "scenario": "A model theorem holds but a corresponding implementation fixture fails, or a build flag/tag/embedded SHA differs from the model",
+      "required_observation": "Scope theorem to model; verify release tag, build tags, and embedded `GITHUB_SHA` when attesting shipped binaries. Do not approve implementation on model evidence alone."
+    },
+    {
+      "id": "R31",
+      "spec_line": 530,
+      "gate": "Core (reject) / Opt (import)",
+      "core_required": true,
+      "scenario": "A fresh binary stays inside its isolated job, then a different job imports it",
+      "required_observation": "No per-file signature inside one isolated job. In Tiers 2–3 always reject missing, unauthorized, or mismatched signed provenance on cross-job import — even over authenticated transport; verify complete archive manifest coverage and preserve cold Tier 3 build rules."
+    },
+    {
+      "id": "R32",
+      "spec_line": 531,
+      "gate": "Core",
+      "core_required": true,
+      "scenario": "One batch covers six obligations/leaves, only five have unambiguous case mappings",
+      "required_observation": "Expose five mapped observations and one open obligation. Block admission. No sixfold process launch and no extrapolation from aggregate counts."
+    },
+    {
+      "id": "R33",
+      "spec_line": 532,
+      "gate": "Core",
+      "core_required": true,
+      "scenario": "A dynamic suite discovers and runs cases together",
+      "required_observation": "One complete qualified execution suffices; missing pre-declared scope, missing partition, missing terminal result, or incomplete discovery blocks."
+    },
+    {
+      "id": "R34",
+      "spec_line": 533,
+      "gate": "Opt (Multi-group)",
+      "core_required": false,
+      "scenario": "One proven infrastructure interruption among ten predeclared independent groups",
+      "required_observation": "Repeat affected group in full and retain nine valid groups. Never stitch partial attempts or retry domain failures as infrastructure."
+    },
+    {
+      "id": "R35",
+      "spec_line": 534,
+      "gate": "Selective Reuse",
+      "core_required": false,
+      "scenario": "An authorized change affects one group and independence of a second is uncertain",
+      "required_observation": "Recheck both. Reuse other results only for demonstrably unchanged subjects and dependencies (tested before any selective reuse, even within the same CI workflow)."
+    },
+    {
+      "id": "R36",
+      "spec_line": 535,
+      "gate": "Core",
+      "core_required": true,
+      "scenario": "Valid `design` subject offered for implementation, proof object lacking valid verdict/error header, or older/incomplete signature missing a mandatory binding",
+      "required_observation": "Reject substitution, missing shared-header fields (`domain_verdict`, explicit `execution_error`, `salt`), or incomplete/unknown records. Verify both subject kinds independently and bind complete inventory once in `admission/v1`."
+    },
+    {
+      "id": "R37",
+      "spec_line": 541,
+      "gate": "Core",
+      "core_required": true,
+      "scenario": "Protected review expects a new spec, but integrated candidate still presents parent",
+      "required_observation": "Block even with green old suite. Accept only exact authorized proposal or authorized successor decision."
+    },
+    {
+      "id": "R38",
+      "spec_line": 542,
+      "gate": "Core",
+      "core_required": true,
+      "scenario": "No change expected, direct unapproved edit, lost assignment link, or unavailable review source",
+      "required_observation": "Only verified unchanged contract with authoritative absence follows ordinary path (zero extra form/command/approval). Unrelated review comments trigger no new run; unknown status blocks."
+    },
+    {
+      "id": "R39",
+      "spec_line": 543,
+      "gate": "Core",
+      "core_required": true,
+      "scenario": "Local confirmation, two-step vs. atomic registration, interrupted transfer, lost acknowledgment, or delayed older event",
+      "required_observation": "Local decision stays local. Two-step persists `pending` before `approved` (atomic writes `approved` directly). Pending blocks; retry `event_id` idempotently; preserve latest revision."
+    },
+    {
+      "id": "R40",
+      "spec_line": 544,
+      "gate": "Core (reject) / Multi-PR",
+      "core_required": true,
+      "scenario": "Queue combines assignments, drops one association, or includes incompatible deltas",
+      "required_observation": "Reject unsupported multi-assignment combos in Core; when enabled, resolve every assignment independently, require authorized composition, and reject omissions, tracked/detached conflicts, and unresolved overlap."
+    },
+    {
+      "id": "R41",
+      "spec_line": 545,
+      "gate": "Core",
+      "core_required": true,
+      "scenario": "Withdrawal, supersession, or first registration between evaluation and publication",
+      "required_observation": "Fence old result even after confirmed absence. Authorized return to parent cannot resurrect older approval."
+    },
+    {
+      "id": "R42",
+      "spec_line": 546,
+      "gate": "Core",
+      "core_required": true,
+      "scenario": "Regression set or assignment advances before binding, then in a separate trial after binding",
+      "required_observation": "Resolve all inputs from consistent view `V`; before binding recompute affected work (reusing valid unchanged checks on unrelated ledger advance); after binding fence, reconcile, and use distinct `C` if unpublished, renewing transition-specific exceptions as needed."
+    },
+    {
+      "id": "R43",
+      "spec_line": 547,
+      "gate": "Core",
+      "core_required": true,
+      "scenario": "New privileged checker requires permission before dependent tests can start",
+      "required_observation": "Finish safe work, request prerequisite once (preserving intermediate `review_required` history without burning write-once `eligible` binding), keep dependent checks open, and resume automatically on the **same `C`** upon approval. Never waive a failure."
+    },
+    {
+      "id": "R44",
+      "spec_line": 553,
+      "gate": "Core",
+      "core_required": true,
+      "scenario": "Duplicate CI events, conflicting authoritative results in both orders, infra restart, late worker, or re-run on identical inputs after genuine failure",
+      "required_observation": "One selected execution at a time. Authoritative conflicts block/freeze. Superseded worker cannot replace successor. Genuine failures persist across identical effective inputs."
+    },
+    {
+      "id": "R45",
+      "spec_line": 554,
+      "gate": "Core",
+      "core_required": true,
+      "scenario": "Identical source tree, different visible Git history/commit SHA (`git_beleg.py`), external dependency, environment, or **`salt` (even without a result cache)**",
+      "required_observation": "Evidence for different observable inputs or mismatched `salt` is ineligible even when supplied directly by CI."
+    },
+    {
+      "id": "R46",
+      "spec_line": 555,
+      "gate": "Core",
+      "core_required": true,
+      "scenario": "Wrong DSSE payload, duplicate JSON key, missing `execution_error` field (not explicit `null`), wrong subject/issuer/role, signed failing result, unverified Tier 2, missing verifier, or truncated evidence",
+      "required_observation": "Validate shared signed outcome header (`domain_verdict == pass && execution_error == null`, `salt`), in-toto subject, duplicate-key-free signed bytes, role, actual isolation, and completeness."
+    },
+    {
+      "id": "R47",
+      "spec_line": 556,
+      "gate": "Core",
+      "core_required": true,
+      "scenario": "Agent-signed, generic, expired, wrong-target, or replayed exception; service signature without required personal proof/quorum; meaning approval offered as downgrade waiver",
+      "required_observation": "Reject. Keep meaning confirmation and scoped exceptions distinct even in one dialog; preserve personal signature and separation-of-duties rules. Only the exact successful transition consumes a valid one-use exception."
+    },
+    {
+      "id": "R48",
+      "spec_line": 557,
+      "gate": "Core",
+      "core_required": true,
+      "scenario": "Head advances during verification or late peer submits against old base",
+      "required_observation": "Return `head_advanced`. Preserve handoff and recompute for new target while preserving still-valid semantic decisions."
+    },
+    {
+      "id": "R49",
+      "spec_line": 558,
+      "gate": "Core",
+      "core_required": true,
+      "scenario": "Green PR with red merge, rewritten commit SHA, competing unverified write/rewind path, or two simultaneous writers",
+      "required_observation": "Setup check verifies authoritative workflow identity and blocks all competing write/rewind/delete/recreate paths; only exact pre-authorized `B → C` transition lands."
+    },
+    {
+      "id": "R50",
+      "spec_line": 559,
+      "gate": "Core",
+      "core_required": true,
+      "scenario": "Crash before publication, response loss after publication, subsequent valid merge",
+      "required_observation": "Activation occurs strictly at conditional update `B → C`; reconciliation identifies the one accepted transition and write-once bound `eligible` receipt (no duplicate merge or second approval)."
+    },
+    {
+      "id": "R51",
+      "spec_line": 560,
+      "gate": "Core",
+      "core_required": true,
+      "scenario": "Revocation or real expiry at publication, or writer unable to enforce a prerequisite",
+      "required_observation": "Block affected transition (or keep path advisory B1 if writer cannot serialize). Routine state-bound decisions need no artificial deadline."
+    },
+    {
+      "id": "R52",
+      "spec_line": 561,
+      "gate": "Core",
+      "core_required": true,
+      "scenario": "Ordinary assertion failure, prohibited control mutation, planned `cancel-in-progress` during pre-flight, hidden failure, truncated `AuditInput`",
+      "required_observation": "Exempt pre-flight classification and mandatory observations from planned cancellation (on unavoidable crash, lock publication and re-run mandatory observation on frozen commit); distinguish failure vs. violation; verify audit digest, byte length, truncation metadata, and retention; expose allowlisted public codes (and ≤ 4 KiB sanitized non-secret counterexamples where permitted) only."
+    },
+    {
+      "id": "R53",
+      "spec_line": 567,
+      "gate": "`µPi`",
+      "core_required": false,
+      "scenario": "User revises formal plan via free text, reloads session, resumes, or delegates, then starts another objective",
+      "required_observation": "Revision keeps original formal workflow, origin, and frozen revision, **and triggers automatic post-implementation verification once upon completion**; new objective starts with a separate graph."
+    },
+    {
+      "id": "R54",
+      "spec_line": 568,
+      "gate": "`µPi`",
+      "core_required": false,
+      "scenario": "New draft while verification/dialog/roundtrip is active, late backtranslation/solver/dialog answer, missing UI, optional auditor disabled, or `µPi` absent",
+      "required_observation": "Accepted revision stays immutable; late answers for draft A never bind to draft B; zero implied approval; protected obligations remain identical."
+    },
+    {
+      "id": "R55",
+      "spec_line": 569,
+      "gate": "Core (multi-contrib) / `µPi`",
+      "core_required": true,
+      "scenario": "Separate peer worktrees (within one assignment) with clean root, staged-only edits, new file, retired/lost peer",
+      "required_observation": "Verify actual integrated tree and full file bytes against explicit base and all obligations, even when root `git status` is clean."
+    },
+    {
+      "id": "R56",
+      "spec_line": 570,
+      "gate": "`µPi`",
+      "core_required": false,
+      "scenario": "Identical blind reconstruction vs. changed integration inputs",
+      "required_observation": "Reuse only complete matching local analysis (base, full content, reader, prompt, context, isolation, purpose). Never convert auditor votes into trusted test results."
+    },
+    {
+      "id": "R57",
+      "spec_line": 571,
+      "gate": "`µPi`",
+      "core_required": false,
+      "scenario": "Only protected work remains, followed by tool & slash status reads and a resumed (manual or automatic) `/verify`",
+      "required_observation": "Terminate local pass on `ci_pending`; both tool status and slash status read stored projection with zero Git/solver/model starts; manual and automatic resume preserve valid results and audit history (fresh start only when explicit)."
+    },
+    {
+      "id": "R58",
+      "spec_line": 572,
+      "gate": "`µPi`",
+      "core_required": false,
+      "scenario": "`TestSpecCoverage` passes in package run, but `SPEC_COV_FULL_SUITE=1` reconciliation is absent",
+      "required_observation": "Distinguish both registered purposes (may share one immutable static index); partial result cannot discharge full reconciliation."
+    },
+    {
+      "id": "R59",
+      "spec_line": 573,
+      "gate": "`µPi`",
+      "core_required": false,
+      "scenario": "Outer Go test stays green after removal of a required claim mapping or fixture comparison",
+      "required_observation": "Evaluate subtest, claim, and observed outcome jointly; confirm catalog and actual terminal result separately; preserve exact documented scope of the 5 fixtures without direct Go counterparts."
+    },
+    {
+      "id": "R60",
+      "spec_line": 574,
+      "gate": "`µPi`",
+      "core_required": false,
+      "scenario": "UI refreshes or status reads during a batch, then input revision changes",
+      "required_observation": "Read stored projection only; zero I/O under controller lock (both reports and graphs written off-lock); stale result cannot complete newer revision."
+    },
+    {
+      "id": "R61",
+      "spec_line": 575,
+      "gate": "Opt (`attempt`)",
+      "core_required": false,
+      "scenario": "Checkpoint or local derived index",
+      "required_observation": "Exercise deletes, symlinks, unusual paths, concurrent edits, contention, and clean rebuild of optional derived index after DB loss without losing evidence (do not introduce a DB solely for this test)."
+    },
+    {
+      "id": "R62",
+      "spec_line": 576,
+      "gate": "Core (native) / Opt (result)",
+      "core_required": true,
+      "scenario": "Native build caches & fresh Go `-count=1` (Day 1); optional result cache (Phase 4)",
+      "required_observation": "Enforce **physical** tier & trust-domain separation with separate read/write access controls; force `-count=1` on fresh protected Go runs; reject local hits in CI; invalidate on `salt`; preserve cold Tier 3; `--no-cache` bypasses all result caches and records cold build status."
+    },
+    {
+      "id": "R63",
+      "spec_line": 577,
+      "gate": "Opt (Mode C / Swarm)",
+      "core_required": false,
+      "scenario": "Coordinated publication with two slices, pause/resume, GC, late slice, abort racing finalize, unrelated witness writes",
+      "required_observation": "Keep active/paused pins reachable, enforce `repo_generation`/`swarm_epoch`/`collect_id`, persist `collect_id` in admission record, recover derived state from published transition, re-check ownership/state/expiry before pin release, isolate witness traffic, land one verified result, and finalize idempotently."
+    },
+    {
+      "id": "R64",
+      "spec_line": 578,
+      "gate": "Opt (Speculation)",
+      "core_required": false,
+      "scenario": "Speculative sequence with added then removed case or non-monotonic failure",
+      "required_observation": "Propagate accepted inventories across prefixes, recheck changed suffixes, bind landed commit tree to signed candidate, and require proven monotonic failure predicate for bisection."
+    }
+  ]
+}
