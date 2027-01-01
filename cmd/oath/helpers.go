@@ -14,15 +14,22 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"path"
 	"path/filepath"
 	"runtime"
 	"sort"
 	"strings"
 
 	"github.com/Code000-211/oath/internal/gitplumb"
+	"github.com/Code000-211/oath/internal/policy"
 	"github.com/Code000-211/oath/internal/receipt"
 	"github.com/Code000-211/oath/pkg/oath"
 )
+
+// allowedAdmissionRoles is the strict publisher/gate role allowlist for DSSE-signed
+// AdmissionReceipt envelopes accepted by `oath publish` (P0-11).
+// Never includes "agent" or "untrusted".
+var allowedAdmissionRoles = []string{"publisher", "ci-gate", "gate", "admin", "maintainer"}
 
 const (
 	defaultTargetRef   = "refs/heads/main"
@@ -136,9 +143,139 @@ func writeFileAtomic(path string, data []byte, perm os.FileMode) error {
 }
 
 func computeViewDigest(v oath.AuthoritativeView) string {
-	raw := strings.Join([]string{v.Mode, v.BaseCommit, v.LedgerCommit, v.RegressionSetRevision}, "|")
-	sum := sha256.Sum256([]byte(raw))
-	return hex.EncodeToString(sum[:])
+	d, err := policy.ComputeAuthoritativeViewDigest(v)
+	if err != nil {
+		return ""
+	}
+	return d
+}
+
+// isAllowedPackageArg enforces module-relative package arguments for `oath attest`
+// (P0-10): allows ".", "./...", "./<clean-subpath>", or "./<clean-subpath>/...".
+// Rejects leading '-', stdlib/external package names (e.g. "errors", "fmt"),
+// absolute paths, parent traversal (".."), backslashes, NUL bytes, and empty/dot segments.
+func isAllowedPackageArg(pkg string) error {
+	if pkg == "" {
+		return oath.NewGateError(oath.StatusPolicyViolation, oath.ReasonPolicyViolation,
+			"package argument must not be empty", false, nil)
+	}
+	if strings.HasPrefix(pkg, "-") {
+		return oath.NewGateError(oath.StatusPolicyViolation, oath.ReasonPolicyViolation,
+			fmt.Sprintf("package argument %q must not start with '-'", pkg), false, nil)
+	}
+	if strings.ContainsAny(pkg, "\\\x00\t\n\r ") {
+		return oath.NewGateError(oath.StatusPolicyViolation, oath.ReasonPolicyViolation,
+			fmt.Sprintf("package argument %q contains disallowed characters", pkg), false, nil)
+	}
+	if pkg == "." || pkg == "./..." {
+		return nil
+	}
+	if !strings.HasPrefix(pkg, "./") {
+		return oath.NewGateError(oath.StatusPolicyViolation, oath.ReasonPolicyViolation,
+			fmt.Sprintf("package argument %q must be module-relative ('.', './...', or './<subpath>')", pkg), false, nil)
+	}
+	sub := strings.TrimPrefix(pkg, "./")
+	sub = strings.TrimSuffix(sub, "/...")
+	if sub == "" || sub == "." || strings.HasPrefix(sub, "/") || strings.HasSuffix(sub, "/") {
+		return oath.NewGateError(oath.StatusPolicyViolation, oath.ReasonPolicyViolation,
+			fmt.Sprintf("package argument %q is not a clean module-relative path", pkg), false, nil)
+	}
+	for _, seg := range strings.Split(sub, "/") {
+		if seg == "" || seg == "." || seg == ".." || seg == "..." {
+			return oath.NewGateError(oath.StatusPolicyViolation, oath.ReasonPolicyViolation,
+				fmt.Sprintf("package argument %q contains disallowed path segment %q", pkg, seg), false, nil)
+		}
+	}
+	if path.Clean(sub) != sub {
+		return oath.NewGateError(oath.StatusPolicyViolation, oath.ReasonPolicyViolation,
+			fmt.Sprintf("package argument %q is not in canonical clean form", pkg), false, nil)
+	}
+	return nil
+}
+
+// signAdmissionReceiptEnvelope wraps rec in an in-toto v1 statement and signs a DSSE
+// envelope under oath.SSHSIGNamespaceAdmission (P0-11).
+func signAdmissionReceiptEnvelope(rec *oath.AdmissionReceipt, keyID string, priv ed25519.PrivateKey) (*oath.DSSEEnvelope, error) {
+	if rec == nil {
+		return nil, oath.NewGateError(oath.StatusPolicyViolation, oath.ReasonInvalidSignatureOrSchema, "admission receipt must not be nil", false, nil)
+	}
+	raw, err := json.Marshal(rec)
+	if err != nil {
+		return nil, oath.NewGateError(oath.StatusPolicyViolation, oath.ReasonInvalidSignatureOrSchema, "marshal admission receipt", false, err)
+	}
+	canon, err := receipt.CanonicalizeJSON(raw)
+	if err != nil {
+		return nil, err
+	}
+	sum := sha256.Sum256(canon)
+	digest := hex.EncodeToString(sum[:])
+	stmt := &oath.InTotoStatement{
+		Type: oath.InTotoStatementTypeV1,
+		Subject: []oath.InTotoSubject{{
+			Name:   rec.ProjectID + ":" + rec.TargetRef,
+			Digest: map[string]string{"sha256": digest},
+		}},
+		PredicateType: oath.PredicateTypeAdmission,
+		Predicate:     canon,
+	}
+	return receipt.SignStatement(stmt, oath.SSHSIGNamespaceAdmission, keyID, priv)
+}
+
+// verifyAdmissionReceiptEnvelope verifies a DSSE-signed AdmissionReceipt envelope
+// against trusted allowedSigners using oath.SSHSIGNamespaceAdmission and the strict
+// publisher/gate role allowlist (P0-11).
+func verifyAdmissionReceiptEnvelope(env *oath.DSSEEnvelope, allowedSigners []oath.SignerIdentity) (*oath.AdmissionReceipt, *oath.SignerIdentity, error) {
+	if env == nil {
+		return nil, nil, oath.NewGateError(oath.StatusPolicyViolation, oath.ReasonInvalidSignatureOrSchema, "admission receipt DSSE envelope is required", false, nil)
+	}
+	if len(allowedSigners) == 0 {
+		return nil, nil, oath.NewGateError(oath.StatusPolicyViolation, oath.ReasonBaselineUnavailable, "no trusted allowed_signers available on protected base B", false, nil)
+	}
+	stmt, signer, err := receipt.VerifyEnvelope(env, oath.SSHSIGNamespaceAdmission, allowedSigners, allowedAdmissionRoles)
+	if err != nil {
+		return nil, nil, err
+	}
+	if stmt.PredicateType != oath.PredicateTypeAdmission {
+		return nil, nil, oath.NewGateError(oath.StatusPolicyViolation, oath.ReasonInvalidSignatureOrSchema,
+			fmt.Sprintf("admission envelope has unexpected predicateType %q (want %q)", stmt.PredicateType, oath.PredicateTypeAdmission), false, nil)
+	}
+	predSum := sha256.Sum256(stmt.Predicate)
+	if !statementHasSubjectSHA256(stmt, hex.EncodeToString(predSum[:])) {
+		return nil, nil, oath.NewGateError(oath.StatusPolicyViolation, oath.ReasonInvalidSignatureOrSchema,
+			"admission envelope subject sha256 does not bind receipt predicate digest", false, nil)
+	}
+	rec, err := receipt.ValidateAdmissionReceipt(stmt.Predicate)
+	if err != nil {
+		return nil, nil, err
+	}
+	return rec, signer, nil
+}
+
+// formatAllowedSignersLines formats SignerIdentity entries back to OpenSSH allowed_signers
+// lines, preserving explicit "revoked" markers for entries loaded from .oath/revocations.
+func formatAllowedSignersLines(signers []oath.SignerIdentity) []byte {
+	var buf bytes.Buffer
+	for _, s := range signers {
+		if strings.TrimSpace(s.Principal) == "" || strings.TrimSpace(s.PublicKey) == "" {
+			continue
+		}
+		var parts []string
+		parts = append(parts, s.Principal)
+		if s.Role != "" {
+			parts = append(parts, "role="+s.Role)
+		}
+		if s.Revoked {
+			parts = append(parts, "revoked")
+		}
+		if len(s.Namespaces) > 0 {
+			parts = append(parts, fmt.Sprintf(`namespaces="%s"`, strings.Join(s.Namespaces, ",")))
+		}
+		buf.WriteString(strings.Join(parts, ","))
+		buf.WriteByte(' ')
+		buf.WriteString(s.PublicKey)
+		buf.WriteByte('\n')
+	}
+	return buf.Bytes()
 }
 
 // computeSpecDigest computes a deterministic SHA-256 over all spec_root entries
@@ -546,19 +683,31 @@ func loadDSSEEnvelopeFile(path string) (*oath.DSSEEnvelope, error) {
 	return &env, nil
 }
 
-// loadEd25519PrivateKey parses a private key from either a file path or a direct hex string.
-// Supports 32-byte seed hex (64 chars), 64-byte full key hex (128 chars), and PKCS#8 PEM.
+// loadEd25519PrivateKey reads an ed25519 private key strictly from a regular file path
+// with owner-only permissions (mode & 0o077 == 0). Raw hex keys on CLI argv are rejected
+// to prevent leaking private keys via /proc/<pid>/cmdline (P2-01).
+// Supports PKCS#8 PEM, 32-byte seed hex (64 chars), and 64-byte full key hex (128 chars).
 func loadEd25519PrivateKey(spec string) (ed25519.PrivateKey, error) {
 	trimmed := strings.TrimSpace(spec)
 	if trimmed == "" {
-		return nil, errors.New("private key is empty")
+		return nil, errors.New("private key file path is empty")
 	}
-	raw := []byte(trimmed)
-	if info, err := os.Stat(trimmed); err == nil && !info.IsDir() {
-		raw, err = readFileBounded(trimmed, 64*1024)
-		if err != nil {
-			return nil, fmt.Errorf("read private key %q: %w", trimmed, err)
-		}
+	info, err := os.Lstat(trimmed)
+	if err != nil {
+		return nil, fmt.Errorf("private key must be an existing file path (raw argv keys are rejected): %w", err)
+	}
+	if info.Mode()&os.ModeSymlink != 0 {
+		return nil, fmt.Errorf("private key file %q must not be a symlink", trimmed)
+	}
+	if !info.Mode().IsRegular() {
+		return nil, fmt.Errorf("private key path %q must be a regular file", trimmed)
+	}
+	if perm := info.Mode().Perm(); perm&0o077 != 0 {
+		return nil, fmt.Errorf("private key file %q permissions %04o are too permissive (must have no group/other bits, e.g. 0600 or 0400)", trimmed, perm)
+	}
+	raw, err := readFileBounded(trimmed, 64*1024)
+	if err != nil {
+		return nil, fmt.Errorf("read private key %q: %w", trimmed, err)
 	}
 	text := strings.TrimSpace(string(raw))
 	if strings.HasPrefix(text, "-----BEGIN ") {

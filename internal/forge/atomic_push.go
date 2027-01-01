@@ -115,7 +115,31 @@ func (p *AtomicPushPublisher) PushAtomic(ctx context.Context, req AtomicPushRequ
 		return err
 	}
 	if !isValidHexOID(req.BaseOID) || !isValidHexOID(req.CandOID) {
-		return fmt.Errorf("forge: invalid BaseOID or CandOID")
+		return oath.NewGateError(
+			oath.StatusPolicyViolation,
+			oath.ReasonPolicyViolation,
+			"forge: invalid BaseOID or CandOID",
+			false,
+			nil,
+		)
+	}
+	if isZeroOID(req.CandOID) {
+		return oath.NewGateError(
+			oath.StatusPolicyViolation,
+			oath.ReasonPolicyViolation,
+			"forge: all-zeros CandOID is forbidden (would delete protected ref)",
+			false,
+			nil,
+		)
+	}
+	if strings.EqualFold(req.BaseOID, req.CandOID) {
+		return oath.NewGateError(
+			oath.StatusPolicyViolation,
+			oath.ReasonPolicyViolation,
+			"forge: BaseOID and CandOID must differ",
+			false,
+			nil,
+		)
 	}
 
 	wantLedger := req.LedgerRef != ""
@@ -129,6 +153,9 @@ func (p *AtomicPushPublisher) PushAtomic(ctx context.Context, req AtomicPushRequ
 				nil,
 			)
 		}
+		if err := validateProtectedRefName(req.LedgerRef); err != nil {
+			return err
+		}
 		if req.LedgerRef == req.TargetRef {
 			return oath.NewGateError(
 				oath.StatusPolicyViolation,
@@ -139,7 +166,31 @@ func (p *AtomicPushPublisher) PushAtomic(ctx context.Context, req AtomicPushRequ
 			)
 		}
 		if !isValidHexOID(req.LedgerPrevOID) || !isValidHexOID(req.LedgerNextOID) {
-			return fmt.Errorf("forge: invalid LedgerPrevOID or LedgerNextOID")
+			return oath.NewGateError(
+				oath.StatusPolicyViolation,
+				oath.ReasonPolicyViolation,
+				"forge: invalid LedgerPrevOID or LedgerNextOID",
+				false,
+				nil,
+			)
+		}
+		if isZeroOID(req.LedgerNextOID) {
+			return oath.NewGateError(
+				oath.StatusPolicyViolation,
+				oath.ReasonPolicyViolation,
+				"forge: all-zeros LedgerNextOID is forbidden (would delete protected ledger ref)",
+				false,
+				nil,
+			)
+		}
+		if strings.EqualFold(req.LedgerPrevOID, req.LedgerNextOID) {
+			return oath.NewGateError(
+				oath.StatusPolicyViolation,
+				oath.ReasonPolicyViolation,
+				"forge: LedgerPrevOID and LedgerNextOID must differ",
+				false,
+				nil,
+			)
 		}
 	}
 
@@ -150,6 +201,19 @@ func (p *AtomicPushPublisher) PushAtomic(ctx context.Context, req AtomicPushRequ
 
 	baseOID := strings.ToLower(req.BaseOID)
 	candOID := strings.ToLower(req.CandOID)
+	ledgerPrevOID := strings.ToLower(req.LedgerPrevOID)
+	ledgerNextOID := strings.ToLower(req.LedgerNextOID)
+
+	// Verify candidate is a commit object even on initial creation (P0-07).
+	if objType, stderr, err := pub.runGit(ctx, gitBin, "cat-file", "-t", candOID); err != nil || strings.TrimSpace(objType) != "commit" {
+		return oath.NewGateError(
+			oath.StatusPolicyViolation,
+			oath.ReasonPolicyViolation,
+			fmt.Sprintf("candidate %s is not a valid commit object (type=%q err=%v stderr=%s)", candOID, strings.TrimSpace(objType), err, strings.TrimSpace(stderr)),
+			false,
+			err,
+		)
+	}
 
 	// Enforce sole-parent B -> C before pushing when BaseOID is non-zero (§6, R49).
 	if !isZeroOID(baseOID) {
@@ -169,6 +233,30 @@ func (p *AtomicPushPublisher) PushAtomic(ctx context.Context, req AtomicPushRequ
 		}
 	}
 
+	// Verify ledger object type and fast-forward ancestry before --force-with-lease (P0-07).
+	if wantLedger {
+		if objType, stderr, err := pub.runGit(ctx, gitBin, "cat-file", "-t", ledgerNextOID); err != nil || strings.TrimSpace(objType) != "commit" {
+			return oath.NewGateError(
+				oath.StatusPolicyViolation,
+				oath.ReasonPolicyViolation,
+				fmt.Sprintf("ledger next OID %s is not a valid commit object (type=%q err=%v stderr=%s)", ledgerNextOID, strings.TrimSpace(objType), err, strings.TrimSpace(stderr)),
+				false,
+				err,
+			)
+		}
+		if !isZeroOID(ledgerPrevOID) {
+			if _, stderr, err := pub.runGit(ctx, gitBin, "merge-base", "--is-ancestor", ledgerPrevOID, ledgerNextOID); err != nil {
+				return oath.NewGateError(
+					oath.StatusPolicyViolation,
+					oath.ReasonPolicyViolation,
+					fmt.Sprintf("ledger update %s -> %s is not fast-forward: %s", ledgerPrevOID, ledgerNextOID, strings.TrimSpace(stderr)),
+					false,
+					err,
+				)
+			}
+		}
+	}
+
 	pushArgs := []string{
 		"push",
 		"--atomic",
@@ -177,12 +265,12 @@ func (p *AtomicPushPublisher) PushAtomic(ctx context.Context, req AtomicPushRequ
 	}
 	if wantLedger {
 		pushArgs = append(pushArgs,
-			fmt.Sprintf("--force-with-lease=%s:%s", req.LedgerRef, strings.ToLower(req.LedgerPrevOID)),
+			fmt.Sprintf("--force-with-lease=%s:%s", req.LedgerRef, ledgerPrevOID),
 		)
 	}
 	pushArgs = append(pushArgs, "--", req.Remote, fmt.Sprintf("%s:%s", candOID, req.TargetRef))
 	if wantLedger {
-		pushArgs = append(pushArgs, fmt.Sprintf("%s:%s", strings.ToLower(req.LedgerNextOID), req.LedgerRef))
+		pushArgs = append(pushArgs, fmt.Sprintf("%s:%s", ledgerNextOID, req.LedgerRef))
 	}
 
 	_, stderr, err := pub.runGit(ctx, gitBin, pushArgs...)

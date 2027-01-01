@@ -169,9 +169,11 @@ func ComputeAffectedClosure(oldGraph, newGraph *ContractGraph) (*AffectedClosure
 	}
 
 	// Detect added/removed/changed mutual dependency groups.
+	changedGroups := false
 	for id, og := range oldGroups {
 		ng, ok := newGroups[id]
 		if !ok || !equalDigest(og, ng) {
+			changedGroups = true
 			for _, nid := range og.NodeIDs {
 				affectedNodes[nid] = true
 			}
@@ -184,6 +186,7 @@ func ComputeAffectedClosure(oldGraph, newGraph *ContractGraph) (*AffectedClosure
 	}
 	for id, ng := range newGroups {
 		if _, ok := oldGroups[id]; !ok {
+			changedGroups = true
 			for _, nid := range ng.NodeIDs {
 				affectedNodes[nid] = true
 			}
@@ -283,21 +286,108 @@ func ComputeAffectedClosure(oldGraph, newGraph *ContractGraph) (*AffectedClosure
 	addGraphTopology(oldGraph)
 	addGraphTopology(newGraph)
 
-	// If any affected node in either graph declares UncertainIndependence, conservatively widen (R35).
+	isUncertainNode := func(nid string) bool {
+		if n, ok := oldNodes[nid]; ok && n.UncertainIndependence {
+			return true
+		}
+		if n, ok := newNodes[nid]; ok && n.UncertainIndependence {
+			return true
+		}
+		return false
+	}
+
+	hasAnyChange := globalInvalidated ||
+		len(changedFacts) > 0 ||
+		len(changedDefs) > 0 ||
+		len(changedNodes) > 0 ||
+		len(changedEdges) > 0 ||
+		changedGroups
+
+	// Fixed-point transitive propagation across parents, edges, and mutual groups.
+	// If any changed OR transitively affected node declares UncertainIndependence, widen globally (R35).
 	if !globalInvalidated {
 		for nid := range affectedNodes {
-			if n, ok := oldNodes[nid]; ok && n.UncertainIndependence {
-				globalInvalidated = true
-				break
-			}
-			if n, ok := newNodes[nid]; ok && n.UncertainIndependence {
+			if isUncertainNode(nid) {
 				globalInvalidated = true
 				break
 			}
 		}
 	}
 
-	// Fixed-point transitive propagation across parents, edges, and mutual groups.
+	if !globalInvalidated {
+		propagate := func() {
+			changed := true
+			for changed {
+				changed = false
+				for nid := range affectedNodes {
+					// Propagate upward to composite goal parents (refinement depends on children).
+					for pid := range parents[nid] {
+						if !affectedNodes[pid] {
+							affectedNodes[pid] = true
+							changed = true
+						}
+					}
+					// Propagate across outgoing edges: provider changed -> edge & consumer invalidated.
+					for eid, e := range outEdges[nid] {
+						if !affectedEdges[eid] {
+							affectedEdges[eid] = true
+							changed = true
+						}
+						if !affectedNodes[e.ConsumerID] {
+							affectedNodes[e.ConsumerID] = true
+							changed = true
+						}
+					}
+					// Invalidate incoming edges when consumer assumption/meaning changes (compatibility recheck).
+					for eid := range inEdges[nid] {
+						if !affectedEdges[eid] {
+							affectedEdges[eid] = true
+							changed = true
+						}
+					}
+					// Propagate to all members of mutual dependency groups.
+					for peer := range mutualPeers[nid] {
+						if !affectedNodes[peer] {
+							affectedNodes[peer] = true
+							changed = true
+						}
+					}
+				}
+			}
+		}
+		propagate()
+
+		// Check again AFTER transitive propagation: if a change reached an uncertain node, widen globally.
+		for nid := range affectedNodes {
+			if isUncertainNode(nid) {
+				globalInvalidated = true
+				break
+			}
+		}
+
+		// R35: Whenever ANY change exists in the graph, EVERY node declaring
+		// UncertainIndependence (in either oldGraph or newGraph, even if untouched)
+		// must be marked affected and have its dependents rechecked.
+		if !globalInvalidated && hasAnyChange {
+			addedUncertain := false
+			for id, n := range oldNodes {
+				if n.UncertainIndependence && !affectedNodes[id] {
+					affectedNodes[id] = true
+					addedUncertain = true
+				}
+			}
+			for id, n := range newNodes {
+				if n.UncertainIndependence && !affectedNodes[id] {
+					affectedNodes[id] = true
+					addedUncertain = true
+				}
+			}
+			if addedUncertain {
+				propagate()
+			}
+		}
+	}
+
 	if globalInvalidated {
 		for id := range oldNodes {
 			affectedNodes[id] = true
@@ -310,45 +400,6 @@ func ComputeAffectedClosure(oldGraph, newGraph *ContractGraph) (*AffectedClosure
 		}
 		for id := range newEdges {
 			affectedEdges[id] = true
-		}
-	} else {
-		changed := true
-		for changed {
-			changed = false
-			for nid := range affectedNodes {
-				// Propagate upward to composite goal parents (refinement depends on children).
-				for pid := range parents[nid] {
-					if !affectedNodes[pid] {
-						affectedNodes[pid] = true
-						changed = true
-					}
-				}
-				// Propagate across outgoing edges: provider changed -> edge & consumer invalidated.
-				for eid, e := range outEdges[nid] {
-					if !affectedEdges[eid] {
-						affectedEdges[eid] = true
-						changed = true
-					}
-					if !affectedNodes[e.ConsumerID] {
-						affectedNodes[e.ConsumerID] = true
-						changed = true
-					}
-				}
-				// Invalidate incoming edges when consumer assumption/meaning changes (compatibility recheck).
-				for eid := range inEdges[nid] {
-					if !affectedEdges[eid] {
-						affectedEdges[eid] = true
-						changed = true
-					}
-				}
-				// Propagate to all members of mutual dependency groups.
-				for peer := range mutualPeers[nid] {
-					if !affectedNodes[peer] {
-						affectedNodes[peer] = true
-						changed = true
-					}
-				}
-			}
 		}
 	}
 

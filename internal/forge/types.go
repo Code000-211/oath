@@ -6,9 +6,11 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"regexp"
 	"strings"
 	"time"
 
+	"github.com/Code000-211/oath/internal/gitplumb"
 	"github.com/Code000-211/oath/internal/receipt"
 	"github.com/Code000-211/oath/pkg/oath"
 )
@@ -93,9 +95,38 @@ func isZeroOID(s string) bool {
 	return true
 }
 
+var validOwnerRepoRe = regexp.MustCompile(`^[A-Za-z0-9_.-]+$`)
+
+func validateOwnerRepo(owner, repo string) error {
+	for _, pair := range []struct {
+		label string
+		val   string
+	}{
+		{"owner", owner},
+		{"repo", repo},
+	} {
+		if pair.val == "" || pair.val == "." || pair.val == ".." || !validOwnerRepoRe.MatchString(pair.val) {
+			return oath.NewGateError(
+				oath.StatusPolicyViolation,
+				oath.ReasonPolicyViolation,
+				fmt.Sprintf("forge: invalid %s path segment %q", pair.label, pair.val),
+				false,
+				nil,
+			)
+		}
+	}
+	return nil
+}
+
 func validateProtectedRefName(ref string) error {
 	if ref == "" || strings.HasPrefix(ref, "-") {
-		return fmt.Errorf("forge: invalid ref name %q", ref)
+		return oath.NewGateError(
+			oath.StatusPolicyViolation,
+			oath.ReasonPolicyViolation,
+			fmt.Sprintf("forge: invalid ref name %q", ref),
+			false,
+			nil,
+		)
 	}
 	if !strings.HasPrefix(ref, "refs/heads/") && !strings.HasPrefix(ref, "refs/tags/") {
 		return oath.NewGateError(
@@ -106,8 +137,14 @@ func validateProtectedRefName(ref string) error {
 			nil,
 		)
 	}
-	if strings.Contains(ref, "..") || strings.Contains(ref, "@{") || strings.ContainsAny(ref, " \t\r\n\x00~^:?*[\\") {
-		return fmt.Errorf("forge: illegal characters in ref name %q", ref)
+	if !gitplumb.IsValidGitRefName(ref) {
+		return oath.NewGateError(
+			oath.StatusPolicyViolation,
+			oath.ReasonPolicyViolation,
+			fmt.Sprintf("forge: ref name %q violates git check-ref-format rules", ref),
+			false,
+			nil,
+		)
 	}
 	return nil
 }
@@ -129,10 +166,7 @@ func readBoundedBody(r io.Reader) ([]byte, error) {
 }
 
 func rejectDuplicateJSONAndDecode(data []byte, dst any) error {
-	if err := receipt.RejectDuplicateKeys(data); err != nil {
-		return err
-	}
-	return decodeJSONStrict(data, dst)
+	return receipt.DecodeExternalJSON(data, dst)
 }
 
 func defaultHTTPClient(c *http.Client) *http.Client {

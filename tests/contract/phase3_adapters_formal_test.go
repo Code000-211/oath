@@ -176,6 +176,25 @@ func TestR09_SampledGeneratorLockAndPersistence(t *testing.T) {
 		t.Fatalf("expected 1 persisted failure across reload, got %d", len(got))
 	}
 
+	// Cross-plan weakening (new plan ID lowering min_samples) MUST be blocked.
+	if _, err := store.LockPlanBeforeLaunch(sampled.SamplePlan{
+		SchemaVersion:         sampled.SchemaVersionSamplePlan,
+		PlanID:                "plan-prop-weak-floor",
+		GeneratorID:           "gen.sort_perm",
+		GeneratorVersion:      "1.2.0",
+		Distribution:          "uniform_int_lists",
+		Domain:                "len<=64,int64",
+		MinSamples:            100,
+		MinBound:              64,
+		SeedPolicy:            "fixed",
+		LockedSeed:            "0x11111111",
+		DrawRule:              "sha256-ctr-v1",
+		EffectiveInputsDigest: effDigest,
+		LockedAt:              now.Add(4 * time.Minute),
+	}); err == nil {
+		t.Fatal("expected cross-plan weakened min_samples floor to be blocked")
+	}
+
 	// Symlink path rejected.
 	symPath := filepath.Join(dir, "sym_store.json")
 	if err := os.Symlink(storePath, symPath); err != nil {
@@ -232,13 +251,39 @@ func TestR22_JUnitAdapterDialectsAndXXE(t *testing.T) {
 	if err != nil {
 		t.Fatalf("ParseXML CTest: %v", err)
 	}
+	foundCTestNonPass := 0
 	for _, oc := range cRes.ObservedCases {
-		if (oc.Test == "disabled_case" || oc.Test == "notrun_case") && oc.Status == oath.CasePass {
-			t.Fatalf("CTest %s must never pass, got %+v", oc.Test, oc)
+		if oc.Leaf == "disabled_case" || oc.Leaf == "notrun_case" {
+			foundCTestNonPass++
+			if oc.Status == oath.CasePass {
+				t.Fatalf("CTest %s must never pass, got %+v", oc.Leaf, oc)
+			}
+			if oc.Leaf == "disabled_case" && oc.Status != oath.CaseSkip {
+				t.Fatalf("CTest disabled_case expected CaseSkip status, got %+v", oc)
+			}
+			if oc.Leaf == "notrun_case" && oc.Status != oath.CaseIncomplete && oc.Status != oath.CaseSkip && oc.Status != oath.CaseMissing {
+				t.Fatalf("CTest notrun_case expected CaseIncomplete/CaseSkip/CaseMissing status, got %+v", oc)
+			}
 		}
+	}
+	if foundCTestNonPass != 2 {
+		t.Fatalf("expected foundCount==2 for CTest disabled_case and notrun_case, got %d (cases=%+v)", foundCTestNonPass, cRes.ObservedCases)
 	}
 	if len(cRes.DisabledCases) == 0 || len(cRes.NotRunCases) == 0 {
 		t.Fatalf("expected CTest disabled and notrun cases recorded, got disabled=%v notrun=%v", cRes.DisabledCases, cRes.NotRunCases)
+	}
+
+	// 2b. Duplicate XML attributes (e.g. status="disabled" status="run") MUST fail closed (P0-12).
+	dupAttrXML := `<testsuite name="ctest_dup" tests="1">
+		<testcase name="sneaky" status="disabled" status="run"/>
+	</testsuite>`
+	if _, err := junit.ParseXML(strings.NewReader(dupAttrXML), junit.ParseOptions{
+		Dialect:             junit.DialectCTest,
+		Platform:            testPlatform,
+		Purpose:             "unit",
+		IndependentObserver: true,
+	}); err == nil {
+		t.Fatal("expected duplicate XML attributes (status=\"disabled\" status=\"run\") to fail closed")
 	}
 
 	// 3. GoogleTest status="notrun" result="suppressed" WITHOUT <skipped> tag never passes.
@@ -294,7 +339,7 @@ func TestR22_JUnitAdapterDialectsAndXXE(t *testing.T) {
 		t.Fatalf("expected zero-case suite flagged, got %+v", emptyRes)
 	}
 
-	RecordScenario(t, "R22", "CTest disabled/notrun and GTest suppressed (no <skipped>) never pass, unknown dialect fails closed with policy_violation, DTD/XXE rejected")
+	RecordScenario(t, "R22", "CTest disabled/notrun (verified by oc.Leaf with foundCount==2) and GTest suppressed (no <skipped>) never pass, duplicate XML attributes fail closed, unknown dialect fails closed with policy_violation, DTD/XXE rejected")
 }
 
 // R23: Nextest (--retries 0 --no-fail-fast --ignore-default-filter, libtest-json-plus 0.1)
@@ -355,6 +400,36 @@ func TestR23_NextestAndPytestAdapters(t *testing.T) {
 	if res, err := nextest.ParseStream(strings.NewReader(dupKeyStream), nextest.ParseOptions{Platform: testPlatform, Purpose: "unit", IndependentObserver: true, RequireFormatVersion: true}); err == nil && res.StreamValid {
 		t.Fatal("expected duplicate JSON key in nextest stream to fail")
 	}
+	// Default strict format_version == "0.1" (#48 / P1-07): omitting format_version fails closed unless opted out.
+	missingFmtStream := strings.Join([]string{
+		`{"type":"suite","event":"started","test_count":1,"partition":"count:1/2","nextest":{"crate":"demo","test_binary":"demo_bin","kind":"lib"}}`,
+		`{"type":"test","event":"started","name":"demo::t_ok"}`,
+		`{"type":"test","event":"ok","name":"demo::t_ok","exec_time":0.01}`,
+		`{"type":"suite","event":"ok","passed":1,"failed":0,"ignored":0,"filtered_out":0}`,
+	}, "\n") + "\n"
+	if res, err := nextest.ParseStream(strings.NewReader(missingFmtStream), nextest.ParseOptions{
+		Platform:            testPlatform,
+		Purpose:             "unit",
+		IndependentObserver: true,
+		ExpectedPartitions:  []string{"count:1/2"},
+	}); err == nil && res.StreamValid {
+		t.Fatalf("expected missing format_version to fail closed by default, got res=%+v", res)
+	}
+	// Unapproved CLI flag (--workspace-remap / --test-threads sneaky or missing --message-format) rejected (P0-13).
+	if err := nextest.ValidateInvocation([]string{
+		"run", "--retries", "0", "--no-fail-fast", "--ignore-default-filter",
+		"--profile", "ci", "--config-file", "/protected/nextest.toml",
+		"--partition", "count:1/2", "--unknown-evil-flag",
+	}, nCfg); err == nil {
+		t.Fatal("expected unapproved nextest CLI flag to be rejected")
+	}
+	if err := nextest.ValidateInvocation([]string{
+		"run", "--retries", "0", "--no-fail-fast", "--ignore-default-filter",
+		"--profile", "ci", "--config-file", "/protected/nextest.toml",
+		"--partition", "count:1/2",
+	}, nCfg); err == nil {
+		t.Fatal("expected missing --message-format libtest-json-plus to be rejected")
+	}
 
 	// --- Pytest ---
 	pCfg := pytest.PytestConfig{
@@ -378,9 +453,23 @@ func TestR23_NextestAndPytestAdapters(t *testing.T) {
 		t.Fatal("expected missing -o addopts=\"\" rejected")
 	}
 	badEnvCfg := pCfg
-	badEnvCfg.Env = map[string]string{"PYTEST_PLUGINS": "evil_autoload"}
+	badEnvCfg.Env = map[string]string{"PYTEST_DISABLE_PLUGIN_AUTOLOAD": "1", "PYTEST_PLUGINS": "evil_autoload"}
 	if err := pytest.ValidateInvocation(validPytest, badEnvCfg); err == nil {
 		t.Fatal("expected PYTEST_PLUGINS rejected in independent acceptance")
+	}
+	// Missing or zero PYTEST_DISABLE_PLUGIN_AUTOLOAD MUST fail in independent acceptance (P0-15).
+	noDisableCfg := pCfg
+	noDisableCfg.Env = map[string]string{}
+	if err := pytest.ValidateInvocation(validPytest, noDisableCfg); err == nil {
+		t.Fatal("expected missing PYTEST_DISABLE_PLUGIN_AUTOLOAD=1 rejected in independent acceptance")
+	}
+	zeroDisableCfg := pCfg
+	zeroDisableCfg.Env = map[string]string{"PYTEST_DISABLE_PLUGIN_AUTOLOAD": "0"}
+	if err := pytest.ValidateInvocation(validPytest, zeroDisableCfg); err == nil {
+		t.Fatal("expected PYTEST_DISABLE_PLUGIN_AUTOLOAD=0 rejected in independent acceptance")
+	}
+	if err := pytest.ValidateInvocation([]string{"--noconftest", "-o", `addopts=-v`, "-p", "json-report", "-c", "/protected/pytest.ini", "--rootdir", "/protected/tests"}, pCfg); err == nil {
+		t.Fatal("expected non-empty -o addopts rejected in independent acceptance")
 	}
 	badShimCfg := pCfg
 	badShimCfg.CandidateFiles = []string{"tests/conftest.py"}
@@ -550,14 +639,38 @@ func TestR28_Lean437ClosureAndSSHSIGChallenge(t *testing.T) {
 	if incRep, err := lean.Audit(makeSpec(cleanGraph, false)); err == nil || (incRep != nil && incRep.Passed) {
 		t.Fatalf("expected incomplete leanchecker replay rejected, got rep=%+v err=%v", incRep, err)
 	}
+	// ProofEnvDigest mismatch against ProofEnvBytes rejected.
+	badEnvSpec := makeSpec(cleanGraph, true)
+	badEnvSpec.ProofEnvDigest = contractSHA256("wrong-proof-env")
+	if envRep, err := lean.Audit(badEnvSpec); err == nil || (envRep != nil && envRep.Passed) {
+		t.Fatalf("expected ProofEnvDigest mismatch rejected, got rep=%+v err=%v", envRep, err)
+	}
+	// Non-zero LeanChecker exit code rejected even if Passed==true.
+	badExitSpec := makeSpec(cleanGraph, true)
+	badExitSpec.LeanChecker.ExitCode = 2
+	if exitRep, err := lean.Audit(badExitSpec); err == nil || (exitRep != nil && exitRep.Passed) {
+		t.Fatalf("expected non-zero LeanChecker exit code rejected, got rep=%+v err=%v", exitRep, err)
+	}
+	// IsSpecDecl declaration in graph is tracked in audited report.
+	specDeclGraph := lean.DeclGraph{
+		ToolchainVersion: "4.37.0",
+		Decls: map[string]lean.DeclNode{
+			"SpecOracle.safe_sort": {Name: "SpecOracle.safe_sort", Kind: "theorem", Dependencies: []string{"SpecOracle.sort"}, Axioms: []string{"propext"}, IsSpecDecl: true},
+			"SpecOracle.sort":      {Name: "SpecOracle.sort", Kind: "def", IsSpecDecl: true},
+		},
+	}
+	if sdRep, err := lean.Audit(makeSpec(specDeclGraph, true)); err != nil || !sdRep.Passed {
+		t.Fatalf("expected IsSpecDecl graph audit pass, got rep=%+v err=%v", sdRep, err)
+	}
 
 	// Forbidden constructs INSIDE target theorem closure MUST all be rejected.
 	badNodes := map[string]lean.DeclNode{
-		"sorryAx":       {Name: "SpecOracle.bad", Kind: "theorem", Axioms: []string{"sorryAx"}},
-		"custom_axiom":  {Name: "SpecOracle.bad", Kind: "axiom", Axioms: []string{"MyEvilAxiom"}},
-		"native_decide": {Name: "SpecOracle.bad", Kind: "theorem", UsesNativeDecide: true},
-		"bv_decide":     {Name: "SpecOracle.bad", Kind: "theorem", UsesBVDecide: true},
-		"extern":        {Name: "SpecOracle.bad", Kind: "def", Attributes: []string{`@[extern "evil_ffi"]`}},
+		"sorryAx":         {Name: "SpecOracle.bad", Kind: "theorem", Axioms: []string{"sorryAx"}},
+		"custom_axiom":    {Name: "SpecOracle.bad", Kind: "axiom", Axioms: []string{"MyEvilAxiom"}},
+		"native_decide":   {Name: "SpecOracle.bad", Kind: "theorem", UsesNativeDecide: true},
+		"bv_decide":       {Name: "SpecOracle.bad", Kind: "theorem", UsesBVDecide: true},
+		"extern":          {Name: "SpecOracle.bad", Kind: "def", Attributes: []string{`@[extern "evil_ffi"]`}},
+		"compound_extern": {Name: "SpecOracle.bad", Kind: "def", Attributes: []string{`@[inline, extern "c_evil"]`}},
 	}
 	for label, bad := range badNodes {
 		g := lean.DeclGraph{
@@ -641,7 +754,26 @@ func TestR29_SMTProofReplaySATEvalAndBounds(t *testing.T) {
 		t.Fatalf("expected wrong checker Carcara on CPC rejected, got res=%+v err=%v", res, err)
 	}
 
-	// Z3/Bitwuzla/Verus without independent proof -> unreplayed; Verus assume/admit blocked.
+	// Trust steps cannot earn replayed even when AllowTrustSteps=true, and default rejects trust steps.
+	trustDenied := makeUNSAT(smt.SolverCVC5, smt.ProofFormatAlethe, smt.CheckerCarcara, "valid")
+	trustDenied.TrustStepCount = 1
+	if res, err := smt.VerifyUNSAT(trustDenied); err == nil || res.ReplayStatus == "replayed" {
+		t.Fatalf("expected trust step rejected by default, got res=%+v err=%v", res, err)
+	}
+	trustAllowed := makeUNSAT(smt.SolverCVC5, smt.ProofFormatAlethe, smt.CheckerCarcara, "valid")
+	trustAllowed.TrustStepCount = 1
+	trustAllowed.AllowTrustSteps = true
+	if res, _ := smt.VerifyUNSAT(trustAllowed); res != nil && res.ReplayStatus == "replayed" {
+		t.Fatalf("AllowTrustSteps must NEVER earn replayed status, got res=%+v", res)
+	}
+
+	// Z3/Bitwuzla/Verus without independent proof -> unreplayed; QualifiedIndependentProofPath cannot spoof replayed; Verus assume/admit blocked.
+	spoofZ3 := makeUNSAT(smt.SolverZ3, smt.ProofFormatNone, "", "")
+	spoofZ3.ProofBytes, spoofZ3.ProofDigest, spoofZ3.CheckerDigest = nil, "", ""
+	spoofZ3.QualifiedIndependentProofPath = true
+	if res, err := smt.VerifyUNSAT(spoofZ3); err == nil || (res != nil && res.ReplayStatus == "replayed") {
+		t.Fatalf("QualifiedIndependentProofPath must NOT spoof replayed status, got res=%+v err=%v", res, err)
+	}
 	for _, s := range []string{smt.SolverZ3, smt.SolverBitwuzla} {
 		ev := makeUNSAT(s, smt.ProofFormatNone, "", "")
 		ev.ProofBytes, ev.ProofDigest, ev.CheckerDigest = nil, "", ""
@@ -661,11 +793,18 @@ func TestR29_SMTProofReplaySATEvalAndBounds(t *testing.T) {
 		t.Fatalf("expected Verus assume/admit blocked and unreplayed, got res=%+v err=%v", res, err)
 	}
 
-	// Pure-Go SAT concrete-model evaluation: valid SAT passes (SubstitutesForUNSAT=false); unknown+get-model rejected.
+	// Pure-Go SAT concrete-model evaluation: valid SAT (incl. ite/let) passes (SubstitutesForUNSAT=false); unknown+get-model & unbound var rejected.
 	model := map[string]smt.Value{"x": smt.BigIntVal(big.NewInt(7)), "y": smt.IntVal(3), "p": smt.BoolVal(true)}
 	satRes, err := smt.EvaluateSATModel("(and p (= (div x y) 2))", model, []string{"(> x 0)"}, "sat")
 	if err != nil || satRes.ReplayStatus != "replayed" || satRes.SubstitutesForUNSAT {
 		t.Fatalf("expected valid SAT eval pass with SubstitutesForUNSAT=false, got res=%+v err=%v", satRes, err)
+	}
+	iteLetRes, err := smt.EvaluateSATModel("(let ((q (+ x y))) (ite p (= q 10) false))", model, nil, "sat")
+	if err != nil || iteLetRes.ReplayStatus != "replayed" || iteLetRes.SubstitutesForUNSAT {
+		t.Fatalf("expected valid ite/let SAT eval pass, got res=%+v err=%v", iteLetRes, err)
+	}
+	if badUnbound, err := smt.EvaluateSATModel("(ite true true unbound_var)", model, nil, "sat"); err == nil || (badUnbound != nil && badUnbound.ReplayStatus == "replayed") {
+		t.Fatalf("expected unbound var in untaken ite branch rejected, got res=%+v err=%v", badUnbound, err)
 	}
 	if unkRes, err := smt.EvaluateSATModel("(and p (> x 0))", model, nil, "unknown"); err == nil || unkRes.ReplayStatus == "replayed" {
 		t.Fatalf("expected unknown+get-model rejected, got res=%+v err=%v", unkRes, err)
@@ -738,7 +877,22 @@ func TestR30_CorrespondenceAndReleaseAttestation(t *testing.T) {
 		t.Fatalf("passing model theorem must NOT approve failing formal_fixtures, got res=%+v err=%v", res, err)
 	}
 
-	// Mismatched release Git tag commit, build tags, and embedded GITHUB_SHA MUST each fail.
+	// Mismatched release Git tag commit, build tags, embedded GITHUB_SHA, and unapproved workflow path MUST each fail.
+	badWF := baseReq()
+	badWF.Release.WorkflowPath = ".github/workflows/attacker.yml"
+	if res, err := correspondence.VerifyCorrespondence(badWF); err == nil || res.ApprovedForImplementation {
+		t.Fatalf("expected unapproved release workflow path rejected, got res=%+v err=%v", res, err)
+	}
+	// Multiple theorems without explicit FixtureIDs MUST fail (P1-12).
+	multiNoBind := baseReq()
+	multiNoBind.ModelTheorems = append(multiNoBind.ModelTheorems, correspondence.ModelTheoremRef{
+		TheoremID: "thm.other", Scope: "model", Passed: true,
+		BuildTags: []string{"purego", "release"}, ConfigFlags: map[string]string{"mode": "strict"},
+		OutcomeDigest: contractSHA256("thm-other"),
+	})
+	if res, err := correspondence.VerifyCorrespondence(multiNoBind); err == nil || res.ApprovedForImplementation {
+		t.Fatalf("expected multi-theorem without explicit FixtureIDs rejected, got res=%+v err=%v", res, err)
+	}
 	badTag := baseReq()
 	badTag.Release.TagCommitOID = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
 	if res, err := correspondence.VerifyCorrespondence(badTag); err == nil || res.ApprovedForImplementation {

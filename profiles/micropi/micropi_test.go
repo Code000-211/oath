@@ -118,6 +118,34 @@ func TestFormalWorkflowSession_R53_R54_FreezeReview(t *testing.T) {
 		t.Fatalf("stale stored eval (rev-1 vs rev-2) must block plan approval")
 	}
 
+	// P1-15: FreezeDraftForApproval fails while VerificationActive, succeeds once ended with passing draft eval.
+	reloaded.VerificationActive = true
+	reloaded.RecordStoredEvaluation("rev-2", true, nil)
+	if err := reloaded.FreezeDraftForApproval(); err == nil {
+		t.Fatalf("FreezeDraftForApproval must fail while VerificationActive")
+	}
+	reloaded.CompleteVerification()
+	if err := reloaded.FreezeDraftForApproval(); err != nil {
+		t.Fatalf("FreezeDraftForApproval should succeed after verification completes with passing rev-2 eval: %v", err)
+	}
+	if ok, gaps := reloaded.CanApprovePlan(true); !ok || len(gaps) != 0 {
+		t.Fatalf("plan should be approvable after FreezeDraftForApproval: ok=%v gaps=%+v", ok, gaps)
+	}
+
+	// P1-15: ReloadSession detects tampered graph digest.
+	tamperedRaw, err := os.ReadFile(sessionPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	tamperedRaw = []byte(replaceOnce(string(tamperedRaw), reloaded.FrozenDependentDigest, "0000000000000000000000000000000000000000000000000000000000000000"))
+	badDigestPath := filepath.Join(dir, "bad-digest.json")
+	if err := os.WriteFile(badDigestPath, tamperedRaw, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := ReloadSession(badDigestPath); err == nil {
+		t.Fatalf("ReloadSession must reject tampered frozen_dependent_digest")
+	}
+
 	// R54: Disabling optional auditor or removing µPi leaves protected obligations 100% unchanged.
 	baseObs, err := formaldesign.DeriveObligations(g1)
 	if err != nil {
@@ -147,7 +175,7 @@ func TestVerifyController_R56_R57_R60(t *testing.T) {
 	graphPath := filepath.Join(dir, "graph.json")
 	ctrl := NewVerifyController(reportPath, graphPath)
 
-	// Verify PersistState executes ALL file I/O strictly OFF-LOCK (concurrent ToolStatus/SlashStatus never deadlock).
+	// Verify PersistState executes ALL file I/O strictly OFF c.mu (concurrent ToolStatus/SlashStatus never deadlock).
 	ioStarted := make(chan struct{})
 	releaseIO := make(chan struct{})
 	ctrl.onBeforePersistIO = func() {
@@ -156,6 +184,7 @@ func TestVerifyController_R56_R57_R60(t *testing.T) {
 	}
 
 	g := sampleGraph("g1", "rev-1", "stmt")
+	startRev := ctrl.ActiveRevision()
 	var wg sync.WaitGroup
 	var written1 bool
 	var err1 error
@@ -163,7 +192,7 @@ func TestVerifyController_R56_R57_R60(t *testing.T) {
 	go func() {
 		defer wg.Done()
 		written1, err1 = ctrl.PersistState(StoredProjection{
-			Revision:     1,
+			Revision:     startRev,
 			Status:       "ci_pending",
 			CIPending:    true,
 			ValidResults: map[string]string{"leaf-1": "pass"},
@@ -177,7 +206,7 @@ func TestVerifyController_R56_R57_R60(t *testing.T) {
 	if ts.Status != ss.Status || ts.Revision != ss.Revision {
 		t.Fatalf("ToolStatus and SlashStatus diverged: %+v vs %+v", ts, ss)
 	}
-	// Advance revision to 2 so the in-flight rev-1 write becomes stale and MUST be discarded!
+	// Advance revision to 1 so the in-flight rev-0 write becomes stale and MUST be discarded!
 	rev2 := ctrl.AdvanceRevision()
 	if rev2 != 1 {
 		t.Fatalf("expected revision 1, got %d", rev2)
@@ -188,19 +217,78 @@ func TestVerifyController_R56_R57_R60(t *testing.T) {
 		t.Fatalf("PersistState err: %v", err1)
 	}
 	if written1 {
-		t.Fatalf("stale rev-1 write should have been discarded after AdvanceRevision")
+		t.Fatalf("stale rev-0 write should have been discarded after AdvanceRevision")
 	}
 
-	// Now persist rev 2 cleanly.
+	// P0-28 Regression: persistMu ensures concurrent G1(rev1) paused before write + G2(rev2) writing rev2
+	// NEVER leaves stale rev1 on disk!
+	ctrl2 := NewVerifyController(filepath.Join(dir, "race-report.json"), filepath.Join(dir, "race-graph.json"))
+	r1 := ctrl2.AdvanceRevision()
+	g1Started := make(chan struct{})
+	g1Release := make(chan struct{})
+	ctrl2.onBeforePersistIO = func() {
+		close(g1Started)
+		<-g1Release
+	}
+	var wgRace sync.WaitGroup
+	var staleWritten bool
+	var staleErr error
+	wgRace.Add(1)
+	go func() {
+		defer wgRace.Done()
+		staleWritten, staleErr = ctrl2.PersistState(StoredProjection{
+			Revision:     r1,
+			Status:       "stale",
+			ValidResults: map[string]string{"k": "rev1"},
+		}, g)
+	}()
+	<-g1Started
+	ctrl2.onBeforePersistIO = nil
+	r2 := ctrl2.AdvanceRevision()
+	okR2, errR2 := ctrl2.PersistState(StoredProjection{
+		Revision:     r2,
+		Status:       "passed",
+		ValidResults: map[string]string{"k": "rev2"},
+	}, g)
+	if errR2 != nil || !okR2 {
+		t.Fatalf("rev2 PersistState failed: ok=%v err=%v", okR2, errR2)
+	}
+	close(g1Release)
+	wgRace.Wait()
+	if staleErr != nil || staleWritten {
+		t.Fatalf("stale rev1 write must be rejected: written=%v err=%v", staleWritten, staleErr)
+	}
+	if got := ctrl2.ToolStatus().Revision; got != r2 {
+		t.Fatalf("in-memory projection revision corrupted: got %d want %d", got, r2)
+	}
+	diskBytes, err := os.ReadFile(filepath.Join(dir, "race-report.json"))
+	if err != nil {
+		t.Fatalf("read race-report.json: %v", err)
+	}
+	if !containsSubstr(string(diskBytes), `"revision":2`) {
+		t.Fatalf("disk report overwritten with stale revision: %s", string(diskBytes))
+	}
+
+	// Now persist rev 1 cleanly (exact match with activeRevision; future rev 2 must be rejected!).
 	ctrl.onBeforePersistIO = nil
+	if writtenFuture, err := ctrl.PersistState(StoredProjection{
+		Revision:     rev2 + 1,
+		Status:       "passed",
+		ValidResults: map[string]string{"leaf-1": "pass"},
+	}, g); err != nil || writtenFuture {
+		t.Fatalf("PersistState must reject future revision mismatch (never overwrite activeRevision): written=%v err=%v", writtenFuture, err)
+	}
+	if ctrl.ActiveRevision() != rev2 {
+		t.Fatalf("PersistState must never mutate activeRevision: got %d, want %d", ctrl.ActiveRevision(), rev2)
+	}
 	written2, err := ctrl.PersistState(StoredProjection{
-		Revision:     2,
+		Revision:     rev2,
 		Status:       "ci_pending",
 		CIPending:    true,
 		ValidResults: map[string]string{"leaf-1": "pass"},
 	}, g)
 	if err != nil || !written2 {
-		t.Fatalf("PersistState rev 2 failed: written=%v err=%v", written2, err)
+		t.Fatalf("PersistState rev 1 failed: written=%v err=%v", written2, err)
 	}
 
 	// Unified projection check & ci_pending immediate termination (R57).
@@ -258,11 +346,42 @@ func TestVerifyController_R56_R57_R60(t *testing.T) {
 		t.Fatalf("mismatched isolation tier must not share reconstruction")
 	}
 
+	// P2-06: ContextRestrictions compared as canonical sorted set & must be non-empty.
+	reordered := base
+	base.ContextRestrictions = []string{"b", "a"}
+	reordered.ContextRestrictions = []string{"a", "b", "a"}
+	if !CanShareBlindReconstruction(base, reordered) {
+		t.Fatalf("canonical set-equal ContextRestrictions should share")
+	}
+	emptyRes := base
+	emptyRes.ContextRestrictions = nil
+	if CanShareBlindReconstruction(emptyRes, emptyRes) {
+		t.Fatalf("empty ContextRestrictions must NOT share blind reconstruction")
+	}
+
 	// Auditor votes never convert into trusted test results (R56).
 	if _, err := ConvertAuditorVoteToTestResult(AuditorVote{AuditorID: "a1", Vote: "approve", CaseID: "c1"}); err == nil {
 		t.Fatalf("auditor votes must never convert into trusted test results")
 	}
 	_ = time.Second
+}
+
+func replaceOnce(s, old, new string) string {
+	for i := 0; i+len(old) <= len(s); i++ {
+		if s[i:i+len(old)] == old {
+			return s[:i] + new + s[i+len(old):]
+		}
+	}
+	return s
+}
+
+func containsSubstr(s, sub string) bool {
+	for i := 0; i+len(sub) <= len(s); i++ {
+		if s[i:i+len(sub)] == sub {
+			return true
+		}
+	}
+	return false
 }
 
 func TestSpecCoverageReconciler_R58_R59(t *testing.T) {
@@ -356,5 +475,46 @@ func TestSpecCoverageReconciler_R58_R59(t *testing.T) {
 	repHub, err := rec.ReconcileFull(map[string]string{"SPEC_COV_FULL_SUITE": "1"}, missingHubCat)
 	if err != nil || repHub.Passed || repHub.ReasonCode != ReasonRequiredFixtureMissing {
 		t.Fatalf("missing Hub behavioral fixture must block: %+v err=%v", repHub, err)
+	}
+
+	// P1-16: Duplicate/empty fixture lists MUST fail count check AFTER deduplication.
+	dupDirect := make([]string, ExpectedDirectGoFixtureCount)
+	for i := range dupDirect {
+		dupDirect[i] = "same-fx"
+	}
+	if _, err := BuildStaticSpecIndex(10, []string{"c1"}, []string{"s1"}, dupDirect, hub); err == nil {
+		t.Fatalf("duplicate direct fixtures must fail count check after dedup")
+	}
+	emptyDirect := make([]string, ExpectedDirectGoFixtureCount)
+	if _, err := BuildStaticSpecIndex(10, []string{"c1"}, []string{"s1"}, emptyDirect, hub); err == nil {
+		t.Fatalf("empty direct fixtures must fail count check after dedup")
+	}
+	if _, err := BuildStaticSpecIndex(0, []string{"c1"}, []string{"s1"}, direct, hub); err == nil {
+		t.Fatalf("fileCount == 0 must be rejected")
+	}
+	if _, err := BuildStaticSpecIndex(10, nil, []string{"s1"}, direct, hub); err == nil {
+		t.Fatalf("empty claims must be rejected")
+	}
+
+	// P1-16: StaticIndex() returns a deep copy.
+	snap := rec.StaticIndex()
+	snap.RequiredClaims[0] = "MUTATED"
+	if rec.StaticIndex().RequiredClaims[0] == "MUTATED" {
+		t.Fatalf("StaticIndex() leaked mutable internal slice")
+	}
+
+	// P2-07: Multi-subtest claim mappings require ALL mapped subtests to pass.
+	multiCat := fullCatalog
+	multiCat.ClaimMappings = nil
+	multiCat.ObservedSubtests = map[string]bool{"sub-1": true, "sub-a": true, "sub-b": false}
+	multiCat.MultiClaimMappings = map[string][]string{"claim-1": {"sub-a", "sub-b"}}
+	repMultiFail, err := rec.ReconcileFull(map[string]string{"SPEC_COV_FULL_SUITE": "1"}, multiCat)
+	if err != nil || repMultiFail.Passed || repMultiFail.ReasonCode != ReasonRequiredClaimMappingMissing {
+		t.Fatalf("multi-claim mapping with one failing subtest must block: %+v err=%v", repMultiFail, err)
+	}
+	multiCat.ObservedSubtests["sub-b"] = true
+	repMultiOK, err := rec.ReconcileFull(map[string]string{"SPEC_COV_FULL_SUITE": "1"}, multiCat)
+	if err != nil || !repMultiOK.Passed {
+		t.Fatalf("multi-claim mapping with all subtests passing should pass: %+v err=%v", repMultiOK, err)
 	}
 }

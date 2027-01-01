@@ -23,12 +23,36 @@ const (
 	CheckUIBehavior      = "ui_behavior"
 )
 
-// nodeTypeDepth ranks required check depth so changing a node type can NEVER downgrade it.
-var nodeTypeDepth = map[spec.NodeType]int{
-	spec.NodeFormalLeaf:        4, // 4 formal design checks + formal_fixtures impl
-	spec.NodeCompositeGoal:     3, // refinement over child guarantees & domain assumptions
-	spec.NodeInterfaceContract: 2, // blackbox_tests (success, boundary, error)
-	spec.NodeUIBehavior:        1, // observable UI assertions w/ platform & tolerances
+// nodeTypeObligations records the mandatory check-kind set required by each node type.
+// Changing across distinct node types drops mandatory obligations and is strictly rejected.
+var nodeTypeObligations = map[spec.NodeType][]string{
+	spec.NodeFormalLeaf:        {CheckConflict, CheckInvariant, CheckAmbiguity, CheckPremiseSAT, CheckFormalFixtures},
+	spec.NodeCompositeGoal:     {CheckRefinement},
+	spec.NodeInterfaceContract: {CheckBlackboxTests},
+	spec.NodeUIBehavior:        {CheckUIBehavior},
+}
+
+// EvaluationPolicy controls strict outcome checks performed by EvaluateProfileEvidenceWithPolicy.
+type EvaluationPolicy struct {
+	ExpectedSalt               string
+	MinIsolationTier           oath.IsolationTier
+	RequireComplete            bool
+	RequireIndependentObserver bool
+	RequireVerifiedTier2       bool
+	RequireDesignReplayed      bool
+	RequireSalt                bool
+}
+
+// DefaultEvaluationPolicy returns the fail-closed production policy for profile evidence evaluation.
+func DefaultEvaluationPolicy() EvaluationPolicy {
+	return EvaluationPolicy{
+		MinIsolationTier:           oath.Tier2,
+		RequireComplete:            true,
+		RequireIndependentObserver: true,
+		RequireVerifiedTier2:       true,
+		RequireDesignReplayed:      true,
+		RequireSalt:                true,
+	}
 }
 
 // DerivedObligation is one typed check lowered from a spec.ContractGraph.
@@ -66,14 +90,11 @@ type ProfileEvaluation struct {
 }
 
 // DeriveObligations lowers a validated ContractGraph into typed core obligations
-// (R05, R06, R15, R16, R17).
+// (R05, R06, R15, R16, R17). Per-node DomainDigest hashes global facts/assumptions/exclusions
+// PLUS only the FactRefs and DefinitionRefs referenced by that node (and its children/endpoints),
+// preserving R17 selective reuse on unrelated domain fact changes.
 func DeriveObligations(graph *spec.ContractGraph) ([]DerivedObligation, error) {
 	if err := spec.ValidateGraph(graph); err != nil {
-		return nil, err
-	}
-
-	domainDigest, err := computeDomainDigest(graph)
-	if err != nil {
 		return nil, err
 	}
 
@@ -105,6 +126,10 @@ func DeriveObligations(graph *spec.ContractGraph) ([]DerivedObligation, error) {
 
 		switch n.Type {
 		case spec.NodeFormalLeaf:
+			domainDigest, err := computeScopedDomainDigest(graph, n.FactRefs, n.DefinitionRefs)
+			if err != nil {
+				return nil, err
+			}
 			// 4 separate design obligations with protected query type & expected solver verdict.
 			formalSpecs := []struct {
 				kind     string
@@ -152,15 +177,23 @@ func DeriveObligations(graph *spec.ContractGraph) ([]DerivedObligation, error) {
 		case spec.NodeCompositeGoal:
 			children := childrenByParent[n.ID]
 			sort.Slice(children, func(i, j int) bool { return children[i].ID < children[j].ID })
+			factRefs := append([]string(nil), n.FactRefs...)
+			defRefs := append([]string(nil), n.DefinitionRefs...)
 			refDeps := append([]string(nil), deps...)
 			var nonFormal []string
 			childGuarantees := make([]string, 0, len(children))
 			for _, ch := range children {
+				factRefs = append(factRefs, ch.FactRefs...)
+				defRefs = append(defRefs, ch.DefinitionRefs...)
 				refDeps = append(refDeps, "child:"+ch.ID)
 				if ch.Type != spec.NodeFormalLeaf && ch.Type != spec.NodeCompositeGoal {
 					nonFormal = append(nonFormal, ch.ID)
 				}
 				childGuarantees = append(childGuarantees, fmt.Sprintf("guarantee(%s)", ch.ID))
+			}
+			domainDigest, err := computeScopedDomainDigest(graph, factRefs, defRefs)
+			if err != nil {
+				return nil, err
 			}
 			sort.Strings(refDeps)
 			refTarget, err := receipt.SHA256Canonical(struct {
@@ -196,6 +229,10 @@ func DeriveObligations(graph *spec.ContractGraph) ([]DerivedObligation, error) {
 			})
 
 		case spec.NodeInterfaceContract:
+			domainDigest, err := computeScopedDomainDigest(graph, n.FactRefs, n.DefinitionRefs)
+			if err != nil {
+				return nil, err
+			}
 			reqCases := make([]string, 0, len(n.InterfaceCases)+len(n.RequiredCases))
 			catSet := make(map[string]bool)
 			for _, ic := range n.InterfaceCases {
@@ -235,6 +272,10 @@ func DeriveObligations(graph *spec.ContractGraph) ([]DerivedObligation, error) {
 			})
 
 		case spec.NodeUIBehavior:
+			domainDigest, err := computeScopedDomainDigest(graph, n.FactRefs, n.DefinitionRefs)
+			if err != nil {
+				return nil, err
+			}
 			reqCases := make([]string, 0, len(n.UIAssertions)+len(n.RequiredCases))
 			for _, ua := range n.UIAssertions {
 				reqCases = append(reqCases, ua.ID)
@@ -272,6 +313,18 @@ func DeriveObligations(graph *spec.ContractGraph) ([]DerivedObligation, error) {
 	for _, e := range edges {
 		prov := nodesByID[e.ProviderID]
 		cons := nodesByID[e.ConsumerID]
+		edgeFactRefs := make([]string, 0, len(e.FactRefs)+len(prov.FactRefs)+len(cons.FactRefs))
+		edgeFactRefs = append(edgeFactRefs, e.FactRefs...)
+		edgeFactRefs = append(edgeFactRefs, prov.FactRefs...)
+		edgeFactRefs = append(edgeFactRefs, cons.FactRefs...)
+		edgeDefRefs := make([]string, 0, len(e.DefinitionRefs)+len(prov.DefinitionRefs)+len(cons.DefinitionRefs))
+		edgeDefRefs = append(edgeDefRefs, e.DefinitionRefs...)
+		edgeDefRefs = append(edgeDefRefs, prov.DefinitionRefs...)
+		edgeDefRefs = append(edgeDefRefs, cons.DefinitionRefs...)
+		domainDigest, err := computeScopedDomainDigest(graph, edgeFactRefs, edgeDefRefs)
+		if err != nil {
+			return nil, err
+		}
 		edgeTarget, err := receipt.SHA256Canonical(struct {
 			Edge     spec.DependencyEdge `json:"edge"`
 			Provider spec.Node           `json:"provider"`
@@ -324,7 +377,8 @@ func DeriveObligationsWithPrior(priorGraph, newGraph *spec.ContractGraph) ([]Der
 	return DeriveObligations(newGraph)
 }
 
-// VerifyNodeTypeChangeSafety rejects any node-type change that reduces required check depth.
+// VerifyNodeTypeChangeSafety rejects any node-type swap across incomparable categories
+// that would drop mandatory obligations relative to priorGraph (P1-14).
 func VerifyNodeTypeChangeSafety(priorGraph, newGraph *spec.ContractGraph) error {
 	if err := spec.ValidateGraph(priorGraph); err != nil {
 		return err
@@ -341,11 +395,26 @@ func VerifyNodeTypeChangeSafety(priorGraph, newGraph *spec.ContractGraph) error 
 		if !existed || oldT == n.Type {
 			continue
 		}
-		if nodeTypeDepth[n.Type] < nodeTypeDepth[oldT] {
+		oldSet := make(map[string]bool)
+		for _, k := range nodeTypeObligations[oldT] {
+			oldSet[k] = true
+		}
+		newSet := make(map[string]bool)
+		for _, k := range nodeTypeObligations[n.Type] {
+			newSet[k] = true
+		}
+		var dropped []string
+		for k := range oldSet {
+			if !newSet[k] {
+				dropped = append(dropped, k)
+			}
+		}
+		if len(dropped) > 0 || len(oldSet) == 0 || len(newSet) == 0 {
+			sort.Strings(dropped)
 			return oath.NewGateError(
 				oath.StatusPolicyViolation,
 				oath.ReasonAssuranceDowngrade,
-				fmt.Sprintf("node %q type change %q -> %q would downgrade required check depth", n.ID, oldT, n.Type),
+				fmt.Sprintf("node %q type change %q -> %q would drop required obligations %v", n.ID, oldT, n.Type, dropped),
 				false,
 				nil,
 			)
@@ -354,16 +423,31 @@ func VerifyNodeTypeChangeSafety(priorGraph, newGraph *spec.ContractGraph) error 
 	return nil
 }
 
-// EvaluateProfileEvidence enforces every derived obligation independently (R06, R11, R15, R17):
-//   - Reuses valid decoupled design outcomes across code-only edits (subject_kind == "design")
-//   - Requires exact candCommit correspondence on implementation outcomes (subject_kind == "implementation")
-//   - Rejects unrelated equivalence queries, missing check kinds, untested UI behaviors,
-//     and missing formal_fixtures leaves even when every other check passes.
+// EvaluateProfileEvidence enforces every derived obligation independently using
+// DefaultEvaluationPolicy (R06, R11, R15, R17).
 func EvaluateProfileEvidence(
 	obligations []DerivedObligation,
 	designOutcomes []*oath.VerifierOutcome,
 	implOutcomes []*oath.VerifierOutcome,
 	candCommit string,
+) (*ProfileEvaluation, error) {
+	return EvaluateProfileEvidenceWithPolicy(obligations, designOutcomes, implOutcomes, candCommit, DefaultEvaluationPolicy())
+}
+
+// EvaluateProfileEvidenceWithPolicy enforces every derived obligation independently
+// under the supplied verification policy (including optional ExpectedSalt enforcement):
+//   - Reuses valid decoupled design outcomes across code-only edits (subject_kind == "design")
+//   - Requires exact candCommit correspondence on implementation outcomes (subject_kind == "implementation")
+//   - Enforces Complete, IndependentObserver, IsolationTier/VerifiedTier2, ReplayStatus,
+//     axiom/assumption subset containment, duplicate-case rejection, TerminalCount==1,
+//     Independent==true across all protected impl checks, exact node prefix matching,
+//     and distinct passing cases per interface category.
+func EvaluateProfileEvidenceWithPolicy(
+	obligations []DerivedObligation,
+	designOutcomes []*oath.VerifierOutcome,
+	implOutcomes []*oath.VerifierOutcome,
+	candCommit string,
+	policy EvaluationPolicy,
 ) (*ProfileEvaluation, error) {
 	if len(obligations) == 0 {
 		return nil, oath.NewGateError(oath.StatusPolicyViolation, oath.ReasonZeroTestSuite, "profile obligations must not be empty", false, nil)
@@ -405,7 +489,7 @@ func EvaluateProfileEvidence(
 			matched := false
 			var failReason string
 			for _, out := range candidates {
-				if err := validateDesignOutcome(ob, out); err == nil {
+				if err := validateDesignOutcome(ob, out, policy); err == nil {
 					matched = true
 					break
 				} else {
@@ -453,7 +537,7 @@ func EvaluateProfileEvidence(
 			matched := false
 			lastReason := fmt.Sprintf("missing implementation outcome (%s) at commit %s", ob.CheckKind, candCommit)
 			for _, out := range candidates {
-				if err := validateImplOutcome(ob, out, candCommit); err == nil {
+				if err := validateImplOutcome(ob, out, candCommit, policy); err == nil {
 					matched = true
 					break
 				} else {
@@ -497,15 +581,62 @@ func EvaluateProfileEvidence(
 	return eval, nil
 }
 
-func validateDesignOutcome(ob DerivedObligation, out *oath.VerifierOutcome) error {
+func validateOutcomeHeader(kind string, out *oath.VerifierOutcome, policy EvaluationPolicy) error {
 	if out.DomainVerdict != oath.VerdictPass {
-		return fmt.Errorf("design outcome verdict %q != pass", out.DomainVerdict)
+		return fmt.Errorf("%s outcome verdict %q != pass", kind, out.DomainVerdict)
 	}
 	if !out.ExecutionError.IsExplicitNull() {
-		return fmt.Errorf("design outcome execution_error must be explicit null")
+		return fmt.Errorf("%s outcome execution_error must be explicit null", kind)
 	}
-	if strings.TrimSpace(out.Salt) == "" {
-		return fmt.Errorf("design outcome missing salt")
+	if policy.RequireComplete && !out.Complete {
+		return fmt.Errorf("%s outcome is incomplete", kind)
+	}
+	if policy.RequireIndependentObserver && !out.IndependentObserver {
+		return fmt.Errorf("%s outcome lacks independent observer", kind)
+	}
+	if policy.MinIsolationTier > 0 && out.ActualIsolationTier < policy.MinIsolationTier {
+		return fmt.Errorf("%s outcome isolation tier %d < required %d", kind, out.ActualIsolationTier, policy.MinIsolationTier)
+	}
+	if policy.RequireVerifiedTier2 && !out.ActualIsolationProps.VerifiedTier2() {
+		return fmt.Errorf("%s outcome lacks verified Tier-2 isolation properties", kind)
+	}
+	if policy.RequireSalt && strings.TrimSpace(out.Salt) == "" {
+		return fmt.Errorf("%s outcome missing salt", kind)
+	}
+	if policy.ExpectedSalt != "" && out.Salt != policy.ExpectedSalt {
+		return fmt.Errorf("%s outcome salt mismatch", kind)
+	}
+	if err := checkSubset(kind+" observed_axioms", out.ObservedAxioms, out.PermittedAxioms); err != nil {
+		return err
+	}
+	if err := checkSubset(kind+" observed_assumptions", out.ObservedAssumptions, out.PermittedAssumptions); err != nil {
+		return err
+	}
+	return nil
+}
+
+func checkSubset(label string, observed, permitted []string) error {
+	if len(observed) == 0 {
+		return nil
+	}
+	allowed := make(map[string]bool, len(permitted))
+	for _, p := range permitted {
+		allowed[p] = true
+	}
+	for _, o := range observed {
+		if !allowed[o] {
+			return fmt.Errorf("%s contains unpermitted entry %q", label, o)
+		}
+	}
+	return nil
+}
+
+func validateDesignOutcome(ob DerivedObligation, out *oath.VerifierOutcome, policy EvaluationPolicy) error {
+	if err := validateOutcomeHeader("design", out, policy); err != nil {
+		return err
+	}
+	if policy.RequireDesignReplayed && out.ReplayStatus != "replayed" {
+		return fmt.Errorf("design outcome replay_status %q != replayed", out.ReplayStatus)
 	}
 	if out.EvidenceKind != ob.CheckKind {
 		return fmt.Errorf("unrelated query evidence_kind %q != required %q", out.EvidenceKind, ob.CheckKind)
@@ -533,15 +664,87 @@ func validateDesignOutcome(ob DerivedObligation, out *oath.VerifierOutcome) erro
 	return nil
 }
 
-func validateImplOutcome(ob DerivedObligation, out *oath.VerifierOutcome, candCommit string) error {
-	if out.DomainVerdict != oath.VerdictPass {
-		return fmt.Errorf("implementation outcome verdict %q != pass", out.DomainVerdict)
+func matchesNodeID(caseID, nodeID string) bool {
+	if nodeID == "" {
+		return true
 	}
-	if !out.ExecutionError.IsExplicitNull() {
-		return fmt.Errorf("implementation outcome execution_error must be explicit null")
+	return caseID == nodeID || strings.HasPrefix(caseID, nodeID+"/")
+}
+
+func caseMatchesCategory(oc oath.ObservedCase, nodeID, cat string) bool {
+	if oc.Status != oath.CasePass || !oc.Independent || oc.TerminalCount != 1 {
+		return false
 	}
-	if strings.TrimSpace(out.Salt) == "" {
-		return fmt.Errorf("implementation outcome missing salt")
+	if !matchesNodeID(oc.ID, nodeID) {
+		return false
+	}
+	catLower := strings.ToLower(cat)
+	// Match against exact segment tokens in the suffix after nodeID/ or in Leaf.
+	suffix := oc.ID
+	if nodeID != "" && strings.HasPrefix(oc.ID, nodeID+"/") {
+		suffix = strings.TrimPrefix(oc.ID, nodeID+"/")
+	}
+	checkField := func(s string) bool {
+		tokens := strings.FieldsFunc(strings.ToLower(s), func(r rune) bool {
+			return r == '/' || r == '_' || r == '-' || r == '.' || r == ':' || r == ' '
+		})
+		for _, tok := range tokens {
+			if tok == catLower {
+				return true
+			}
+		}
+		return false
+	}
+	return checkField(suffix) || checkField(oc.Leaf)
+}
+
+func matchDistinctCategoryCases(categories []string, candidates []oath.ObservedCase, nodeID string) bool {
+	if len(categories) == 0 {
+		return true
+	}
+	// Build adjacency: for each category index, which candidate case indices match.
+	adj := make([][]int, len(categories))
+	for ci, cat := range categories {
+		for oi, oc := range candidates {
+			if caseMatchesCategory(oc, nodeID, cat) {
+				adj[ci] = append(adj[ci], oi)
+			}
+		}
+		if len(adj[ci]) == 0 {
+			return false
+		}
+	}
+	// Bipartite matching ensures each distinct oc.ID satisfies at most ONE category.
+	matchCase := make([]int, len(candidates))
+	for i := range matchCase {
+		matchCase[i] = -1
+	}
+	var augment func(catIdx int, visited []bool) bool
+	augment = func(catIdx int, visited []bool) bool {
+		for _, oi := range adj[catIdx] {
+			if visited[oi] {
+				continue
+			}
+			visited[oi] = true
+			if matchCase[oi] == -1 || augment(matchCase[oi], visited) {
+				matchCase[oi] = catIdx
+				return true
+			}
+		}
+		return false
+	}
+	for ci := range categories {
+		visited := make([]bool, len(candidates))
+		if !augment(ci, visited) {
+			return false
+		}
+	}
+	return true
+}
+
+func validateImplOutcome(ob DerivedObligation, out *oath.VerifierOutcome, candCommit string, policy EvaluationPolicy) error {
+	if err := validateOutcomeHeader("implementation", out, policy); err != nil {
+		return err
 	}
 	if out.Implementation.ProducingCommit != candCommit {
 		return fmt.Errorf("implementation outcome producing_commit %q != candidate commit %q", out.Implementation.ProducingCommit, candCommit)
@@ -550,17 +753,26 @@ func validateImplOutcome(ob DerivedObligation, out *oath.VerifierOutcome, candCo
 		return fmt.Errorf("implementation outcome platform %q != required %q", out.Platform, ob.Platform)
 	}
 
-	// Map observed cases by ID.
+	// Reject duplicate case IDs and non-unit TerminalCount across all observed cases.
 	obsByID := make(map[string]oath.ObservedCase, len(out.Implementation.ObservedCases))
 	var passedForNode int
 	for _, oc := range out.Implementation.ObservedCases {
+		if strings.TrimSpace(oc.ID) == "" {
+			return fmt.Errorf("implementation outcome contains empty observed case ID")
+		}
+		if _, dup := obsByID[oc.ID]; dup {
+			return fmt.Errorf("duplicate observed case ID %q for %s", oc.ID, ob.ID)
+		}
+		if oc.TerminalCount != 1 {
+			return fmt.Errorf("observed case %q has terminal_count=%d (must be 1)", oc.ID, oc.TerminalCount)
+		}
 		obsByID[oc.ID] = oc
-		if oc.Status == oath.CasePass && (ob.NodeID == "" || strings.HasPrefix(oc.ID, ob.NodeID+"/") || oc.ID == ob.NodeID || strings.Contains(oc.ID, ob.NodeID)) {
+		if oc.Status == oath.CasePass && oc.Independent && matchesNodeID(oc.ID, ob.NodeID) {
 			passedForNode++
 		}
 	}
 
-	// Verify every required case passed cleanly (zero skips, zero failures).
+	// Verify every required case passed cleanly (zero skips, zero failures, Independent == true).
 	for _, reqID := range ob.RequiredCases {
 		oc, ok := obsByID[reqID]
 		if !ok {
@@ -572,47 +784,57 @@ func validateImplOutcome(ob DerivedObligation, out *oath.VerifierOutcome, candCo
 		if oc.Status != oath.CasePass {
 			return fmt.Errorf("required case %q failed with status %q", reqID, oc.Status)
 		}
-		if ob.CheckKind == CheckBlackboxTests && !oc.Independent {
-			return fmt.Errorf("blackbox interface case %q lacks independent acceptance", reqID)
+		if !oc.Independent {
+			return fmt.Errorf("required %s case %q lacks independent acceptance", ob.CheckKind, reqID)
 		}
 	}
 
-	// For interface contracts, verify all 3 categories (success, boundary, error) appear in case IDs/leaves.
+	// For interface contracts, verify DISTINCT independent passing cases cover all required categories.
 	if ob.CheckKind == CheckBlackboxTests {
-		for _, cat := range ob.RequiredCategories {
-			found := false
-			for _, oc := range out.Implementation.ObservedCases {
-				if oc.Status == oath.CasePass && oc.Independent &&
-					(strings.Contains(strings.ToLower(oc.ID), cat) || strings.Contains(strings.ToLower(oc.Leaf), cat)) {
-					if ob.NodeID == "" || strings.Contains(oc.ID, ob.NodeID) || strings.Contains(oc.Test, ob.NodeID) {
-						found = true
-						break
-					}
-				}
-			}
-			if !found {
-				return fmt.Errorf("missing independent passing %q blackbox case for %s", cat, ob.ID)
-			}
+		if !matchDistinctCategoryCases(ob.RequiredCategories, out.Implementation.ObservedCases, ob.NodeID) {
+			return fmt.Errorf("missing distinct independent passing blackbox cases covering categories %v for %s", ob.RequiredCategories, ob.ID)
 		}
 	}
 
-	// For formal_fixtures, require explicit passing fixture for the leaf even if RequiredCases wasn't enumerated.
+	// For formal_fixtures, require explicit independent passing fixture matching exact leaf prefix even if RequiredCases wasn't enumerated.
 	if ob.CheckKind == CheckFormalFixtures && len(ob.RequiredCases) == 0 && passedForNode == 0 {
-		return fmt.Errorf("missing passing formal_fixtures case for leaf %q", ob.NodeID)
+		return fmt.Errorf("missing independent passing formal_fixtures case for leaf %q", ob.NodeID)
 	}
 
 	return nil
 }
 
-func computeDomainDigest(g *spec.ContractGraph) (string, error) {
+func computeScopedDomainDigest(g *spec.ContractGraph, factRefs, defRefs []string) (string, error) {
+	factWant := make(map[string]bool, len(factRefs))
+	for _, fr := range factRefs {
+		factWant[fr] = true
+	}
+	var scopedFacts []spec.DomainFact
+	for _, f := range g.DomainFacts {
+		if f.Global || factWant[f.ID] {
+			scopedFacts = append(scopedFacts, f)
+		}
+	}
+	sort.Slice(scopedFacts, func(i, j int) bool { return scopedFacts[i].ID < scopedFacts[j].ID })
+
+	scopedDefs := make(map[string]string)
+	for _, dr := range defRefs {
+		if val, ok := g.Definitions[dr]; ok {
+			scopedDefs[dr] = val
+		}
+	}
+	if len(scopedDefs) == 0 {
+		scopedDefs = nil
+	}
+
 	return receipt.SHA256Canonical(struct {
 		Facts       []spec.DomainFact `json:"facts"`
 		Definitions map[string]string `json:"definitions"`
 		Assumptions []string          `json:"global_assumptions"`
 		Exclusions  []string          `json:"exclusions"`
 	}{
-		Facts:       g.DomainFacts,
-		Definitions: g.Definitions,
+		Facts:       scopedFacts,
+		Definitions: scopedDefs,
 		Assumptions: g.GlobalAssumptions,
 		Exclusions:  g.Exclusions,
 	})

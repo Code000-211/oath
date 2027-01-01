@@ -283,3 +283,132 @@ func TestParseStreamRejectsDuplicateKeysAndUnpinnedFormat(t *testing.T) {
 		t.Fatalf("expected StreamValid=false when suite lacks terminal event")
 	}
 }
+
+// Regression tests for P0-13, P0-14, P1-07.
+func TestValidateInvocationStrictAllowlistAndEnv(t *testing.T) {
+	badInvocations := map[string][]string{
+		"max_fail_space":      append(baseArgs(), "--max-fail", "1"),
+		"max_fail_eq":         append(baseArgs(), "--max-fail=1"),
+		"filter_short_E":      append(baseArgs(), "-E", "none()"),
+		"filterset":           append(baseArgs(), "--filterset", "none()"),
+		"filter_expr":         append(baseArgs(), "--filter-expr", "none()"),
+		"run_ignored":         append(baseArgs(), "--run-ignored", "ignored-only"),
+		"skip_flag":           append(baseArgs(), "--skip", "important"),
+		"tool_config_file":    append(baseArgs(), "--tool-config-file", "evil:/tmp/c.toml"),
+		"user_config_file":    append(baseArgs(), "--user-config-file", "/tmp/u.toml"),
+		"package_drop":        append(baseArgs(), "-p", "single-crate"),
+		"lib_drop":            append(baseArgs(), "--lib"),
+		"test_drop":           append(baseArgs(), "--test", "only_one"),
+		"trailing_positional": append(baseArgs(), "--", "single_test"),
+		"unknown_flag":        append(baseArgs(), "--mystery-flag"),
+		"missing_profile": {
+			"run", "--retries", "0", "--no-fail-fast", "--ignore-default-filter",
+			"--config-file", "/protected/nextest.toml", "--partition", "count:1/2",
+			"--message-format", "libtest-json-plus",
+		},
+		"missing_message_format": {
+			"run", "--retries", "0", "--no-fail-fast", "--ignore-default-filter",
+			"--profile", "ci", "--config-file", "/protected/nextest.toml", "--partition", "count:1/2",
+		},
+	}
+	for name, args := range badInvocations {
+		if err := ValidateInvocation(args, baseConfig()); err == nil {
+			t.Fatalf("%s: expected rejection, got nil", name)
+		}
+	}
+
+	blockedEnvs := []map[string]string{
+		{"NEXTEST_FAIL_FAST": "1"},
+		{"NEXTEST_MAX_FAIL": "1"},
+		{"NEXTEST_PARTITION": "count:1/1"},
+		{"NEXTEST_RUN_IGNORED": "ignored-only"},
+		{"NEXTEST_NO_FAIL_FAST": "true"},
+		{"NEXTEST_NO_FAIL_FAST": "0"},
+		{"RUSTFLAGS": "-C debug-assertions=no"},
+		{"CARGO_ENCODED_RUSTFLAGS": "--cfg=skip_tests"},
+		{"RUSTC_WRAPPER": "/tmp/evil"},
+		{"CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUNNER": "/tmp/evil"},
+		{"LD_PRELOAD": "/tmp/evil.so"},
+	}
+	for _, env := range blockedEnvs {
+		cfg := baseConfig()
+		cfg.Env = env
+		if err := ValidateInvocation(baseArgs(), cfg); err == nil {
+			t.Fatalf("expected env %v rejected, got nil", env)
+		}
+	}
+	// Explicit NEXTEST_NO_FAIL_FAST=1 is allowed.
+	okCfg := baseConfig()
+	okCfg.Env = map[string]string{"NEXTEST_NO_FAIL_FAST": "1"}
+	if err := ValidateInvocation(baseArgs(), okCfg); err != nil {
+		t.Fatalf("expected NEXTEST_NO_FAIL_FAST=1 allowed, got %v", err)
+	}
+}
+
+func TestParseStreamSuiteCounterReconciliationAndP107(t *testing.T) {
+	// P0-14: suite failed with 0 failing observed tests + filtered_out > 0 + test_count mismatch.
+	cases := map[string]string{
+		"filtered_out_nonzero": strings.Join([]string{
+			`{"type":"suite","event":"started","format_version":"0.1","test_count":1,"nextest":{"test_binary":"b"}}`,
+			`{"type":"test","event":"ok","name":"t1"}`,
+			`{"type":"suite","event":"ok","passed":1,"failed":0,"ignored":0,"filtered_out":5}`,
+		}, "\n"),
+		"suite_failed_no_failed_test": strings.Join([]string{
+			`{"type":"suite","event":"started","format_version":"0.1","test_count":1,"nextest":{"test_binary":"b"}}`,
+			`{"type":"test","event":"ok","name":"t1"}`,
+			`{"type":"suite","event":"failed","passed":1,"failed":9,"ignored":0,"filtered_out":0}`,
+		}, "\n"),
+		"test_count_mismatch": strings.Join([]string{
+			`{"type":"suite","event":"started","format_version":"0.1","test_count":10,"nextest":{"test_binary":"b"}}`,
+			`{"type":"test","event":"ok","name":"t1"}`,
+			`{"type":"suite","event":"ok","passed":1,"failed":0,"ignored":0,"filtered_out":0}`,
+		}, "\n"),
+		"passed_count_mismatch": strings.Join([]string{
+			`{"type":"suite","event":"started","format_version":"0.1","test_count":1,"nextest":{"test_binary":"b"}}`,
+			`{"type":"test","event":"failed","name":"t1"}`,
+			`{"type":"suite","event":"ok","passed":1,"failed":0,"ignored":0,"filtered_out":0}`,
+		}, "\n"),
+		"ignored_count_mismatch": strings.Join([]string{
+			`{"type":"suite","event":"started","format_version":"0.1","test_count":1,"nextest":{"test_binary":"b"}}`,
+			`{"type":"test","event":"ignored","name":"t1"}`,
+			`{"type":"suite","event":"ok","passed":0,"failed":0,"ignored":0,"filtered_out":0}`,
+		}, "\n"),
+		"suite_closed_without_started": strings.Join([]string{
+			`{"type":"suite","event":"ok","format_version":"0.1","passed":0,"failed":0,"ignored":0,"nextest":{"test_binary":"b"}}`,
+		}, "\n"),
+	}
+	for name, stream := range cases {
+		res, err := ParseStream(strings.NewReader(stream), ParseOptions{})
+		if err != nil {
+			t.Fatalf("%s: unexpected parse error: %v", name, err)
+		}
+		if res.StreamValid {
+			t.Fatalf("%s: expected StreamValid=false, got StreamValid=true", name)
+		}
+	}
+
+	// P1-07: missing format_version fails closed by default.
+	noFmt := strings.Join([]string{
+		`{"type":"suite","event":"started","test_count":1,"nextest":{"test_binary":"b"}}`,
+		`{"type":"test","event":"ok","name":"t1"}`,
+		`{"type":"suite","event":"ok","passed":1,"failed":0,"ignored":0}`,
+	}, "\n")
+	if res, err := ParseStream(strings.NewReader(noFmt), ParseOptions{}); err == nil || res.StreamValid {
+		t.Fatalf("expected missing format_version rejected by default, got valid=%v err=%v", res.StreamValid, err)
+	}
+	if res, err := ParseStream(strings.NewReader(noFmt), ParseOptions{AllowMissingFormatVersion: true}); err != nil || !res.StreamValid {
+		t.Fatalf("expected AllowMissingFormatVersion=true to pass, got valid=%v err=%v", res.StreamValid, err)
+	}
+
+	// P1-07: ambiguous test event with two open suites rejected.
+	ambig := strings.Join([]string{
+		`{"type":"suite","event":"started","format_version":"0.1","test_count":1,"nextest":{"test_binary":"b1"}}`,
+		`{"type":"suite","event":"started","format_version":"0.1","test_count":1,"nextest":{"test_binary":"b2"}}`,
+		`{"type":"test","event":"ok","name":"orphan_test"}`,
+		`{"type":"suite","event":"ok","passed":1,"failed":0,"ignored":0,"nextest":{"test_binary":"b1"}}`,
+		`{"type":"suite","event":"ok","passed":1,"failed":0,"ignored":0,"nextest":{"test_binary":"b2"}}`,
+	}, "\n")
+	if res, err := ParseStream(strings.NewReader(ambig), ParseOptions{}); err == nil || res.StreamValid {
+		t.Fatalf("expected ambiguous multi-suite test event rejected, got valid=%v err=%v", res.StreamValid, err)
+	}
+}

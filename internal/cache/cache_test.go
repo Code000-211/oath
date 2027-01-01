@@ -19,21 +19,32 @@ func testManifestDigest(tag string) string {
 	return ComputeSHA256Hex([]byte(tag))
 }
 
+func bindKeyAndOutcome(key *ResultCacheKey, out *oath.VerifierOutcome) {
+	binding, err := key.ComputeObservableBindingDigest()
+	if err != nil {
+		panic(err)
+	}
+	key.ObservableInputsDigest = binding
+	if out != nil {
+		out.ObservableInputsDigest = binding
+	}
+}
+
 func makeTestKeyAndOutcome(salt, trustDomain string, tier oath.IsolationTier) (ResultCacheKey, *oath.VerifierOutcome) {
 	md := testManifestDigest("manifest-" + trustDomain)
-	obsDigest := ComputeSHA256Hex([]byte("obs-" + salt + "-" + trustDomain))
 	polDigest := ComputeSHA256Hex([]byte("policy"))
+	checkedSubj := ComputeSHA256Hex([]byte("tested-obj"))
 	specID := "spec-v1"
 	key := ResultCacheKey{
 		Schema:                       ResultCacheKeySchema,
 		Salt:                         salt,
 		ProjectID:                    "proj-oath",
 		TrustDomain:                  trustDomain,
+		TrustEpoch:                   1,
 		ActualTier:                   tier,
 		SubjectKind:                  oath.SubjectKindImplementation,
 		ManifestDigest:               md,
-		ObservableInputsDigest:       obsDigest,
-		CheckedSubjectDigest:         ComputeSHA256Hex([]byte("checked-subj")),
+		CheckedSubjectDigest:         checkedSubj,
 		ObligationRevision:           "rev-1",
 		Purpose:                      "ci-gate",
 		GroupScopeDigest:             ComputeSHA256Hex([]byte("group-scope")),
@@ -50,7 +61,7 @@ func makeTestKeyAndOutcome(salt, trustDomain string, tier oath.IsolationTier) (R
 		Platform:                     "linux/amd64",
 		Profile:                      "go-default",
 		IsolationRequirements:        "tier2-verified",
-		ReplayRequirements:           "none",
+		ReplayRequirements:           "not_applicable",
 		AllowedAssumptions:           []string{"linux-kernel"},
 		Bounds:                       100,
 		Seed:                         "seed-42",
@@ -67,9 +78,8 @@ func makeTestKeyAndOutcome(salt, trustDomain string, tier oath.IsolationTier) (R
 		DependencyManifestDigest: key.DependencyManifestDigest,
 		PolicyDigest:             key.ApplicablePolicyDigest,
 		SpecIdentity:             key.ApplicableSpecIdentity,
-		TrustEpoch:               1,
+		TrustEpoch:               key.TrustEpoch,
 		Salt:                     key.Salt,
-		ObservableInputsDigest:   key.ObservableInputsDigest,
 		RunID:                    "run-1",
 		ShardID:                  "shard-0",
 		VerifierID:               key.VerifierID,
@@ -106,7 +116,7 @@ func makeTestKeyAndOutcome(salt, trustDomain string, tier oath.IsolationTier) (R
 			ProducingCommit:       "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
 			CandidateTree:         "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
 			SourceManifest:        oath.SourceManifest{SchemaVersion: oath.SchemaVersionSourceManifest, TreeOID: "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb", Digest: key.ManifestDigest},
-			TestedObjectDigest:    ComputeSHA256Hex([]byte("tested-obj")),
+			TestedObjectDigest:    checkedSubj,
 			EffectiveConfigDigest: ComputeSHA256Hex([]byte("eff-cfg")),
 			ExpectedScope:         []string{"pkg/a"},
 			ObservedCases: []oath.ObservedCase{
@@ -114,7 +124,22 @@ func makeTestKeyAndOutcome(salt, trustDomain string, tier oath.IsolationTier) (R
 			},
 		},
 	}
+	bindKeyAndOutcome(&key, out)
 	return key, out
+}
+
+func makeOpts(signer oath.SignerIdentity, key ResultCacheKey, reqTier oath.IsolationTier, now time.Time) LookupOptions {
+	return LookupOptions{
+		AllowedSigners:           []oath.SignerIdentity{signer},
+		ExpectedSalt:             key.Salt,
+		ExpectedObservableDigest: key.ObservableInputsDigest,
+		ExpectedPolicyDigest:     key.ApplicablePolicyDigest,
+		ExpectedSpecIdentity:     key.ApplicableSpecIdentity,
+		ExpectedManifestDigest:   key.ManifestDigest,
+		ExpectedTrustEpoch:       key.TrustEpoch,
+		RequiredTier:             reqTier,
+		Now:                      now,
+	}
 }
 
 func newTestSigner(t *testing.T, principal, role string, revoked bool, validAfter, validBefore *time.Time) (ed25519.PrivateKey, oath.SignerIdentity) {
@@ -170,14 +195,7 @@ func TestResultCacheHitMissAndKillSwitch(t *testing.T) {
 	priv, signer := newTestSigner(t, "ci-verifier", "verifier", false, nil, nil)
 	key, out := makeTestKeyAndOutcome("salt-1", "protected-ci", oath.Tier2)
 	env := signOutcome(t, out, priv, signer.KeyID)
-
-	opts := LookupOptions{
-		AllowedSigners:           []oath.SignerIdentity{signer},
-		ExpectedSalt:             key.Salt,
-		ExpectedObservableDigest: key.ObservableInputsDigest,
-		RequiredTier:             oath.Tier2,
-		Now:                      now,
-	}
+	opts := makeOpts(signer, key, oath.Tier2, now)
 
 	// Cold miss before store.
 	res, err := c.Lookup(key, opts)
@@ -212,6 +230,23 @@ func TestResultCacheHitMissAndKillSwitch(t *testing.T) {
 		}
 	}
 
+	// Missing live CI expectations fail closed (P1-02).
+	for _, tc := range []struct {
+		name string
+		mod  func(*LookupOptions)
+	}{
+		{"MissingPolicyDigest", func(o *LookupOptions) { o.ExpectedPolicyDigest = "" }},
+		{"MissingSpecIdentity", func(o *LookupOptions) { o.ExpectedSpecIdentity = "" }},
+		{"MissingManifestDigest", func(o *LookupOptions) { o.ExpectedManifestDigest = "" }},
+	} {
+		o := opts
+		tc.mod(&o)
+		got, err := c.Lookup(key, o)
+		if err != nil || got.Hit {
+			t.Fatalf("%s expected miss in CI mode, got %+v err=%v", tc.name, got, err)
+		}
+	}
+
 	// Kill-switch turns every lookup into a miss immediately without breaking execution.
 	c.Disable()
 	if c.Enabled() {
@@ -235,7 +270,6 @@ func TestResultCacheAllKeyFieldsContributeToDigest(t *testing.T) {
 		t.Fatalf("base Digest: %v", err)
 	}
 
-	// Verify key mutations across observable inputs change the canonical digest.
 	mutations := []struct {
 		name string
 		mod  func(*ResultCacheKey)
@@ -243,6 +277,7 @@ func TestResultCacheAllKeyFieldsContributeToDigest(t *testing.T) {
 		{"salt", func(k *ResultCacheKey) { k.Salt = "salt-2" }},
 		{"project_id", func(k *ResultCacheKey) { k.ProjectID = "proj-2" }},
 		{"trust_domain", func(k *ResultCacheKey) { k.TrustDomain = "domain-b" }},
+		{"trust_epoch", func(k *ResultCacheKey) { k.TrustEpoch = 2 }},
 		{"actual_tier", func(k *ResultCacheKey) { k.ActualTier = oath.Tier1 }},
 		{"subject_kind", func(k *ResultCacheKey) { k.SubjectKind = oath.SubjectKindDesign }},
 		{"manifest_digest", func(k *ResultCacheKey) { k.ManifestDigest = testManifestDigest("other") }},
@@ -286,6 +321,103 @@ func TestResultCacheAllKeyFieldsContributeToDigest(t *testing.T) {
 	}
 }
 
+func TestResultCacheP0_02BoundFieldsAndFailClosedAssumptions(t *testing.T) {
+	baseDir := filepath.Join(t.TempDir(), "oath-cache")
+	c, err := NewResultCache(baseDir, true, true)
+	if err != nil {
+		t.Fatalf("NewResultCache: %v", err)
+	}
+	now := time.Date(2027, 1, 1, 12, 0, 0, 0, time.UTC)
+	priv, signer := newTestSigner(t, "ci-verifier", "verifier", false, nil, nil)
+
+	// 1. nil AllowedAssumptions MUST enforce ZERO allowed assumptions.
+	k, o := makeTestKeyAndOutcome("salt-nil-a", "dom-nil-a", oath.Tier2)
+	k.AllowedAssumptions = nil
+	o.ObservedAssumptions = []string{"unproved_axiom"}
+	bindKeyAndOutcome(&k, o)
+	if err := c.Store(k, signOutcome(t, o, priv, signer.KeyID), makeOpts(signer, k, oath.Tier2, now)); err == nil {
+		t.Fatal("expected nil AllowedAssumptions to reject non-empty ObservedAssumptions")
+	}
+
+	// 2. CheckedSubjectDigest mismatch against TestedObjectDigest rejected.
+	k, o = makeTestKeyAndOutcome("salt-subj", "dom-subj", oath.Tier2)
+	k.CheckedSubjectDigest = ComputeSHA256Hex([]byte("expected-other"))
+	bindKeyAndOutcome(&k, o)
+	if err := c.Store(k, signOutcome(t, o, priv, signer.KeyID), makeOpts(signer, k, oath.Tier2, now)); err == nil {
+		t.Fatal("expected CheckedSubjectDigest mismatch to be rejected")
+	}
+
+	// 3. ReplayRequirements="replayed" rejects ReplayStatus="unreplayed".
+	k, o = makeTestKeyAndOutcome("salt-rep", "dom-rep", oath.Tier2)
+	k.ReplayRequirements = "replayed"
+	o.ReplayStatus = "unreplayed"
+	bindKeyAndOutcome(&k, o)
+	if err := c.Store(k, signOutcome(t, o, priv, signer.KeyID), makeOpts(signer, k, oath.Tier2, now)); err == nil {
+		t.Fatal("expected unreplayed outcome to fail ReplayRequirements=replayed")
+	}
+
+	// 4. ObservedAxioms must be subset of PermittedAxioms.
+	k, o = makeTestKeyAndOutcome("salt-ax", "dom-ax", oath.Tier2)
+	o.ObservedAxioms = []string{"EvilAxiom"}
+	o.PermittedAxioms = []string{"propext"}
+	bindKeyAndOutcome(&k, o)
+	if err := c.Store(k, signOutcome(t, o, priv, signer.KeyID), makeOpts(signer, k, oath.Tier2, now)); err == nil {
+		t.Fatal("expected unpermitted ObservedAxioms to be rejected")
+	}
+
+	// 5. Tier 2+ requires IndependentObserver and non-candidate_self.
+	k, o = makeTestKeyAndOutcome("salt-obs", "dom-obs", oath.Tier2)
+	o.IndependentObserver = false
+	o.OracleIndependence = "candidate_self"
+	bindKeyAndOutcome(&k, o)
+	if err := c.Store(k, signOutcome(t, o, priv, signer.KeyID), makeOpts(signer, k, oath.Tier2, now)); err == nil {
+		t.Fatal("expected candidate_self/non-independent Tier 2 outcome to be rejected")
+	}
+
+	// 6. TrustEpoch mismatch invalidates Lookup even when policy digest matches.
+	k, o = makeTestKeyAndOutcome("salt-ep", "dom-ep", oath.Tier2)
+	opts := makeOpts(signer, k, oath.Tier2, now)
+	if err := c.Store(k, signOutcome(t, o, priv, signer.KeyID), opts); err != nil {
+		t.Fatalf("Store trust_epoch=1: %v", err)
+	}
+	opts.ExpectedTrustEpoch = 2
+	if res, err := c.Lookup(k, opts); err != nil || res.Hit {
+		t.Fatalf("expected trust_epoch bump to invalidate cached hit, got res=%+v err=%v", res, err)
+	}
+
+	// 7. Entry-wrapper substitution (different GroupScopeDigest/ExtraInputs reusing signed outcome) rejected.
+	kA, oA := makeTestKeyAndOutcome("salt-sub", "dom-sub", oath.Tier2)
+	envA := signOutcome(t, oA, priv, signer.KeyID)
+	kB := kA
+	kB.GroupScopeDigest = ComputeSHA256Hex([]byte("other-scope"))
+	kB.ExtraInputs = map[string]string{"mode": "evil"}
+	// Keep kB.ObservableInputsDigest pointing to oA's signed digest (attacker wrapper substitution).
+	optsB := makeOpts(signer, kB, oath.Tier2, now)
+	if err := c.Store(kB, envA, optsB); err == nil {
+		t.Fatal("expected key-binding substitution attack (swapped GroupScopeDigest/ExtraInputs) to be rejected")
+	}
+
+	// 8. Incomplete outcome or unverified Tier 2 properties rejected on Store (P1-02).
+	k, o = makeTestKeyAndOutcome("salt-inc", "dom-inc", oath.Tier2)
+	o.Complete = false
+	bindKeyAndOutcome(&k, o)
+	if err := c.Store(k, signOutcome(t, o, priv, signer.KeyID), makeOpts(signer, k, oath.Tier2, now)); err == nil {
+		t.Fatal("expected Store to reject incomplete outcome")
+	}
+	k, o = makeTestKeyAndOutcome("salt-unv2", "dom-unv2", oath.Tier2)
+	o.ActualIsolationProps.NetworkDenied = false
+	bindKeyAndOutcome(&k, o)
+	if err := c.Store(k, signOutcome(t, o, priv, signer.KeyID), makeOpts(signer, k, oath.Tier2, now)); err == nil {
+		t.Fatal("expected Store to reject unverified Tier 2 properties")
+	}
+
+	// 9. Tier 3 symmetry on Store when RequiredTier == Tier3 even if key.ActualTier == Tier2 (P2-06).
+	k, o = makeTestKeyAndOutcome("salt-t3sym", "dom-t3sym", oath.Tier2)
+	if err := c.Store(k, signOutcome(t, o, priv, signer.KeyID), makeOpts(signer, k, oath.Tier3, now)); err == nil {
+		t.Fatal("expected Store to reject when opts.RequiredTier == Tier3")
+	}
+}
+
 func TestResultCacheRejectsAdmissionReceiptAndRevokedExpiredAndSaltLeak(t *testing.T) {
 	baseDir := filepath.Join(t.TempDir(), "oath-cache")
 	c, err := NewResultCache(baseDir, true, true)
@@ -296,13 +428,7 @@ func TestResultCacheRejectsAdmissionReceiptAndRevokedExpiredAndSaltLeak(t *testi
 	priv, signer := newTestSigner(t, "ci-verifier", "verifier", false, nil, nil)
 	key, out := makeTestKeyAndOutcome("salt-A", "domain-a", oath.Tier2)
 	env := signOutcome(t, out, priv, signer.KeyID)
-	opts := LookupOptions{
-		AllowedSigners:           []oath.SignerIdentity{signer},
-		ExpectedSalt:             "salt-A",
-		ExpectedObservableDigest: key.ObservableInputsDigest,
-		RequiredTier:             oath.Tier2,
-		Now:                      now,
-	}
+	opts := makeOpts(signer, key, oath.Tier2, now)
 
 	// Never cache AdmissionReceipt!
 	_, admPriv, admPub, _ := receipt.GenerateEd25519Keypair()
@@ -358,10 +484,7 @@ func TestResultCacheRejectsAdmissionReceiptAndRevokedExpiredAndSaltLeak(t *testi
 	// Tier downgrade MUST invalidate cached entry (required Tier 2 vs cached Tier 1).
 	t1Key, t1Out := makeTestKeyAndOutcome("salt-t1", "domain-t1", oath.Tier1)
 	t1Env := signOutcome(t, t1Out, priv, signer.KeyID)
-	t1Opts := opts
-	t1Opts.ExpectedSalt = t1Key.Salt
-	t1Opts.ExpectedObservableDigest = t1Key.ObservableInputsDigest
-	t1Opts.RequiredTier = oath.Tier1
+	t1Opts := makeOpts(signer, t1Key, oath.Tier1, now)
 	if err := c.Store(t1Key, t1Env, t1Opts); err != nil {
 		t.Fatalf("Store tier1: %v", err)
 	}
@@ -390,12 +513,32 @@ func TestResultCacheRejectsAdmissionReceiptAndRevokedExpiredAndSaltLeak(t *testi
 	if err := os.WriteFile(filepath.Join(partDir, failDigest+".json"), rawFail, 0o600); err != nil {
 		t.Fatalf("write fail entry: %v", err)
 	}
-	failOpts := opts
-	failOpts.ExpectedSalt = failKey.Salt
-	failOpts.ExpectedObservableDigest = failKey.ObservableInputsDigest
+	failOpts := makeOpts(signer, failKey, oath.Tier2, now)
 	res, err = c.Lookup(failKey, failOpts)
 	if err != nil || res.Hit || res.MissReason != oath.ReasonRequiredCaseFailed {
 		t.Fatalf("expected signed failing outcome rejected, got %+v err=%v", res, err)
+	}
+
+	// Oversized (>16 MiB) cache entry MUST be rejected without OOM (P1-02).
+	bigKey, _ := makeTestKeyAndOutcome("salt-big", "domain-big", oath.Tier2)
+	bigDigest, _ := bigKey.Digest()
+	bigPart := c.PartitionDir(bigKey.ActualTier, bigKey.TrustDomain)
+	if err := os.MkdirAll(bigPart, 0o700); err != nil {
+		t.Fatalf("mkdir big: %v", err)
+	}
+	bigPath := filepath.Join(bigPart, bigDigest+".json")
+	f, err := os.Create(bigPath)
+	if err != nil {
+		t.Fatalf("create big: %v", err)
+	}
+	if err := f.Truncate(maxCacheEntryBytes + 1024); err != nil {
+		_ = f.Close()
+		t.Fatalf("truncate big: %v", err)
+	}
+	_ = f.Close()
+	res, err = c.Lookup(bigKey, makeOpts(signer, bigKey, oath.Tier2, now))
+	if err != nil || res.Hit {
+		t.Fatalf("expected oversized cache entry to miss safely, got %+v err=%v", res, err)
 	}
 }
 
@@ -417,6 +560,19 @@ func TestResultCachePhysicalIsolationTier3SymlinksAndCIPaths(t *testing.T) {
 		t.Fatal("expected world-writable baseDir to be rejected")
 	}
 
+	// 2b. Symlink baseDir rejected (P0-01).
+	realBase := filepath.Join(t.TempDir(), "real-base")
+	if err := os.MkdirAll(realBase, 0o700); err != nil {
+		t.Fatalf("mkdir realBase: %v", err)
+	}
+	symBase := filepath.Join(t.TempDir(), "sym-base")
+	if err := os.Symlink(realBase, symBase); err != nil {
+		t.Fatalf("symlink symBase: %v", err)
+	}
+	if _, err := NewResultCache(symBase, true, true); err == nil {
+		t.Fatal("expected symlinked baseDir to be rejected")
+	}
+
 	// 3. Tier 3 preserves cold starts (Store rejected, Lookup returns cold miss).
 	baseDir := filepath.Join(t.TempDir(), "clean-cache")
 	c, err := NewResultCache(baseDir, true, true)
@@ -424,15 +580,10 @@ func TestResultCachePhysicalIsolationTier3SymlinksAndCIPaths(t *testing.T) {
 		t.Fatalf("NewResultCache: %v", err)
 	}
 	priv, signer := newTestSigner(t, "ci-verifier", "verifier", false, nil, nil)
+	now := time.Now().UTC()
 	t3Key, t3Out := makeTestKeyAndOutcome("salt-t3", "held-out", oath.Tier3)
 	t3Env := signOutcome(t, t3Out, priv, signer.KeyID)
-	t3Opts := LookupOptions{
-		AllowedSigners:           []oath.SignerIdentity{signer},
-		ExpectedSalt:             t3Key.Salt,
-		ExpectedObservableDigest: t3Key.ObservableInputsDigest,
-		RequiredTier:             oath.Tier3,
-		Now:                      time.Now().UTC(),
-	}
+	t3Opts := makeOpts(signer, t3Key, oath.Tier3, now)
 	if err := c.Store(t3Key, t3Env, t3Opts); err == nil {
 		t.Fatal("expected Store to reject Tier 3 mutable cache write")
 	} else {
@@ -446,16 +597,10 @@ func TestResultCachePhysicalIsolationTier3SymlinksAndCIPaths(t *testing.T) {
 		t.Fatalf("expected Tier 3 cold start miss, got %+v err=%v", res, err)
 	}
 
-	// 4. Symlink escaping partition directory MUST be rejected.
+	// 4. Symlink escaping partition directory (entry) MUST be rejected.
 	t2Key, t2Out := makeTestKeyAndOutcome("salt-sym", "domain-sym", oath.Tier2)
 	t2Env := signOutcome(t, t2Out, priv, signer.KeyID)
-	t2Opts := LookupOptions{
-		AllowedSigners:           []oath.SignerIdentity{signer},
-		ExpectedSalt:             t2Key.Salt,
-		ExpectedObservableDigest: t2Key.ObservableInputsDigest,
-		RequiredTier:             oath.Tier2,
-		Now:                      time.Now().UTC(),
-	}
+	t2Opts := makeOpts(signer, t2Key, oath.Tier2, now)
 	if err := c.Store(t2Key, t2Env, t2Opts); err != nil {
 		t.Fatalf("Store tier2: %v", err)
 	}
@@ -473,6 +618,55 @@ func TestResultCachePhysicalIsolationTier3SymlinksAndCIPaths(t *testing.T) {
 	} else if !strings.Contains(err.Error(), oath.ReasonCacheIsolationViolation) {
 		t.Fatalf("expected cache isolation violation, got %v", err)
 	}
+
+	// 5. Symlinked lockPath MUST be rejected (P0-01).
+	lockKey, lockOut := makeTestKeyAndOutcome("salt-sym-lock", "domain-sym-lock", oath.Tier2)
+	lockPart := c.PartitionDir(lockKey.ActualTier, lockKey.TrustDomain)
+	if err := os.MkdirAll(lockPart, 0o700); err != nil {
+		t.Fatalf("mkdir lockPart: %v", err)
+	}
+	if err := os.Symlink(outsideFile, filepath.Join(lockPart, ".cache.lock")); err != nil {
+		t.Fatalf("symlink lock: %v", err)
+	}
+	if err := c.Store(lockKey, signOutcome(t, lockOut, priv, signer.KeyID), makeOpts(signer, lockKey, oath.Tier2, now)); err == nil {
+		t.Fatal("expected symlinked .cache.lock to be rejected in Store")
+	}
+	if _, err := c.Lookup(lockKey, makeOpts(signer, lockKey, oath.Tier2, now)); err == nil {
+		t.Fatal("expected symlinked .cache.lock to be rejected in Lookup")
+	}
+
+	// 6. Symlinked trustDomain partition directory escaping baseDir MUST be rejected (P0-01).
+	extPart := filepath.Join(t.TempDir(), "external", "tier2", "domain-esc")
+	if err := os.MkdirAll(extPart, 0o700); err != nil {
+		t.Fatalf("mkdir extPart: %v", err)
+	}
+	tier2Dir := filepath.Join(baseDir, "tier2")
+	if err := os.MkdirAll(tier2Dir, 0o700); err != nil {
+		t.Fatalf("mkdir tier2Dir: %v", err)
+	}
+	if err := os.Symlink(extPart, filepath.Join(tier2Dir, "domain-esc")); err != nil {
+		t.Fatalf("symlink partition: %v", err)
+	}
+	escKey, escOut := makeTestKeyAndOutcome("salt-esc", "domain-esc", oath.Tier2)
+	if err := c.Store(escKey, signOutcome(t, escOut, priv, signer.KeyID), makeOpts(signer, escKey, oath.Tier2, now)); err == nil {
+		t.Fatal("expected symlinked partition dir escaping baseDir to be rejected in Store")
+	}
+	if _, err := c.Lookup(escKey, makeOpts(signer, escKey, oath.Tier2, now)); err == nil {
+		t.Fatal("expected symlinked partition dir escaping baseDir to be rejected in Lookup")
+	}
+
+	// 7. Symlinked tier<N> directory MUST be rejected (P0-01).
+	tier1Ext := filepath.Join(t.TempDir(), "external-tier1")
+	if err := os.MkdirAll(tier1Ext, 0o700); err != nil {
+		t.Fatalf("mkdir tier1Ext: %v", err)
+	}
+	if err := os.Symlink(tier1Ext, filepath.Join(baseDir, "tier1")); err != nil {
+		t.Fatalf("symlink tier1: %v", err)
+	}
+	t1Key, t1Out := makeTestKeyAndOutcome("salt-t1esc", "domain-t1esc", oath.Tier1)
+	if err := c.Store(t1Key, signOutcome(t, t1Out, priv, signer.KeyID), makeOpts(signer, t1Key, oath.Tier1, now)); err == nil {
+		t.Fatal("expected symlinked tier1 dir to be rejected")
+	}
 }
 
 func TestResultCacheConcurrentAccess(t *testing.T) {
@@ -484,13 +678,7 @@ func TestResultCacheConcurrentAccess(t *testing.T) {
 	priv, signer := newTestSigner(t, "ci-verifier", "verifier", false, nil, nil)
 	key, out := makeTestKeyAndOutcome("salt-race", "domain-race", oath.Tier2)
 	env := signOutcome(t, out, priv, signer.KeyID)
-	opts := LookupOptions{
-		AllowedSigners:           []oath.SignerIdentity{signer},
-		ExpectedSalt:             key.Salt,
-		ExpectedObservableDigest: key.ObservableInputsDigest,
-		RequiredTier:             oath.Tier2,
-		Now:                      time.Now().UTC(),
-	}
+	opts := makeOpts(signer, key, oath.Tier2, time.Now().UTC())
 	var wg sync.WaitGroup
 	for i := 0; i < 8; i++ {
 		wg.Add(2)

@@ -23,6 +23,7 @@ import (
 	"unicode"
 
 	"github.com/Code000-211/oath/internal/receipt"
+	"github.com/Code000-211/oath/internal/runner"
 	"github.com/Code000-211/oath/pkg/oath"
 )
 
@@ -58,17 +59,18 @@ type NextestConfig struct {
 
 // ParseOptions configures strict libtest-json-plus 0.1 stream parsing.
 type ParseOptions struct {
-	Platform              string
-	Purpose               string
-	IndependentObserver   bool
-	MaxBytes              int
-	ExpectedFormatVersion string
-	RequireFormatVersion  bool
-	ExpectedSuites        []string
-	ExpectedPartitions    []string
-	ExpectedCases         []string
-	PreDeclaredPlatforms  map[string]oath.PlatformRule
-	ClaimMappings         map[string][]string
+	Platform                  string
+	Purpose                   string
+	IndependentObserver       bool
+	MaxBytes                  int
+	ExpectedFormatVersion     string
+	RequireFormatVersion      bool
+	AllowMissingFormatVersion bool
+	ExpectedSuites            []string
+	ExpectedPartitions        []string
+	ExpectedCases             []string
+	PreDeclaredPlatforms      map[string]oath.PlatformRule
+	ClaimMappings             map[string][]string
 }
 
 // ParseResult holds normalized per-case outcomes and integrity signals from nextest.
@@ -203,19 +205,27 @@ func ValidateInvocation(args []string, cfg NextestConfig) error {
 		}
 	}
 
-	// Audit environment overrides before parsing CLI flags.
+	// Audit environment overrides before parsing CLI flags (P0-13).
 	for k, v := range cfg.Env {
-		switch strings.ToUpper(k) {
-		case "NEXTEST_PROFILE":
-			if !approvedProfileSet[v] {
-				return oath.NewGateError(
-					oath.StatusPolicyViolation,
-					oath.ReasonProhibitedControlMutation,
-					fmt.Sprintf("unapproved NEXTEST_PROFILE override %q", v),
-					false,
-					nil,
-				)
-			}
+		upper := strings.ToUpper(k)
+		if runner.IsBlockedEnvVar(k) {
+			return oath.NewGateError(
+				oath.StatusPolicyViolation,
+				oath.ReasonProhibitedControlMutation,
+				fmt.Sprintf("blocked dangerous environment variable %q in nextest invocation", k),
+				false,
+				nil,
+			)
+		}
+		switch upper {
+		case "NEXTEST_FAIL_FAST", "NEXTEST_MAX_FAIL", "NEXTEST_PARTITION", "NEXTEST_RUN_IGNORED":
+			return oath.NewGateError(
+				oath.StatusPolicyViolation,
+				oath.ReasonAssuranceDowngrade,
+				fmt.Sprintf("%s environment override forbidden in nextest invocation", k),
+				false,
+				nil,
+			)
 		case "NEXTEST_RETRIES":
 			if strings.TrimSpace(v) != "0" {
 				return oath.NewGateError(
@@ -227,12 +237,11 @@ func ValidateInvocation(args []string, cfg NextestConfig) error {
 				)
 			}
 		case "NEXTEST_NO_FAIL_FAST":
-			lv := strings.ToLower(strings.TrimSpace(v))
-			if lv == "0" || lv == "false" || lv == "no" {
+			if strings.TrimSpace(v) != "1" {
 				return oath.NewGateError(
 					oath.StatusPolicyViolation,
 					oath.ReasonAssuranceDowngrade,
-					fmt.Sprintf("NEXTEST_NO_FAIL_FAST=%q disables --no-fail-fast", v),
+					fmt.Sprintf("NEXTEST_NO_FAIL_FAST=%q forbidden; must be \"1\"", v),
 					false,
 					nil,
 				)
@@ -255,14 +264,28 @@ func ValidateInvocation(args []string, cfg NextestConfig) error {
 		retriesValue           string
 		sawNoFailFast          bool
 		sawIgnoreDefaultFilter bool
+		sawProfile             bool
 		sawConfigFile          bool
 		sawPartition           bool
+		sawMessageFormat       bool
 	)
 
+	// Strict CLI flag allowlist (P0-13): reject --max-fail, --fail-fast, -E/--filterset/
+	// --filter-expr, --run-ignored, --skip, --tool-config-file, --user-config-file,
+	// test-dropping flags (-p, --lib, --test, etc.), and any unrecognized flag or positional arg.
 	for i := 0; i < len(args); i++ {
 		arg := args[i]
+		if i == 0 && arg == "run" {
+			continue
+		}
 		if arg == "--" {
-			break
+			return oath.NewGateError(
+				oath.StatusPolicyViolation,
+				oath.ReasonProhibitedControlMutation,
+				"extra positional arguments after -- are forbidden in cargo-nextest invocation",
+				false,
+				nil,
+			)
 		}
 
 		// Handle --flag=value and --flag value forms uniformly.
@@ -288,11 +311,12 @@ func ValidateInvocation(args []string, cfg NextestConfig) error {
 
 		case arg == "--no-fail-fast":
 			sawNoFailFast = true
-		case arg == "--fail-fast":
-			return oath.NewGateError(oath.StatusPolicyViolation, oath.ReasonAssuranceDowngrade, "--fail-fast forbidden; --no-fail-fast is mandatory", false, nil)
 
 		case arg == "--ignore-default-filter":
 			sawIgnoreDefaultFilter = true
+
+		case arg == "--workspace", arg == "--all-targets", arg == "--locked", arg == "--offline", arg == "--frozen", arg == "--no-capture":
+			// Allowed safe non-filtering flags.
 
 		case arg == "--profile" || arg == "-P":
 			if i+1 >= len(args) {
@@ -303,16 +327,19 @@ func ValidateInvocation(args []string, cfg NextestConfig) error {
 			if !approvedProfileSet[prof] {
 				return oath.NewGateError(oath.StatusPolicyViolation, oath.ReasonProhibitedControlMutation, fmt.Sprintf("unapproved nextest profile %q", prof), false, nil)
 			}
+			sawProfile = true
 		case strings.HasPrefix(arg, "--profile="):
 			prof := strings.TrimSpace(strings.TrimPrefix(arg, "--profile="))
 			if !approvedProfileSet[prof] {
 				return oath.NewGateError(oath.StatusPolicyViolation, oath.ReasonProhibitedControlMutation, fmt.Sprintf("unapproved nextest profile %q", prof), false, nil)
 			}
+			sawProfile = true
 		case strings.HasPrefix(arg, "-P") && len(arg) > 2:
 			prof := strings.TrimSpace(strings.TrimPrefix(arg, "-P"))
 			if !approvedProfileSet[prof] {
 				return oath.NewGateError(oath.StatusPolicyViolation, oath.ReasonProhibitedControlMutation, fmt.Sprintf("unapproved nextest profile %q", prof), false, nil)
 			}
+			sawProfile = true
 
 		case arg == "--config-file":
 			if i+1 >= len(args) {
@@ -356,11 +383,27 @@ func ValidateInvocation(args []string, cfg NextestConfig) error {
 			if mf != "libtest-json-plus" {
 				return oath.NewGateError(oath.StatusPolicyViolation, oath.ReasonInvalidSignatureOrSchema, fmt.Sprintf("unsupported nextest message-format %q; required libtest-json-plus", mf), false, nil)
 			}
+			sawMessageFormat = true
 		case strings.HasPrefix(arg, "--message-format="):
 			mf := strings.TrimSpace(strings.TrimPrefix(arg, "--message-format="))
 			if mf != "libtest-json-plus" {
 				return oath.NewGateError(oath.StatusPolicyViolation, oath.ReasonInvalidSignatureOrSchema, fmt.Sprintf("unsupported nextest message-format %q; required libtest-json-plus", mf), false, nil)
 			}
+			sawMessageFormat = true
+
+		case arg == "--fail-fast", arg == "--max-fail", strings.HasPrefix(arg, "--max-fail="):
+			return oath.NewGateError(oath.StatusPolicyViolation, oath.ReasonAssuranceDowngrade, fmt.Sprintf("nextest flag %q forbidden; --no-fail-fast is mandatory", arg), false, nil)
+
+		case arg == "-E", strings.HasPrefix(arg, "-E"), arg == "--filterset", strings.HasPrefix(arg, "--filterset="),
+			arg == "--filter-expr", strings.HasPrefix(arg, "--filter-expr="),
+			arg == "--run-ignored", strings.HasPrefix(arg, "--run-ignored="),
+			arg == "--skip", strings.HasPrefix(arg, "--skip="),
+			arg == "--tool-config-file", strings.HasPrefix(arg, "--tool-config-file="),
+			arg == "--user-config-file", strings.HasPrefix(arg, "--user-config-file="):
+			return oath.NewGateError(oath.StatusPolicyViolation, oath.ReasonProhibitedControlMutation, fmt.Sprintf("disallowed nextest flag %q", arg), false, nil)
+
+		default:
+			return oath.NewGateError(oath.StatusPolicyViolation, oath.ReasonProhibitedControlMutation, fmt.Sprintf("unallowlisted cargo-nextest argument %q", arg), false, nil)
 		}
 	}
 
@@ -375,6 +418,24 @@ func ValidateInvocation(args []string, cfg NextestConfig) error {
 			oath.StatusPolicyViolation,
 			oath.ReasonPolicyViolation,
 			"cargo-nextest invocation must explicitly specify --ignore-default-filter (CLI filtersets intersect with default-filter)",
+			false,
+			nil,
+		)
+	}
+	if !sawMessageFormat {
+		return oath.NewGateError(
+			oath.StatusPolicyViolation,
+			oath.ReasonInvalidSignatureOrSchema,
+			"cargo-nextest invocation must explicitly specify --message-format libtest-json-plus",
+			false,
+			nil,
+		)
+	}
+	if len(approvedProfileSet) > 0 && !sawProfile {
+		return oath.NewGateError(
+			oath.StatusPolicyViolation,
+			oath.ReasonProhibitedControlMutation,
+			"cargo-nextest invocation must explicitly specify --profile matching ApprovedProfiles",
 			false,
 			nil,
 		)
@@ -449,17 +510,21 @@ type rawEvent struct {
 }
 
 type suiteState struct {
-	name          string
-	started       bool
-	terminalCount int
-	terminalEvent string
-	testCount     int
-	hasTestCount  bool
-	passed        int
-	failed        int
-	ignored       int
-	filteredOut   int
-	partition     string
+	name           string
+	started        bool
+	terminalCount  int
+	terminalEvent  string
+	testCount      int
+	hasTestCount   bool
+	passed         int
+	hasPassed      bool
+	failed         int
+	hasFailed      bool
+	ignored        int
+	hasIgnored     bool
+	filteredOut    int
+	hasFilteredOut bool
+	partition      string
 }
 
 type testState struct {
@@ -512,6 +577,7 @@ func (a *Adapter) ParseStream(r io.Reader, opts ParseOptions) (*ParseResult, err
 	br := bufio.NewReaderSize(limited, 64*1024)
 
 	suites := make(map[string]*suiteState)
+	openSuites := make(map[string]bool)
 	tests := make(map[string]*testState)
 	observedPartitions := make(map[string]bool)
 	activeSuiteName := ""
@@ -594,7 +660,18 @@ func (a *Adapter) ParseStream(r io.Reader, opts ParseOptions) (*ParseResult, err
 				case "suite":
 					sName := resolveSuiteName(ev)
 					if sName == "" {
-						sName = activeSuiteName
+						if len(openSuites) == 1 {
+							for osName := range openSuites {
+								sName = osName
+							}
+						} else if activeSuiteName != "" && len(openSuites) == 0 {
+							sName = activeSuiteName
+						} else if len(openSuites) > 1 {
+							res.StreamValid = false
+							res.StreamError = fmt.Sprintf("line %d: ambiguous suite event %q with %d suites open", lineNum, ev.Event, len(openSuites))
+							finalizeResult(res, suites, tests, observedPartitions, opts)
+							return res, oath.NewGateError(oath.StatusPolicyViolation, oath.ReasonInvalidSignatureOrSchema, res.StreamError, false, nil)
+						}
 					}
 					if sName == "" {
 						sName = "<default>"
@@ -605,25 +682,49 @@ func (a *Adapter) ParseStream(r io.Reader, opts ParseOptions) (*ParseResult, err
 					}
 					switch ev.Event {
 					case "started":
+						if ss.started {
+							res.StreamValid = false
+							res.StreamError = fmt.Sprintf("line %d: suite %q started more than once", lineNum, sName)
+						}
 						ss.started = true
+						openSuites[sName] = true
 						activeSuiteName = sName
 						if ev.TestCount != nil {
 							ss.hasTestCount = true
 							ss.testCount = *ev.TestCount
 						}
 					case "ok", "failed":
+						if !ss.started {
+							res.StreamValid = false
+							if res.StreamError == "" {
+								res.StreamError = fmt.Sprintf("line %d: suite %q closed with %q without preceding started event", lineNum, sName, ev.Event)
+							}
+						}
+						delete(openSuites, sName)
+						if activeSuiteName == sName {
+							activeSuiteName = ""
+							if len(openSuites) == 1 {
+								for osName := range openSuites {
+									activeSuiteName = osName
+								}
+							}
+						}
 						ss.terminalCount++
 						ss.terminalEvent = ev.Event
 						if ev.Passed != nil {
+							ss.hasPassed = true
 							ss.passed = *ev.Passed
 						}
 						if ev.Failed != nil {
+							ss.hasFailed = true
 							ss.failed = *ev.Failed
 						}
 						if ev.Ignored != nil {
+							ss.hasIgnored = true
 							ss.ignored = *ev.Ignored
 						}
 						if ev.FilteredOut != nil {
+							ss.hasFilteredOut = true
 							ss.filteredOut = *ev.FilteredOut
 						}
 					default:
@@ -642,7 +743,19 @@ func (a *Adapter) ParseStream(r io.Reader, opts ParseOptions) (*ParseResult, err
 					}
 					sName := resolveSuiteName(ev)
 					if sName == "" {
-						sName = activeSuiteName
+						if len(openSuites) > 1 {
+							res.StreamValid = false
+							res.StreamError = fmt.Sprintf("line %d: ambiguous suite attribution for test %q with %d suites open", lineNum, ev.Name, len(openSuites))
+							finalizeResult(res, suites, tests, observedPartitions, opts)
+							return res, oath.NewGateError(oath.StatusPolicyViolation, oath.ReasonInvalidSignatureOrSchema, res.StreamError, false, nil)
+						}
+						if len(openSuites) == 1 {
+							for osName := range openSuites {
+								sName = osName
+							}
+						} else {
+							sName = activeSuiteName
+						}
 					}
 					ts := getTest(sName, ev.Name)
 					if ev.Stdout != "" {
@@ -736,7 +849,8 @@ func (a *Adapter) ParseStream(r io.Reader, opts ParseOptions) (*ParseResult, err
 		return res, oath.NewGateError(oath.StatusInconclusive, oath.ReasonZeroTestSuite, res.StreamError, false, nil)
 	}
 
-	if opts.RequireFormatVersion && res.FormatVersion == "" {
+	// Require format_version == "0.1" by default unless explicitly opted out (P1-07).
+	if !opts.AllowMissingFormatVersion && res.FormatVersion == "" {
 		res.StreamValid = false
 		res.StreamError = "nextest stream missing required format_version \"0.1\""
 		finalizeResult(res, suites, tests, observedPartitions, opts)
@@ -916,19 +1030,76 @@ func finalizeResult(res *ParseResult, suites map[string]*suiteState, tests map[s
 		return res.ObservedCases[i].ID < res.ObservedCases[j].ID
 	})
 
-	// Check suite lifecycle integrity.
-	for name, ss := range suites {
+	// Check suite lifecycle integrity and reconcile per-suite counters (P0-14, P1-07).
+	type suiteCounts struct {
+		total   int
+		passed  int
+		failed  int
+		ignored int
+	}
+	obsCounts := make(map[string]*suiteCounts, len(suites))
+	for _, ts := range tests {
+		sc, ok := obsCounts[ts.suite]
+		if !ok {
+			sc = &suiteCounts{}
+			obsCounts[ts.suite] = sc
+		}
+		sc.total++
+		switch ts.status {
+		case oath.CasePass:
+			sc.passed++
+		case oath.CaseFail:
+			sc.failed++
+		case oath.CaseSkip:
+			sc.ignored++
+		}
+	}
+	setInvalid := func(msg string) {
+		res.StreamValid = false
+		if res.StreamError == "" {
+			res.StreamError = msg
+		}
+	}
+	suiteNames := make([]string, 0, len(suites))
+	for name := range suites {
+		suiteNames = append(suiteNames, name)
+	}
+	sort.Strings(suiteNames)
+	for _, name := range suiteNames {
+		ss := suites[name]
+		if !ss.started && ss.terminalCount > 0 {
+			setInvalid(fmt.Sprintf("suite %q emitted terminal event without preceding started event", name))
+		}
 		if ss.started && ss.terminalCount == 0 {
-			res.StreamValid = false
-			if res.StreamError == "" {
-				res.StreamError = fmt.Sprintf("suite %q started without terminal event", name)
-			}
+			setInvalid(fmt.Sprintf("suite %q started without terminal event", name))
 		}
 		if ss.terminalCount > 1 {
-			res.StreamValid = false
-			if res.StreamError == "" {
-				res.StreamError = fmt.Sprintf("suite %q emitted %d terminal events", name, ss.terminalCount)
-			}
+			setInvalid(fmt.Sprintf("suite %q emitted %d terminal events", name, ss.terminalCount))
+		}
+		if ss.hasFilteredOut && ss.filteredOut > 0 {
+			setInvalid(fmt.Sprintf("suite %q reported unexpected filtered_out=%d", name, ss.filteredOut))
+		}
+		var sc suiteCounts
+		if c := obsCounts[name]; c != nil {
+			sc = *c
+		}
+		if ss.hasTestCount && sc.total != ss.testCount {
+			setInvalid(fmt.Sprintf("suite %q declared test_count=%d but observed %d tests", name, ss.testCount, sc.total))
+		}
+		if ss.hasPassed && sc.passed != ss.passed {
+			setInvalid(fmt.Sprintf("suite %q declared passed=%d but observed %d passing tests", name, ss.passed, sc.passed))
+		}
+		if ss.hasFailed && sc.failed != ss.failed {
+			setInvalid(fmt.Sprintf("suite %q declared failed=%d but observed %d failing tests", name, ss.failed, sc.failed))
+		}
+		if ss.hasIgnored && sc.ignored != ss.ignored {
+			setInvalid(fmt.Sprintf("suite %q declared ignored=%d but observed %d ignored tests", name, ss.ignored, sc.ignored))
+		}
+		if ss.terminalEvent == "failed" && sc.failed == 0 {
+			setInvalid(fmt.Sprintf("suite %q closed with event=failed but zero failing observed tests", name))
+		}
+		if ss.terminalEvent == "ok" && sc.failed > 0 {
+			setInvalid(fmt.Sprintf("suite %q closed with event=ok despite %d failing observed tests", name, sc.failed))
 		}
 	}
 

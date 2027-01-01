@@ -51,12 +51,15 @@ func cmdAttest(args []string, stdout, stderr io.Writer) int {
 	repoDir := fs.String("repo", ".", "path to Git repository")
 	baseRev := fs.String("base", "", "base commit/rev B (defaults to policy target_ref or refs/heads/main)")
 	candRev := fs.String("candidate", "", "candidate commit/rev C (defaults to HEAD)")
-	policyPath := fs.String("policy", "", "bootstrap policy path when .oath/policy.json is absent on B")
-	keySpec := fs.String("key", "", "ed25519 private key path (PKCS#8 PEM or hex) or hex string")
+	policyPath := fs.String("policy", "", "rejected in enforced attest mode (.oath/policy.json must be committed on protected base B)")
+	keySpec := fs.String("key", "", "ed25519 private key file path (owner-only 0600/0400, PKCS#8 PEM or hex; raw argv keys rejected)")
 	keyID := fs.String("key-id", "", "optional SSHSIG key ID")
 	verifierID := fs.String("verifier-id", "", "verifier identifier (defaults to policy required verifier or gotest-tier2)")
 	profileFlag := fs.String("profile", "", "verification profile (defaults to policy default_profile or go-core)")
 	purposeFlag := fs.String("purpose", "", "verification purpose (defaults to contract)")
+	inventoryPath := fs.String("inventory", "", "optional accepted inventory JSON path to pre-declare ExpectedScope")
+	var expectedScopeFlags stringListFlag
+	fs.Var(&expectedScopeFlags, "expected-scope", "pre-declared expected case or package ID for R33 completeness (repeatable)")
 	outPath := fs.String("out", "", "output path for signed DSSE VerifierOutcome envelope JSON")
 	noCache := fs.Bool("no-cache", false, "disable build/test caches (always enforced in Tier-2 sandbox)")
 
@@ -64,17 +67,20 @@ func cmdAttest(args []string, stdout, stderr io.Writer) int {
 		return int(oath.ExitIncomplete)
 	}
 
-	// P2-04: Reject flag injection via positional package arguments (anything starting with "-").
+	// P0-10: Enforce module-relative package arguments only (reject leading '-', stdlib/external
+	// package names like "errors", absolute paths, and ".." traversal).
 	packages := fs.Args()
 	for _, pkg := range packages {
-		if strings.HasPrefix(pkg, "-") {
-			logDiag(stderr, *quiet, "package argument %q must not start with '-'", pkg)
+		if err := isAllowedPackageArg(pkg); err != nil {
+			st, rc, retry := gateErrDetails(err, oath.StatusPolicyViolation, oath.ReasonPolicyViolation)
+			logDiag(stderr, *quiet, "invalid package argument: %v", err)
 			return emitAttestResult(*jsonOut, *quiet, stdout, stderr, attestSummary{
-				Scope:   "attest",
-				Mode:    oath.ModeEnforced,
-				Status:  oath.StatusPolicyViolation,
-				Reason:  oath.ReasonPolicyViolation,
-				NoCache: *noCache,
+				Scope:     "attest",
+				Mode:      oath.ModeEnforced,
+				Status:    st,
+				Reason:    rc,
+				Retryable: retry,
+				NoCache:   *noCache,
 			})
 		}
 	}
@@ -151,7 +157,39 @@ func cmdAttest(args []string, stdout, stderr io.Writer) int {
 		})
 	}
 
-	pol, _, err := loadProtectedPolicy(ctx, gp, polEngine, baseOID, *policyPath, oath.ModeObserve)
+	// P1-11: Verify base B is an ancestor of candidate C (or exact equal when attesting B).
+	if baseOID != candOID {
+		isAnc, ancErr := gp.IsAncestor(ctx, baseOID, candOID)
+		if ancErr != nil {
+			st, rc, retry := gateErrDetails(ancErr, oath.StatusInconclusive, oath.ReasonInfraFault)
+			logDiag(stderr, *quiet, "check base->candidate lineage: %v", ancErr)
+			return emitAttestResult(*jsonOut, *quiet, stdout, stderr, attestSummary{
+				Scope:      "attest",
+				Mode:       oath.ModeEnforced,
+				Status:     st,
+				Reason:     rc,
+				Retryable:  retry,
+				BaseCommit: baseOID,
+				Candidate:  candOID,
+				NoCache:    *noCache,
+			})
+		}
+		if !isAnc {
+			logDiag(stderr, *quiet, "base %s is not an ancestor of candidate %s", baseOID, candOID)
+			return emitAttestResult(*jsonOut, *quiet, stdout, stderr, attestSummary{
+				Scope:      "attest",
+				Mode:       oath.ModeEnforced,
+				Status:     oath.StatusPolicyViolation,
+				Reason:     oath.ReasonSpecMismatch,
+				BaseCommit: baseOID,
+				Candidate:  candOID,
+				NoCache:    *noCache,
+			})
+		}
+	}
+
+	// P0-10: Always load policy in ModeEnforced so .oath/policy.json MUST come from protected base B.
+	pol, _, err := loadProtectedPolicy(ctx, gp, polEngine, baseOID, *policyPath, oath.ModeEnforced)
 	if err != nil {
 		st, rc, retry := gateErrDetails(err, oath.StatusInconclusive, oath.ReasonBaselineUnavailable)
 		logDiag(stderr, *quiet, "load policy: %v", err)
@@ -207,6 +245,21 @@ func cmdAttest(args []string, stdout, stderr io.Writer) int {
 	if prof == "" {
 		prof = "go-core"
 	}
+	if len(pol.RequiredProfiles) > 0 && !isSubset([]string{prof}, pol.RequiredProfiles) {
+		logDiag(stderr, *quiet, "profile %q is not in policy required_profiles %v", prof, pol.RequiredProfiles)
+		return emitAttestResult(*jsonOut, *quiet, stdout, stderr, attestSummary{
+			Scope:        "attest",
+			Mode:         oath.ModeEnforced,
+			Status:       oath.StatusPolicyViolation,
+			Reason:       oath.ReasonPolicyViolation,
+			ProjectID:    pol.ProjectID,
+			BaseCommit:   baseOID,
+			Candidate:    candOID,
+			PolicyDigest: pol.Digest,
+			Profile:      prof,
+			NoCache:      *noCache,
+		})
+	}
 	purp := strings.TrimSpace(*purposeFlag)
 	if purp == "" {
 		purp = "contract"
@@ -219,6 +272,23 @@ func cmdAttest(args []string, stdout, stderr io.Writer) int {
 			vid = "gotest-tier2"
 		}
 	}
+	if len(pol.RequiredVerifiers) > 0 && !isSubset([]string{vid}, pol.RequiredVerifiers) {
+		logDiag(stderr, *quiet, "verifier-id %q is not in policy required_verifiers %v", vid, pol.RequiredVerifiers)
+		return emitAttestResult(*jsonOut, *quiet, stdout, stderr, attestSummary{
+			Scope:        "attest",
+			Mode:         oath.ModeEnforced,
+			Status:       oath.StatusPolicyViolation,
+			Reason:       oath.ReasonPolicyViolation,
+			ProjectID:    pol.ProjectID,
+			BaseCommit:   baseOID,
+			Candidate:    candOID,
+			PolicyDigest: pol.Digest,
+			VerifierID:   vid,
+			Profile:      prof,
+			Purpose:      purp,
+			NoCache:      *noCache,
+		})
+	}
 	oracleInd := pol.HardFloors.OracleIndependence
 	if oracleInd == "" {
 		oracleInd = "protected_blackbox"
@@ -230,10 +300,15 @@ func cmdAttest(args []string, stdout, stderr io.Writer) int {
 	}
 	runID := fmt.Sprintf("attest-%s-%d", shortCand, now.UnixNano())
 
-	launcher, _, err := sandbox.NewTier2Launcher(ctx)
-	if err != nil {
-		st, rc, retry := gateErrDetails(err, oath.StatusInconclusive, oath.ReasonUnverifiedIsolation)
-		logDiag(stderr, *quiet, "initialize Tier-2 bwrap sandbox: %v", err)
+	launcher, props, err := sandbox.NewTier2Launcher(ctx)
+	if err != nil || !props.VerifiedTier2() {
+		st, rc, retry := oath.StatusInconclusive, oath.ReasonUnverifiedIsolation, false
+		if err != nil {
+			st, rc, retry = gateErrDetails(err, oath.StatusInconclusive, oath.ReasonUnverifiedIsolation)
+			logDiag(stderr, *quiet, "initialize Tier-2 bwrap sandbox: %v", err)
+		} else {
+			logDiag(stderr, *quiet, "Tier-2 sandbox isolation probe did not verify all required properties")
+		}
 		return emitAttestResult(*jsonOut, *quiet, stdout, stderr, attestSummary{
 			Scope:          "attest",
 			Mode:           oath.ModeEnforced,
@@ -254,21 +329,69 @@ func cmdAttest(args []string, stdout, stderr io.Writer) int {
 		})
 	}
 
+	var expectedScope []string
+	for _, sc := range expectedScopeFlags {
+		if trimmed := strings.TrimSpace(sc); trimmed != "" {
+			expectedScope = append(expectedScope, trimmed)
+		}
+	}
+	if strings.TrimSpace(*inventoryPath) != "" {
+		rawInv, invErr := readFileBounded(*inventoryPath, maxInputFileBytes)
+		if invErr != nil {
+			logDiag(stderr, *quiet, "read --inventory %q: %v", *inventoryPath, invErr)
+			return emitAttestResult(*jsonOut, *quiet, stdout, stderr, attestSummary{
+				Scope:      "attest",
+				Mode:       oath.ModeEnforced,
+				Status:     oath.StatusInconclusive,
+				Reason:     oath.ReasonInvalidSignatureOrSchema,
+				ProjectID:  pol.ProjectID,
+				BaseCommit: baseOID,
+				Candidate:  candOID,
+				NoCache:    *noCache,
+			})
+		}
+		var inv oath.Inventory
+		if decErr := receipt.DecodeStrictJSON(rawInv, &inv); decErr != nil {
+			st, rc, retry := gateErrDetails(decErr, oath.StatusPolicyViolation, oath.ReasonInvalidSignatureOrSchema)
+			logDiag(stderr, *quiet, "decode --inventory %q: %v", *inventoryPath, decErr)
+			return emitAttestResult(*jsonOut, *quiet, stdout, stderr, attestSummary{
+				Scope:      "attest",
+				Mode:       oath.ModeEnforced,
+				Status:     st,
+				Reason:     rc,
+				Retryable:  retry,
+				ProjectID:  pol.ProjectID,
+				BaseCommit: baseOID,
+				Candidate:  candOID,
+				NoCache:    *noCache,
+			})
+		}
+		if len(expectedScope) == 0 {
+			for _, c := range inv.Cases {
+				if trimmed := strings.TrimSpace(c.ID); trimmed != "" {
+					expectedScope = append(expectedScope, trimmed)
+				}
+			}
+		}
+	}
+
 	var goTestArgs []string
 	if *noCache {
 		goTestArgs = []string{"-count=1"}
 	}
 	attestCfg := sandbox.AttestConfig{
 		Run: sandbox.RunConfig{
-			ProjectID:  pol.ProjectID,
-			RunID:      runID,
-			RepoDir:    gp.RepoRoot(),
-			CommitOID:  candOID,
-			Packages:   packages,
-			GoTestArgs: goTestArgs,
-			Platform:   defaultPlatform(),
-			Profile:    prof,
-			Purpose:    purp,
+			ProjectID:            pol.ProjectID,
+			RunID:                runID,
+			RepoDir:              gp.RepoRoot(),
+			CommitOID:            candOID,
+			Packages:             packages,
+			GoTestArgs:           goTestArgs,
+			Platform:             defaultPlatform(),
+			Profile:              prof,
+			Purpose:              purp,
+			ExpectedScope:        expectedScope,
+			PreDeclaredPlatforms: pol.PreDeclaredPlatformMap,
 		},
 		AllowSubmodules:    pol.AllowSubmodules,
 		AllowLFS:           pol.AllowLFS,
@@ -352,6 +475,33 @@ func cmdAttest(args []string, stdout, stderr io.Writer) int {
 			Candidate:  candOID,
 			RunID:      runID,
 			NoCache:    *noCache,
+		})
+	}
+
+	// P0-10: Fail closed before writing --out or returning eligible if Tier-2 isolation was not verified.
+	if validated.ActualIsolationTier < oath.Tier2 || !validated.ActualIsolationProps.VerifiedTier2() {
+		logDiag(stderr, *quiet, "sandbox run did not achieve verified Tier-2 isolation (tier=%d)", validated.ActualIsolationTier)
+		return emitAttestResult(*jsonOut, *quiet, stdout, stderr, attestSummary{
+			Scope:                  "attest",
+			Mode:                   oath.ModeEnforced,
+			Status:                 oath.StatusInconclusive,
+			Reason:                 oath.ReasonUnverifiedIsolation,
+			ProjectID:              validated.ProjectID,
+			BaseCommit:             baseOID,
+			Candidate:              candOID,
+			CandidateTree:          candManifest.TreeOID,
+			ManifestDigest:         validated.ManifestDigest,
+			SpecIdentity:           validated.SpecIdentity,
+			ObservableInputsDigest: validated.ObservableInputsDigest,
+			PolicyDigest:           validated.PolicyDigest,
+			RunID:                  validated.RunID,
+			VerifierID:             validated.VerifierID,
+			Profile:                validated.Profile,
+			Purpose:                validated.Purpose,
+			ActualIsolationTier:    validated.ActualIsolationTier,
+			DomainVerdict:          validated.DomainVerdict,
+			Complete:               validated.Complete,
+			NoCache:                *noCache,
 		})
 	}
 

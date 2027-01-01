@@ -5,9 +5,11 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"strings"
 	"sync"
+	"syscall"
 	"time"
 
 	"github.com/Code000-211/oath/internal/receipt"
@@ -16,6 +18,8 @@ import (
 
 // SchemaVersionWitnessStore identifies the isolated witness quarantine store.
 const SchemaVersionWitnessStore = "oath.witness-store/v1"
+
+const maxWitnessStoreBytes = 16 * 1024 * 1024
 
 // WitnessRecord captures a sanitized peer/auditor witness written completely
 // outside the publication lock path.
@@ -63,6 +67,13 @@ func (w *WitnessStore) Append(rec WitnessRecord) error {
 	}
 	if rec.RecordedAt.IsZero() {
 		rec.RecordedAt = time.Now().UTC()
+	}
+	if rec.Hidden {
+		rec.CaseID = ""
+		rec.SpecRef = ""
+		if rec.ErrorEnum != "" {
+			rec.ErrorEnum = oath.SafeReasonCode(rec.ErrorEnum)
+		}
 	}
 	if rec.Finding != nil {
 		san := receipt.SanitizePeerFinding(*rec.Finding, rec.Hidden)
@@ -113,7 +124,10 @@ func (w *WitnessStore) List() ([]WitnessRecord, error) {
 }
 
 func (w *WitnessStore) loadUnlocked() (*persistedWitnessStore, error) {
-	data, err := os.ReadFile(w.path)
+	if fi, err := os.Lstat(w.path); err == nil && fi.Mode()&os.ModeSymlink != 0 {
+		return nil, fmt.Errorf("swarmwriter: refusing symlink witness store path %q", w.path)
+	}
+	f, err := os.OpenFile(w.path, os.O_RDONLY|syscall.O_NOFOLLOW, 0)
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) {
 			return &persistedWitnessStore{
@@ -122,6 +136,14 @@ func (w *WitnessStore) loadUnlocked() (*persistedWitnessStore, error) {
 			}, nil
 		}
 		return nil, fmt.Errorf("swarmwriter: read witness store: %w", err)
+	}
+	defer f.Close()
+	data, err := io.ReadAll(io.LimitReader(f, maxWitnessStoreBytes+1))
+	if err != nil {
+		return nil, fmt.Errorf("swarmwriter: read witness store: %w", err)
+	}
+	if len(data) > maxWitnessStoreBytes {
+		return nil, fmt.Errorf("swarmwriter: witness store exceeds %d byte cap", maxWitnessStoreBytes)
 	}
 	if len(bytes.TrimSpace(data)) == 0 {
 		return &persistedWitnessStore{

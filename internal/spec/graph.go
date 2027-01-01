@@ -199,6 +199,11 @@ func ValidateGraph(g *ContractGraph) error {
 	}
 
 	// Validate global text fields for inline executable commands.
+	if g.Strict != nil {
+		if err := validateStrictConfigStruct(g.Strict); err != nil {
+			return err
+		}
+	}
 	for _, a := range g.GlobalAssumptions {
 		if containsInlineExec(a) {
 			return oath.NewGateError(oath.StatusPolicyViolation, oath.ReasonProhibitedControlMutation, "global assumption contains inline executable command", false, nil)
@@ -213,7 +218,7 @@ func ValidateGraph(g *ContractGraph) error {
 		if strings.TrimSpace(k) == "" {
 			return oath.NewGateError(oath.StatusPolicyViolation, oath.ReasonInvalidSignatureOrSchema, "definition key must not be empty", false, nil)
 		}
-		if containsInlineExec(v) {
+		if containsInlineExec(k) || containsInlineExec(v) {
 			return oath.NewGateError(oath.StatusPolicyViolation, oath.ReasonProhibitedControlMutation, fmt.Sprintf("definition %q contains inline executable command", k), false, nil)
 		}
 	}
@@ -227,7 +232,7 @@ func ValidateGraph(g *ContractGraph) error {
 		if _, dup := facts[f.ID]; dup {
 			return oath.NewGateError(oath.StatusPolicyViolation, oath.ReasonInvalidSignatureOrSchema, fmt.Sprintf("duplicate domain fact ID %q", f.ID), false, nil)
 		}
-		if containsInlineExec(f.Content) || containsInlineExec(f.PinnedSource) {
+		if containsInlineExec(f.ID) || containsInlineExec(f.Content) || containsInlineExec(f.PinnedSource) {
 			return oath.NewGateError(oath.StatusPolicyViolation, oath.ReasonProhibitedControlMutation, fmt.Sprintf("domain fact %q contains inline executable command", f.ID), false, nil)
 		}
 		facts[f.ID] = f
@@ -245,6 +250,9 @@ func ValidateGraph(g *ContractGraph) error {
 		if !allowedNodeTypes[n.Type] {
 			return oath.NewGateError(oath.StatusPolicyViolation, oath.ReasonInvalidSignatureOrSchema, fmt.Sprintf("node %q has unknown type %q", n.ID, n.Type), false, nil)
 		}
+		if strings.TrimSpace(n.Statement) == "" {
+			return oath.NewGateError(oath.StatusPolicyViolation, oath.ReasonInvalidSignatureOrSchema, fmt.Sprintf("node %q requires non-empty statement", n.ID), false, nil)
+		}
 		if n.SelfCertified || strings.TrimSpace(n.Verdict) != "" || isSelfCertifiedText(n.Statement) {
 			return oath.NewGateError(oath.StatusPolicyViolation, oath.ReasonPolicyViolation, fmt.Sprintf("node %q must not carry self-certified verdict", n.ID), false, nil)
 		}
@@ -254,8 +262,13 @@ func ValidateGraph(g *ContractGraph) error {
 		if strings.TrimSpace(n.ExecCommand) != "" {
 			return oath.NewGateError(oath.StatusPolicyViolation, oath.ReasonProhibitedControlMutation, fmt.Sprintf("node %q contains forbidden exec_command", n.ID), false, nil)
 		}
-		if containsInlineExec(n.Statement) || containsInlineExec(n.FormalBody) || containsInlineExec(n.Domain) || containsInlineExec(n.Signature) {
+		if containsInlineExec(n.ID) || containsInlineExec(n.Statement) || containsInlineExec(n.FormalBody) || containsInlineExec(n.Domain) || containsInlineExec(n.Signature) || containsInlineExec(n.Platform) || containsInlineExec(n.Tolerances) {
 			return oath.NewGateError(oath.StatusPolicyViolation, oath.ReasonProhibitedControlMutation, fmt.Sprintf("node %q contains inline executable command", n.ID), false, nil)
+		}
+		for _, rc := range n.RequiredCases {
+			if containsInlineExec(rc) {
+				return oath.NewGateError(oath.StatusPolicyViolation, oath.ReasonProhibitedControlMutation, fmt.Sprintf("node %q required_case contains inline executable command", n.ID), false, nil)
+			}
 		}
 		for _, a := range n.Assumptions {
 			if containsInlineExec(a) {
@@ -286,7 +299,7 @@ func ValidateGraph(g *ContractGraph) error {
 			default:
 				return oath.NewGateError(oath.StatusPolicyViolation, oath.ReasonInvalidSignatureOrSchema, fmt.Sprintf("node %q interface case %q has unknown category %q", n.ID, ic.ID, ic.Category), false, nil)
 			}
-			if strings.TrimSpace(ic.ID) == "" || containsInlineExec(ic.Summary) {
+			if strings.TrimSpace(ic.ID) == "" || containsInlineExec(ic.ID) || containsInlineExec(ic.Summary) {
 				return oath.NewGateError(oath.StatusPolicyViolation, oath.ReasonInvalidSignatureOrSchema, fmt.Sprintf("node %q has invalid interface case %q", n.ID, ic.ID), false, nil)
 			}
 		}
@@ -296,7 +309,7 @@ func ValidateGraph(g *ContractGraph) error {
 			default:
 				return oath.NewGateError(oath.StatusPolicyViolation, oath.ReasonInvalidSignatureOrSchema, fmt.Sprintf("node %q UI assertion %q has unknown kind %q", n.ID, ua.ID, ua.Kind), false, nil)
 			}
-			if strings.TrimSpace(ua.ID) == "" || strings.TrimSpace(ua.Condition) == "" || containsInlineExec(ua.Condition) {
+			if strings.TrimSpace(ua.ID) == "" || strings.TrimSpace(ua.Condition) == "" || containsInlineExec(ua.ID) || containsInlineExec(ua.Condition) {
 				return oath.NewGateError(oath.StatusPolicyViolation, oath.ReasonInvalidSignatureOrSchema, fmt.Sprintf("node %q has invalid UI assertion %q", n.ID, ua.ID), false, nil)
 			}
 		}
@@ -333,6 +346,9 @@ func ValidateGraph(g *ContractGraph) error {
 		if strings.TrimSpace(e.ExecCommand) != "" {
 			return oath.NewGateError(oath.StatusPolicyViolation, oath.ReasonProhibitedControlMutation, fmt.Sprintf("edge %q contains forbidden exec_command", e.ID), false, nil)
 		}
+		if containsInlineExec(e.ID) || containsInlineExec(e.Name) || containsInlineExec(e.GuaranteeRef) || containsInlineExec(e.AssumptionRef) {
+			return oath.NewGateError(oath.StatusPolicyViolation, oath.ReasonProhibitedControlMutation, fmt.Sprintf("edge %q contains inline executable command", e.ID), false, nil)
+		}
 		for _, sc := range e.SharedConditions {
 			if containsInlineExec(sc) {
 				return oath.NewGateError(oath.StatusPolicyViolation, oath.ReasonProhibitedControlMutation, fmt.Sprintf("edge %q shared condition contains inline executable command", e.ID), false, nil)
@@ -343,6 +359,10 @@ func ValidateGraph(g *ContractGraph) error {
 		}
 		if _, ok := nodes[e.ConsumerID]; !ok {
 			return oath.NewGateError(oath.StatusPolicyViolation, oath.ReasonInvalidSignatureOrSchema, fmt.Sprintf("edge %q references dangling consumer_id %q", e.ID, e.ConsumerID), false, nil)
+		}
+		// Reject self-loops unconditionally regardless of mutual_groups membership (P1-13).
+		if e.ProviderID == e.ConsumerID {
+			return oath.NewGateError(oath.StatusPolicyViolation, oath.ReasonInvalidSignatureOrSchema, fmt.Sprintf("edge %q is a forbidden self-loop on node %q", e.ID, e.ProviderID), false, nil)
 		}
 		for _, fr := range e.FactRefs {
 			if _, ok := facts[fr]; !ok {
@@ -438,10 +458,60 @@ func validateMappings(owner string, mappings []MappingEntry) error {
 		if strings.TrimSpace(m.SourceID) == "" || strings.TrimSpace(m.TargetID) == "" || strings.TrimSpace(m.Kind) == "" {
 			return oath.NewGateError(oath.StatusPolicyViolation, oath.ReasonInvalidSignatureOrSchema, fmt.Sprintf("%s contains incomplete mapping entry", owner), false, nil)
 		}
+		if containsInlineExec(m.SourceID) || containsInlineExec(m.TargetID) || containsInlineExec(m.Kind) {
+			return oath.NewGateError(oath.StatusPolicyViolation, oath.ReasonProhibitedControlMutation, fmt.Sprintf("%s mapping contains inline executable command", owner), false, nil)
+		}
 		if seenSource[m.SourceID] {
 			return oath.NewGateError(oath.StatusPolicyViolation, oath.ReasonInvalidSignatureOrSchema, fmt.Sprintf("%s has ambiguous duplicate mapping for source_id %q", owner, m.SourceID), false, nil)
 		}
 		seenSource[m.SourceID] = true
+	}
+	return nil
+}
+
+func validateStrictConfigStruct(s *StrictConfig) error {
+	if !s.Enabled {
+		return oath.NewGateError(oath.StatusPolicyViolation, oath.ReasonInvalidSignatureOrSchema, "contract graph strict config must be enabled when present", false, nil)
+	}
+	expectedCommit := strings.TrimSpace(s.ExpectedSpecCommit)
+	if expectedCommit == "" || expectedCommit != s.ExpectedSpecCommit {
+		return oath.NewGateError(oath.StatusPolicyViolation, oath.ReasonInvalidSignatureOrSchema, "contract graph strict config missing or malformed expected_spec_commit", false, nil)
+	}
+	if !isLowerHex64(strings.TrimSpace(s.ExpectedRawSHA256)) || strings.TrimSpace(s.ExpectedRawSHA256) != s.ExpectedRawSHA256 {
+		return oath.NewGateError(oath.StatusPolicyViolation, oath.ReasonInvalidSignatureOrSchema, "contract graph strict config expected_raw_sha256 must be 64-char lowercase hex", false, nil)
+	}
+	if len(s.Lineage) == 0 {
+		return oath.NewGateError(oath.StatusPolicyViolation, oath.ReasonInvalidSignatureOrSchema, "contract graph strict config requires non-empty lineage", false, nil)
+	}
+	if len(s.AllowedSigners) == 0 {
+		return oath.NewGateError(oath.StatusPolicyViolation, oath.ReasonInvalidSignatureOrSchema, "contract graph strict config requires non-empty allowed_signers", false, nil)
+	}
+	if s.SignedEnvelope == nil {
+		return oath.NewGateError(oath.StatusPolicyViolation, oath.ReasonInvalidSignatureOrSchema, "contract graph strict config requires top-level signed_envelope", false, nil)
+	}
+	seen := make(map[string]bool, len(s.Lineage))
+	for i, link := range s.Lineage {
+		c := strings.TrimSpace(link.CommitOID)
+		if c == "" || c != link.CommitOID {
+			return oath.NewGateError(oath.StatusPolicyViolation, oath.ReasonInvalidSignatureOrSchema, fmt.Sprintf("strict lineage[%d] missing or malformed commit_oid", i), false, nil)
+		}
+		if seen[c] {
+			return oath.NewGateError(oath.StatusPolicyViolation, oath.ReasonInvalidSignatureOrSchema, fmt.Sprintf("strict lineage contains duplicate commit %q", c), false, nil)
+		}
+		seen[c] = true
+		if !isLowerHex64(link.RawSHA256) {
+			return oath.NewGateError(oath.StatusPolicyViolation, oath.ReasonInvalidSignatureOrSchema, fmt.Sprintf("strict lineage[%d] invalid raw_sha256", i), false, nil)
+		}
+		if link.Envelope == nil {
+			return oath.NewGateError(oath.StatusPolicyViolation, oath.ReasonInvalidSignatureOrSchema, fmt.Sprintf("strict lineage[%d] missing cryptographic DSSE envelope", i), false, nil)
+		}
+		if i > 0 && link.ParentCommitOID != s.Lineage[i-1].CommitOID {
+			return oath.NewGateError(oath.StatusPolicyViolation, oath.ReasonInvalidSignatureOrSchema, fmt.Sprintf("strict lineage broken at index %d", i), false, nil)
+		}
+	}
+	tip := s.Lineage[len(s.Lineage)-1]
+	if tip.CommitOID != expectedCommit || tip.RawSHA256 != s.ExpectedRawSHA256 {
+		return oath.NewGateError(oath.StatusPolicyViolation, oath.ReasonInvalidSignatureOrSchema, "strict lineage tip does not match expected_spec_commit/expected_raw_sha256", false, nil)
 	}
 	return nil
 }

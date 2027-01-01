@@ -285,3 +285,136 @@ func stringLiteral(s string) string {
 	b, _ := json.Marshal(s)
 	return string(b)
 }
+
+// Regression tests for P0-16, P0-17, P0-18, P2-03.
+func TestVerifyAndStageRejectsSymlinkParentAndCleansUp(t *testing.T) {
+	dir := t.TempDir()
+	realDir := filepath.Join(dir, "real")
+	if err := os.MkdirAll(realDir, 0o755); err != nil {
+		t.Fatalf("mkdir: %v", err)
+	}
+	binPath, digest := writeMockVerifier(t, realDir, "v.py", "import sys; sys.exit(0)")
+
+	symDir := filepath.Join(dir, "sym")
+	if err := os.Symlink(realDir, symDir); err != nil {
+		t.Fatalf("symlink dir: %v", err)
+	}
+	_, err := VerifyBinaryDigest(filepath.Join(symDir, "v.py"), digest)
+	if err == nil {
+		t.Fatal("expected symlinked parent directory rejected")
+	}
+
+	staged, stageDir, gotDigest, err := verifyAndStageBinary(binPath, digest)
+	if err != nil {
+		t.Fatalf("verifyAndStageBinary failed: %v", err)
+	}
+	defer os.RemoveAll(stageDir)
+	if gotDigest != digest {
+		t.Fatalf("digest mismatch: got %s want %s", gotDigest, digest)
+	}
+	dInfo, err := os.Stat(stageDir)
+	if err != nil || dInfo.Mode().Perm() != 0o700 {
+		t.Fatalf("expected stageDir perm 0700, got %v err=%v", dInfo.Mode().Perm(), err)
+	}
+	fInfo, err := os.Stat(staged)
+	if err != nil || fInfo.Mode().Perm() != 0o500 {
+		t.Fatalf("expected staged binary perm 0500, got %v err=%v", fInfo.Mode().Perm(), err)
+	}
+	// Staged binary must remain intact even if the original file is overwritten.
+	if err := os.WriteFile(binPath, []byte("#!/bin/sh\necho PWNED\n"), 0o755); err != nil {
+		t.Fatalf("overwrite original: %v", err)
+	}
+	raw, err := os.ReadFile(staged)
+	if err != nil || strings.Contains(string(raw), "PWNED") {
+		t.Fatalf("staged copy must be isolated from post-verify mutation: err=%v", err)
+	}
+}
+
+func TestValidateResponseP017Hardening(t *testing.T) {
+	req := Request{SchemaVersion: SchemaVersion, RunID: "r1"}
+	cases := map[string]string{
+		"bogus_status": `{"schema_version":"oath.adapter.stdio/v1","run_id":"r1","evidence_kind":"blackbox","domain_verdict":"fail","execution_error":null,"complete":true,"cases":[{"id":"ext/a","status":"bogus","terminal_count":"1"}]}`,
+		"pass_with_fail_case": `{"schema_version":"oath.adapter.stdio/v1","run_id":"r1","evidence_kind":"blackbox","domain_verdict":"pass","execution_error":null,"complete":true,"cases":[{"id":"ext/a","status":"fail","terminal_count":"1"}]}`,
+		"pass_with_skip_case": `{"schema_version":"oath.adapter.stdio/v1","run_id":"r1","evidence_kind":"blackbox","domain_verdict":"pass","execution_error":null,"complete":true,"cases":[{"id":"ext/a","status":"skip","terminal_count":"1"}]}`,
+		"pass_with_zero_cases": `{"schema_version":"oath.adapter.stdio/v1","run_id":"r1","evidence_kind":"blackbox","domain_verdict":"pass","execution_error":null,"complete":true,"cases":[]}`,
+		"passed_count_mismatch": `{"schema_version":"oath.adapter.stdio/v1","run_id":"r1","evidence_kind":"blackbox","domain_verdict":"pass","execution_error":null,"complete":true,"passed_count":"2","cases":[{"id":"ext/a","status":"pass","terminal_count":"1"}]}`,
+		"failed_count_mismatch": `{"schema_version":"oath.adapter.stdio/v1","run_id":"r1","evidence_kind":"blackbox","domain_verdict":"fail","execution_error":null,"complete":true,"failed_count":"0","cases":[{"id":"ext/a","status":"fail","terminal_count":"1"}]}`,
+		"skipped_count_mismatch": `{"schema_version":"oath.adapter.stdio/v1","run_id":"r1","evidence_kind":"blackbox","domain_verdict":"fail","execution_error":null,"complete":true,"skipped_count":"2","cases":[{"id":"ext/a","status":"skip","terminal_count":"1"}]}`,
+		"claim_missing_case": `{"schema_version":"oath.adapter.stdio/v1","run_id":"r1","evidence_kind":"blackbox","domain_verdict":"pass","execution_error":null,"complete":true,"cases":[{"id":"ext/a","status":"pass","terminal_count":"1"}],"case_claim_links":[{"case_id":"ext/missing","claim_id":"C1","event_id":"e1","satisfied":true}]}`,
+		"claim_satisfied_on_fail": `{"schema_version":"oath.adapter.stdio/v1","run_id":"r1","evidence_kind":"blackbox","domain_verdict":"fail","execution_error":null,"complete":true,"cases":[{"id":"ext/a","status":"fail","terminal_count":"1"}],"case_claim_links":[{"case_id":"ext/a","claim_id":"C1","event_id":"e1","satisfied":true}]}`,
+	}
+	for name, raw := range cases {
+		if _, _, err := ValidateResponse([]byte(raw), req, true); err == nil {
+			t.Fatalf("%s: expected rejection, got nil", name)
+		}
+	}
+}
+
+func TestExecuteBlocksAllowedEnvAndSymlinkWorkDirAndStderrTrunc(t *testing.T) {
+	dir := t.TempDir()
+	binPath, digest := writeMockVerifier(t, dir, "v.py", "import sys; sys.stderr.write('E' * 2048); sys.exit(0)")
+
+	// P0-18: blocked env var in AllowedEnv MUST fail closed.
+	for _, k := range []string{"LD_PRELOAD", "PYTHONPATH", "RUSTFLAGS"} {
+		_, err := NewAdapter().Execute(context.Background(), LauncherConfig{
+			BinaryPath:     binPath,
+			ExpectedSHA256: digest,
+			AllowedEnv:     map[string]string{k: "/evil"},
+		}, Request{SchemaVersion: SchemaVersion, RunID: "r-allowed-blocked"})
+		if err == nil {
+			t.Fatalf("expected AllowedEnv key %s rejected", k)
+		}
+	}
+
+	// P2-03: symlinked WorkDir rejected.
+	realWD := filepath.Join(dir, "wd")
+	if err := os.MkdirAll(realWD, 0o755); err != nil {
+		t.Fatalf("mkdir wd: %v", err)
+	}
+	symWD := filepath.Join(dir, "wd_sym")
+	if err := os.Symlink(realWD, symWD); err != nil {
+		t.Fatalf("symlink wd: %v", err)
+	}
+	_, err := NewAdapter().Execute(context.Background(), LauncherConfig{
+		BinaryPath:     binPath,
+		ExpectedSHA256: digest,
+	}, Request{SchemaVersion: SchemaVersion, RunID: "r-sym-wd", WorkDir: symWD})
+	if err == nil {
+		t.Fatal("expected symlinked WorkDir rejected")
+	}
+
+	// P2-03: stderr truncation surfaced and fails closed.
+	res, err := NewAdapter().Execute(context.Background(), LauncherConfig{
+		BinaryPath:     binPath,
+		ExpectedSHA256: digest,
+		MaxStderrBytes: 128,
+		Timeout:        5 * time.Second,
+	}, Request{SchemaVersion: SchemaVersion, RunID: "r-stderr-trunc"})
+	if err == nil || !res.Truncated || res.StreamValid {
+		t.Fatalf("expected stderr truncation failure, got truncated=%v valid=%v err=%v", res.Truncated, res.StreamValid, err)
+	}
+	var ge *oath.GateError
+	if !errors.As(err, &ge) || ge.ReasonCode != oath.ReasonStreamTruncated {
+		t.Fatalf("expected ReasonStreamTruncated, got %v", err)
+	}
+
+	// P2-03: boundedWriter race safety under -race.
+	bw := &boundedWriter{limit: 64}
+	done := make(chan struct{})
+	for i := 0; i < 4; i++ {
+		go func() {
+			for j := 0; j < 20; j++ {
+				_, _ = bw.Write([]byte("abcdef"))
+				_ = bw.Bytes()
+				_ = bw.Truncated()
+			}
+			done <- struct{}{}
+		}()
+	}
+	for i := 0; i < 4; i++ {
+		<-done
+	}
+	if !bw.Truncated() {
+		t.Fatal("expected boundedWriter truncated=true after exceeding limit")
+	}
+}

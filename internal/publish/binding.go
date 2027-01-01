@@ -246,6 +246,122 @@ func (s *BindingStore) BindEligible(key oath.ReceiptBindingKey, recInput *oath.A
 	return &out, true, nil
 }
 
+// BindEligibleWithWaivers atomically (under both in-process writeMu and cross-process
+// Flock) checks that none of waiverIDs have already been consumed by another transition,
+// creates the write-once binding for (project, ref, B, C), and marks waiverIDs consumed
+// in a single atomic write (P1-12, R47, R50).
+// If the exact (key, receiptDigest) binding already exists, it returns created=false
+// idempotently without re-failing on its own already-consumed waivers.
+func (s *BindingStore) BindEligibleWithWaivers(key oath.ReceiptBindingKey, recInput *oath.AdmissionReceipt, receiptDigest string, waiverIDs []string) (*BindingRecord, bool, error) {
+	if key.ProjectID == "" || key.TargetRef == "" || key.BaseCommit == "" || key.CandidateCommit == "" {
+		return nil, false, oath.NewGateError(oath.StatusPolicyViolation, oath.ReasonObservableInputsMismatch, "binding key fields must be non-empty", false, nil)
+	}
+	if err := validateEligibleReceipt(recInput, receiptDigest); err != nil {
+		return nil, false, err
+	}
+	if recInput.ProjectID != key.ProjectID ||
+		recInput.TargetRef != key.TargetRef ||
+		recInput.BaseCommit != key.BaseCommit ||
+		recInput.CandidateCommit != key.CandidateCommit {
+		return nil, false, oath.NewGateError(
+			oath.StatusPolicyViolation,
+			oath.ReasonObservableInputsMismatch,
+			"receipt transition identity does not match binding key",
+			false,
+			nil,
+		)
+	}
+
+	cleanedWaivers := make([]string, 0, len(waiverIDs))
+	seenWaiver := make(map[string]bool, len(waiverIDs))
+	for _, rawID := range waiverIDs {
+		wid := strings.TrimSpace(rawID)
+		if wid == "" {
+			return nil, false, oath.NewGateError(oath.StatusPolicyViolation, oath.ReasonWaiverInvalid, "waiverID must not be empty", false, nil)
+		}
+		if !seenWaiver[wid] {
+			seenWaiver[wid] = true
+			cleanedWaivers = append(cleanedWaivers, wid)
+		}
+	}
+
+	kStr := BindingKeyString(key)
+
+	s.writeMu.Lock()
+	defer s.writeMu.Unlock()
+
+	if s.path != "" {
+		unlock, err := lockFileExclusive(s.path + ".lock")
+		if err != nil {
+			return nil, false, oath.NewGateError(oath.StatusInconclusive, oath.ReasonInfraFault, "acquire binding store lock", true, err)
+		}
+		defer unlock()
+		if err := s.reloadLocked(); err != nil {
+			return nil, false, oath.NewGateError(oath.StatusInconclusive, oath.ReasonInfraFault, "reload binding store", true, err)
+		}
+	}
+
+	s.mu.RLock()
+	if existing, ok := s.bindings[kStr]; ok {
+		s.mu.RUnlock()
+		if existing.ReceiptDigest == receiptDigest {
+			out := cloneBinding(existing)
+			return &out, false, nil
+		}
+		return nil, false, oath.NewGateError(
+			oath.StatusPolicyViolation,
+			oath.ReasonReceiptAlreadyBound,
+			fmt.Sprintf("slot already bound to digest %q, rejecting %q", existing.ReceiptDigest, receiptDigest),
+			false,
+			nil,
+		)
+	}
+	for _, wid := range cleanedWaivers {
+		if s.consumedWaivers[wid] {
+			s.mu.RUnlock()
+			return nil, false, oath.NewGateError(
+				oath.StatusPolicyViolation,
+				oath.ReasonWaiverAlreadyConsumed,
+				fmt.Sprintf("one-use waiver %q has already been consumed", wid),
+				false,
+				nil,
+			)
+		}
+	}
+	nextBindings := make(map[string]BindingRecord, len(s.bindings)+1)
+	for k, v := range s.bindings {
+		nextBindings[k] = cloneBinding(v)
+	}
+	rec := BindingRecord{
+		Key:           key,
+		ReceiptDigest: receiptDigest,
+		Receipt:       cloneReceipt(*recInput),
+		BoundAt:       time.Now().UTC(),
+	}
+	nextBindings[kStr] = cloneBinding(rec)
+
+	nextEvals := cloneEvaluationsMap(s.evaluations)
+	nextConsumed := cloneBoolMap(s.consumedWaivers)
+	for _, wid := range cleanedWaivers {
+		nextConsumed[wid] = true
+	}
+	s.mu.RUnlock()
+
+	if s.path != "" {
+		if err := persistBindingStore(s.path, nextBindings, nextEvals, nextConsumed); err != nil {
+			return nil, false, oath.NewGateError(oath.StatusInconclusive, oath.ReasonInfraFault, "persist binding store", true, err)
+		}
+	}
+
+	s.mu.Lock()
+	s.bindings = nextBindings
+	s.consumedWaivers = nextConsumed
+	s.mu.Unlock()
+
+	out := cloneBinding(rec)
+	return &out, true, nil
+}
+
 // LookupBinding returns the write-once eligible binding for key, if present.
 func (s *BindingStore) LookupBinding(key oath.ReceiptBindingKey) (*BindingRecord, bool) {
 	s.mu.RLock()
@@ -460,10 +576,13 @@ func persistBindingStore(path string, bindings map[string]BindingRecord, evaluat
 }
 
 func lockFileExclusive(lockPath string) (func(), error) {
-	if err := os.MkdirAll(filepath.Dir(lockPath), 0o755); err != nil {
+	if err := os.MkdirAll(filepath.Dir(lockPath), 0o700); err != nil {
 		return nil, err
 	}
-	f, err := os.OpenFile(lockPath, os.O_CREATE|os.O_RDWR, 0o600)
+	if fi, err := os.Lstat(lockPath); err == nil && fi.Mode()&os.ModeSymlink != 0 {
+		return nil, fmt.Errorf("refusing symlink lock path %q", lockPath)
+	}
+	f, err := os.OpenFile(lockPath, os.O_CREATE|os.O_RDWR|syscall.O_NOFOLLOW, 0o600)
 	if err != nil {
 		return nil, err
 	}
@@ -479,8 +598,11 @@ func lockFileExclusive(lockPath string) (func(), error) {
 
 func writeFileAtomic(path string, data []byte, perm os.FileMode) error {
 	dir := filepath.Dir(path)
-	if err := os.MkdirAll(dir, 0o755); err != nil {
+	if err := os.MkdirAll(dir, 0o700); err != nil {
 		return err
+	}
+	if fi, err := os.Lstat(path); err == nil && fi.Mode()&os.ModeSymlink != 0 {
+		return fmt.Errorf("refusing symlink target path %q", path)
 	}
 	tmp, err := os.CreateTemp(dir, ".oath-publish-*.tmp")
 	if err != nil {

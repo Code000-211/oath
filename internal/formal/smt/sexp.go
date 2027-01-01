@@ -1,10 +1,13 @@
 package smt
 
 import (
+	"errors"
 	"fmt"
 	"math/big"
 	"sort"
 )
+
+var errDivByZero = errors.New("division by zero")
 
 const (
 	maxSexpDepth  = 512
@@ -134,15 +137,41 @@ func tokenizeSMTLib(src string) ([]string, error) {
 			if i >= n {
 				return nil, fmt.Errorf("unterminated quoted SMT-LIB symbol")
 			}
+			if i == start {
+				return nil, fmt.Errorf("empty quoted SMT-LIB symbol")
+			}
 			tokens = append(tokens, "|"+src[start:i]+"|")
 			i++
+			continue
+		}
+		// String literal "..." (SMT-LIB 2.7 escapes quotes as "").
+		if c == '"' {
+			start := i
+			i++
+			closed := false
+			for i < n {
+				if src[i] == '"' {
+					if i+1 < n && src[i+1] == '"' {
+						i += 2
+						continue
+					}
+					i++
+					closed = true
+					break
+				}
+				i++
+			}
+			if !closed {
+				return nil, fmt.Errorf("unterminated SMT-LIB string literal")
+			}
+			tokens = append(tokens, src[start:i])
 			continue
 		}
 		// Regular atom / numeral / operator.
 		start := i
 		for i < n {
 			ch := src[i]
-			if ch == ' ' || ch == '\t' || ch == '\r' || ch == '\n' || ch == '(' || ch == ')' || ch == ';' || ch == '|' {
+			if ch == ' ' || ch == '\t' || ch == '\r' || ch == '\n' || ch == '(' || ch == ')' || ch == ';' || ch == '|' || ch == '"' {
 				break
 			}
 			i++
@@ -192,14 +221,71 @@ type evalContext struct {
 	unbound map[string]bool
 }
 
+func canonicalizeSMTSymbol(sym string) string {
+	if len(sym) >= 2 && sym[0] == '|' && sym[len(sym)-1] == '|' {
+		return sym[1 : len(sym)-1]
+	}
+	return sym
+}
+
+func canonicalizeModel(model map[string]Value) (map[string]Value, error) {
+	if len(model) == 0 {
+		return map[string]Value{}, nil
+	}
+	canon := make(map[string]Value, len(model))
+	origKeys := make(map[string]string, len(model))
+	// Sort keys for deterministic conflict error messages.
+	keys := make([]string, 0, len(model))
+	for k := range model {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+	for _, k := range keys {
+		ck := canonicalizeSMTSymbol(k)
+		if ck == "" {
+			return nil, fmt.Errorf("empty symbol %q in model", k)
+		}
+		if prev, exists := origKeys[ck]; exists {
+			return nil, fmt.Errorf("conflicting model entries for symbol %q (%q and %q)", ck, prev, k)
+		}
+		origKeys[ck] = k
+		canon[ck] = model[k]
+	}
+	return canon, nil
+}
+
+func isReservedSMTSymbol(name string) bool {
+	switch name {
+	case "true", "false", "let", "forall", "exists", "match", "par", "_", "!", "as",
+		"and", "or", "not", "xor", "=>", "=", "distinct", "ite",
+		"+", "-", "*", "div", "mod", "abs", "<", "<=", ">", ">=",
+		"assert", "check-sat", "declare-fun", "declare-const", "define-fun",
+		"exit", "get-model", "set-logic", "set-option", "push", "pop", "reset", "echo":
+		return true
+	}
+	if isIntLiteral(name) {
+		return true
+	}
+	// Also reject leading-zero unsigned numerals (e.g. "01").
+	allDigits := len(name) > 0
+	for i := 0; i < len(name); i++ {
+		if name[i] < '0' || name[i] > '9' {
+			allDigits = false
+			break
+		}
+	}
+	return allDigits
+}
+
 func (ec *evalContext) lookup(sym string) (Value, error) {
-	v, ok := ec.model[sym]
+	canon := canonicalizeSMTSymbol(sym)
+	v, ok := ec.model[canon]
 	if !ok {
-		ec.unbound[sym] = true
-		return Value{}, fmt.Errorf("unbound variable %q", sym)
+		ec.unbound[canon] = true
+		return Value{}, fmt.Errorf("unbound variable %q", canon)
 	}
 	if v.Kind == ValInt && v.Int == nil {
-		return Value{}, fmt.Errorf("variable %q has nil integer value", sym)
+		return Value{}, fmt.Errorf("variable %q has nil integer value", canon)
 	}
 	return v, nil
 }
@@ -243,8 +329,8 @@ func (ec *evalContext) eval(expr sexp) (Value, error) {
 		}
 		return BoolVal(!v), nil
 	case "and":
-		if len(args) < 1 {
-			return Value{}, fmt.Errorf("and expects at least 1 argument")
+		if len(args) < 2 {
+			return Value{}, fmt.Errorf("and expects at least 2 arguments, got %d", len(args))
 		}
 		// Evaluate ALL arguments so unbound vars or type errors are never hidden by short-circuiting.
 		res := true
@@ -264,8 +350,8 @@ func (ec *evalContext) eval(expr sexp) (Value, error) {
 		}
 		return BoolVal(res), nil
 	case "or":
-		if len(args) < 1 {
-			return Value{}, fmt.Errorf("or expects at least 1 argument")
+		if len(args) < 2 {
+			return Value{}, fmt.Errorf("or expects at least 2 arguments, got %d", len(args))
 		}
 		// Evaluate ALL arguments so unbound vars or type errors are never hidden by short-circuiting.
 		res := false
@@ -354,7 +440,8 @@ func (ec *evalContext) eval(expr sexp) (Value, error) {
 			return Value{}, fmt.Errorf("ite expects 3 arguments, got %d", len(args))
 		}
 		cond, condErr := ec.evalBool(args[0])
-		// Validate both branches for unbound variables (ignoring division-by-zero on the untaken branch).
+		// Evaluate both branches so unbound vars, type errors, and unsupported ops are never swallowed.
+		// ONLY errDivByZero may be ignored on the untaken branch.
 		thenVal, thenErr := ec.eval(args[1])
 		elseVal, elseErr := ec.eval(args[2])
 		if condErr != nil {
@@ -367,6 +454,9 @@ func (ec *evalContext) eval(expr sexp) (Value, error) {
 			if thenErr != nil {
 				return Value{}, thenErr
 			}
+			if elseErr != nil && !errors.Is(elseErr, errDivByZero) {
+				return Value{}, elseErr
+			}
 			if elseErr == nil && elseVal.Kind != thenVal.Kind {
 				return Value{}, fmt.Errorf("ite branch type mismatch")
 			}
@@ -374,6 +464,9 @@ func (ec *evalContext) eval(expr sexp) (Value, error) {
 		}
 		if elseErr != nil {
 			return Value{}, elseErr
+		}
+		if thenErr != nil && !errors.Is(thenErr, errDivByZero) {
+			return Value{}, thenErr
 		}
 		if thenErr == nil && thenVal.Kind != elseVal.Kind {
 			return Value{}, fmt.Errorf("ite branch type mismatch")
@@ -504,7 +597,14 @@ func (ec *evalContext) evalLet(args []sexp) (Value, error) {
 		if binding.kind != sexpList || len(binding.list) != 2 || binding.list[0].kind != sexpAtom {
 			return Value{}, fmt.Errorf("malformed let binding")
 		}
-		name := binding.list[0].atom
+		rawName := binding.list[0].atom
+		if len(rawName) >= 2 && rawName[0] == '"' && rawName[len(rawName)-1] == '"' {
+			return Value{}, fmt.Errorf("cannot bind string literal %q in let", rawName)
+		}
+		name := canonicalizeSMTSymbol(rawName)
+		if name == "" || isReservedSMTSymbol(rawName) || isReservedSMTSymbol(name) {
+			return Value{}, fmt.Errorf("cannot bind reserved symbol or numeral %q in let", rawName)
+		}
 		if seen[name] {
 			return Value{}, fmt.Errorf("duplicate let binding %q", name)
 		}
@@ -529,17 +629,13 @@ func (ec *evalContext) evalAtom(atom string) (Value, error) {
 	case "false":
 		return BoolVal(false), nil
 	}
-	// Handle quoted symbol |foo| -> lookup both exact and unquoted.
+	// Reject bare string literals in Bool/Int expressions.
+	if len(atom) >= 2 && atom[0] == '"' && atom[len(atom)-1] == '"' {
+		return Value{}, fmt.Errorf("unexpected string literal %q in Bool/Int expression", atom)
+	}
+	// Quoted symbol |foo| canonicalizes to foo.
 	if len(atom) >= 2 && atom[0] == '|' && atom[len(atom)-1] == '|' {
-		if v, ok := ec.model[atom]; ok {
-			return v, nil
-		}
-		unquoted := atom[1 : len(atom)-1]
-		if v, ok := ec.model[unquoted]; ok {
-			return v, nil
-		}
-		ec.unbound[unquoted] = true
-		return Value{}, fmt.Errorf("unbound variable %q", unquoted)
+		return ec.lookup(atom)
 	}
 	if isIntLiteral(atom) {
 		n, ok := new(big.Int).SetString(atom, 10)
@@ -643,7 +739,7 @@ func (ec *evalContext) evalAllInts(args []sexp) ([]*big.Int, error) {
 //	a = b * q + r, with 0 <= r < |b|.
 func euclidDivMod(a, b *big.Int) (*big.Int, *big.Int, error) {
 	if b.Sign() == 0 {
-		return nil, nil, fmt.Errorf("division by zero")
+		return nil, nil, errDivByZero
 	}
 	q := new(big.Int)
 	r := new(big.Int)

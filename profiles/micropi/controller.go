@@ -64,6 +64,7 @@ type AuditorVote struct {
 // termination, and resume/fresh attempt semantics (R56, R57, R60).
 type VerifyController struct {
 	mu             sync.Mutex
+	persistMu      sync.Mutex // Serializes disk writes separately from c.mu so reads stay non-blocking.
 	reportPath     string
 	graphPath      string
 	activeRevision uint64
@@ -103,9 +104,11 @@ func (c *VerifyController) ActiveRevision() uint64 {
 	return c.activeRevision
 }
 
-// PersistState copies immutable state under a brief lock, executes ALL file I/O
-// (report & graph JSON persistence) strictly OFF-LOCK, and discards stale revision
-// writes if activeRevision advanced before or during I/O (R60).
+// PersistState copies immutable state under a brief lock, serializes disk writes via a
+// dedicated persistMu (never holding c.mu during I/O so ToolStatus/SlashStatus remain
+// strictly non-blocking and zero-I/O), re-checks reportCopy.Revision == c.activeRevision
+// under c.mu while holding persistMu immediately before writing, and never mutates
+// c.activeRevision (R60).
 func (c *VerifyController) PersistState(report StoredProjection, graph *spec.ContractGraph) (bool, error) {
 	// Validate graph off-lock before touching mutex/disk.
 	if graph != nil {
@@ -117,7 +120,7 @@ func (c *VerifyController) PersistState(report StoredProjection, graph *spec.Con
 	// Brief lock strictly to inspect activeRevision and snapshot immutable copies.
 	c.mu.Lock()
 	startRev := c.activeRevision
-	if report.Revision < startRev {
+	if report.Revision != startRev {
 		c.mu.Unlock()
 		return false, nil
 	}
@@ -156,15 +159,19 @@ func (c *VerifyController) PersistState(report StoredProjection, graph *spec.Con
 		}
 	}
 
-	// Re-check revision BEFORE writing to disk so stale snapshots never clobber files.
+	// Serialize all disk writes with persistMu (separate from read/status c.mu).
+	c.persistMu.Lock()
+	defer c.persistMu.Unlock()
+
+	// Re-check revision under c.mu while holding persistMu immediately before writing.
 	c.mu.Lock()
-	if c.activeRevision != startRev || reportCopy.Revision < c.activeRevision {
+	if c.activeRevision != startRev || reportCopy.Revision != c.activeRevision {
 		c.mu.Unlock()
 		return false, nil
 	}
 	c.mu.Unlock()
 
-	// ALL file I/O executes strictly OFF-LOCK (R60).
+	// ALL file I/O executes strictly OFF c.mu (R60).
 	if reportPath != "" {
 		if err := atomicWriteFileFlocked(reportPath, canonReport); err != nil {
 			return false, err
@@ -179,10 +186,9 @@ func (c *VerifyController) PersistState(report StoredProjection, graph *spec.Con
 	// Brief lock strictly to install projection if revision is STILL unchanged.
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	if c.activeRevision != startRev || reportCopy.Revision < c.activeRevision {
+	if c.activeRevision != startRev || reportCopy.Revision != c.activeRevision {
 		return false, nil
 	}
-	c.activeRevision = reportCopy.Revision
 	c.projection = reportCopy
 	return true, nil
 }
@@ -266,11 +272,14 @@ func CanShareBlindReconstruction(a, b CaptureParams) bool {
 		a.ReviewPurpose != b.ReviewPurpose {
 		return false
 	}
-	if len(a.ContextRestrictions) != len(b.ContextRestrictions) {
+	// Compare ContextRestrictions as a canonical sorted non-empty set (P2-06).
+	aRes := dedupSortedCopy(a.ContextRestrictions)
+	bRes := dedupSortedCopy(b.ContextRestrictions)
+	if len(aRes) == 0 || len(bRes) == 0 || len(aRes) != len(bRes) {
 		return false
 	}
-	for i := range a.ContextRestrictions {
-		if a.ContextRestrictions[i] != b.ContextRestrictions[i] {
+	for i := range aRes {
+		if aRes[i] != bRes[i] {
 			return false
 		}
 	}

@@ -27,6 +27,9 @@ func main() {
 			fmt.Fprintf(os.Stderr, "oath-bench encode error: %v\n", err)
 			os.Exit(1)
 		}
+		if report.SummaryA.OptimizationBlocked || report.SummaryB.OptimizationBlocked {
+			os.Exit(1)
+		}
 		return
 	}
 
@@ -42,4 +45,8 @@ func main() {
 	fmt.Printf("manifest p50/p95: %.3f / %.3f ms | jcs: %.1f ops/s (p50=%.1f us, p95=%.1f us)\n",
 		report.MicroBench.ManifestP50MS, report.MicroBench.ManifestP95MS,
 		report.MicroBench.JCSOpsPerSec, report.MicroBench.JCSCanonicalP50U, report.MicroBench.JCSCanonicalP95U)
+	if report.SummaryA.OptimizationBlocked || report.SummaryB.OptimizationBlocked {
+		fmt.Fprintln(os.Stderr, "oath-bench: optimization blocked due to false accepts")
+		os.Exit(1)
+	}
 }

@@ -13,6 +13,9 @@ import (
 	"syscall"
 	"testing"
 	"time"
+
+	"github.com/Code000-211/oath/internal/receipt"
+	"github.com/Code000-211/oath/pkg/oath"
 )
 
 func initTestRepo(t *testing.T) (string, string) {
@@ -350,5 +353,223 @@ func TestDerivedIndexLockContentionFallback(t *testing.T) {
 	got, hit, err := idx.Get(rec.CommitOID)
 	if err != nil || !hit || got.CommitOID != rec.CommitOID {
 		t.Fatalf("expected indexed record after rebuild, got hit=%v err=%v rec=%+v", hit, err, got)
+	}
+}
+
+func TestP107AndP202AttemptHardeningRegressions(t *testing.T) {
+	ctx := context.Background()
+	repo, baseOID := initTestRepo(t)
+	mgr, err := NewCheckpointManager(repo, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. Reject .lock suffix (case-insensitive) and trailing '.' as GateError(StatusPolicyViolation, ReasonInvalidSignatureOrSchema).
+	for _, badWS := range []string{"foo.lock", "BAR.LOCK", "ws.", "../evil", "a/b", "-dash"} {
+		_, err := mgr.Capture(ctx, badWS, baseOID, DefaultCaptureOptions())
+		if err == nil {
+			t.Fatalf("expected invalid workspace %q to be rejected", badWS)
+		}
+		var ge *oath.GateError
+		if !errors.As(err, &ge) || ge.Status != oath.StatusPolicyViolation || ge.ReasonCode != oath.ReasonInvalidSignatureOrSchema {
+			t.Fatalf("workspace %q: expected GateError(policy_violation, invalid_signature_or_schema), got %v", badWS, err)
+		}
+	}
+
+	// 2. Staged-only NEW file removed from working tree MUST be captured (not dropped).
+	newStagedPath := filepath.Join(repo, "staged-new.txt")
+	if err := os.WriteFile(newStagedPath, []byte("brand new staged\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	gitCmd(t, repo, "add", "staged-new.txt")
+	stagedNewOID := gitCmd(t, repo, "ls-files", "-s", "staged-new.txt")
+	stagedNewOID = strings.Fields(stagedNewOID)[1]
+	if err := os.Remove(newStagedPath); err != nil {
+		t.Fatal(err)
+	}
+
+	// 3. Nested sub/.git/ directory MUST be skipped without failing git update-index.
+	nestedGitDir := filepath.Join(repo, "nested", ".git")
+	if err := os.MkdirAll(nestedGitDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(nestedGitDir, "config"), []byte("[core]\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	fixedTime := time.Date(2027, 2, 1, 12, 0, 0, 0, time.UTC)
+	opts := DefaultCaptureOptions()
+	opts.Now = fixedTime
+	rec1, err := mgr.Capture(ctx, "ws-hardened", baseOID, opts)
+	if err != nil {
+		t.Fatalf("Capture failed: %v", err)
+	}
+
+	var sawStagedNew bool
+	for _, e := range rec1.Entries {
+		if e.Path == "staged-new.txt" {
+			sawStagedNew = true
+			if !e.StagedOnly || e.BlobOID != stagedNewOID {
+				t.Fatalf("unexpected staged-new entry: %+v", e)
+			}
+		}
+		if strings.Contains(e.Path, ".git") {
+			t.Fatalf("nested .git path leaked into checkpoint entries: %s", e.Path)
+		}
+	}
+	if !sawStagedNew {
+		t.Fatalf("staged-only new file was dropped!")
+	}
+	if got := gitCmd(t, repo, "show", rec1.CommitOID+":staged-new.txt"); got != "brand new staged" {
+		t.Fatalf("checkpoint staged-new.txt = %q, want 'brand new staged'", got)
+	}
+
+	// 4. Re-capturing identical checkpoint OID (same Now & working tree) MUST be idempotent.
+	rec2, err := mgr.Capture(ctx, "ws-hardened", baseOID, opts)
+	if err != nil {
+		t.Fatalf("idempotent re-Capture failed: %v", err)
+	}
+	if rec2.CommitOID != rec1.CommitOID {
+		t.Fatalf("expected identical commit OID %s, got %s", rec1.CommitOID, rec2.CommitOID)
+	}
+
+	// 5. readCheckpointCommit MUST reject tampered metadata_digest, wrong tree, wrong parent, wrong workspace.
+	if _, err := mgr.ListFromRefs(ctx, "ws-hardened"); err != nil {
+		t.Fatalf("valid ListFromRefs failed: %v", err)
+	}
+	// Pin a forged commit with valid JSON schema but wrong metadata_digest under ws-forged.
+	forgedRec := CheckpointRecord{
+		SchemaVersion:  SchemaVersionAttempt,
+		Workspace:      "ws-forged",
+		BaseOID:        baseOID,
+		TreeOID:        rec1.TreeOID,
+		MetadataDigest: strings.Repeat("0", 64),
+		CapturedAt:     fixedTime,
+	}
+	forgedRaw, err := receipt.CanonicalizeJSON(mustMarshalRecord(&forgedRec))
+	if err != nil {
+		t.Fatal(err)
+	}
+	msg := "oath-checkpoint ws-forged\n\n" + string(forgedRaw) + "\n"
+	ctCmd := exec.Command("git", "commit-tree", rec1.TreeOID, "-p", baseOID)
+	ctCmd.Dir = repo
+	ctCmd.Stdin = strings.NewReader(msg)
+	ctCmd.Env = append(os.Environ(),
+		"GIT_AUTHOR_NAME=t", "GIT_AUTHOR_EMAIL=t@t", "GIT_COMMITTER_NAME=t", "GIT_COMMITTER_EMAIL=t@t",
+	)
+	forgedCommitRaw, err := ctCmd.Output()
+	if err != nil {
+		t.Fatal(err)
+	}
+	forgedCommit := strings.TrimSpace(string(forgedCommitRaw))
+	gitCmd(t, repo, "update-ref", AttemptRefPrefix+"ws-forged/"+forgedCommit, forgedCommit)
+	if _, err := mgr.ListFromRefs(ctx, "ws-forged"); err == nil {
+		t.Fatalf("expected ListFromRefs to reject tampered metadata_digest")
+	}
+
+	// Also reject workspace mismatch against refName even with valid metadata_digest.
+	mismatchRec := CheckpointRecord{
+		SchemaVersion: SchemaVersionAttempt,
+		Workspace:     "ws-other",
+		BaseOID:       baseOID,
+		TreeOID:       rec1.TreeOID,
+		CapturedAt:    fixedTime,
+	}
+	mDig, err := receipt.SHA256Canonical(&mismatchRec)
+	if err != nil {
+		t.Fatal(err)
+	}
+	mismatchRec.MetadataDigest = mDig
+	mRaw, err := receipt.CanonicalizeJSON(mustMarshalRecord(&mismatchRec))
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctCmd2 := exec.Command("git", "commit-tree", rec1.TreeOID, "-p", baseOID)
+	ctCmd2.Dir = repo
+	ctCmd2.Stdin = strings.NewReader("oath-checkpoint ws-other\n\n" + string(mRaw) + "\n")
+	ctCmd2.Env = append(os.Environ(),
+		"GIT_AUTHOR_NAME=t", "GIT_AUTHOR_EMAIL=t@t", "GIT_COMMITTER_NAME=t", "GIT_COMMITTER_EMAIL=t@t",
+	)
+	mismatchCommitRaw, err := ctCmd2.Output()
+	if err != nil {
+		t.Fatal(err)
+	}
+	mismatchCommit := strings.TrimSpace(string(mismatchCommitRaw))
+	gitCmd(t, repo, "update-ref", AttemptRefPrefix+"ws-mismatch/"+mismatchCommit, mismatchCommit)
+	if _, err := mgr.ListFromRefs(ctx, "ws-mismatch"); err == nil {
+		t.Fatalf("expected ListFromRefs to reject workspace-to-ref mismatch")
+	}
+
+	// 6. DerivedIndex: 0o700 dir perms, symlink rejection on path & lockPath, 16 MiB size cap.
+	secDir := filepath.Join(t.TempDir(), "idxdir")
+	realTarget := filepath.Join(t.TempDir(), "target.json")
+	if err := os.WriteFile(realTarget, []byte("{}"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(secDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	symIdxPath := filepath.Join(secDir, "idx.json")
+	if err := os.Symlink(realTarget, symIdxPath); err != nil {
+		t.Fatal(err)
+	}
+	symIdx, err := NewDerivedIndex(symIdxPath, 50*time.Millisecond)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := symIdx.Put(*rec1); err == nil {
+		t.Fatalf("expected DerivedIndex.Put to reject symlink index path")
+	}
+
+	symLockDir := filepath.Join(t.TempDir(), "lockdir")
+	if err := os.MkdirAll(symLockDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	lockIdxPath := filepath.Join(symLockDir, "idx.json")
+	if err := os.Symlink(realTarget, lockIdxPath+".lock"); err != nil {
+		t.Fatal(err)
+	}
+	symLockIdx, err := NewDerivedIndex(lockIdxPath, 50*time.Millisecond)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := symLockIdx.Put(*rec1); err == nil {
+		t.Fatalf("expected DerivedIndex.Put to reject symlink lock path")
+	}
+
+	// Check 0o700 dir perms on freshly created directory.
+	permDir := filepath.Join(t.TempDir(), "new-private-dir")
+	permIdx, err := NewDerivedIndex(filepath.Join(permDir, "idx.json"), 50*time.Millisecond)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := permIdx.Put(*rec1); err != nil {
+		t.Fatalf("permIdx.Put failed: %v", err)
+	}
+	di, err := os.Stat(permDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if di.Mode().Perm()&0o077 != 0 {
+		t.Fatalf("expected 0o700 index dir perms, got %o", di.Mode().Perm())
+	}
+
+	// Oversized index (>16 MiB) rejected cleanly in loadUnlocked (treated as miss by Get).
+	oversized := filepath.Join(t.TempDir(), "huge.json")
+	f, err := os.Create(oversized)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := f.Truncate(maxDerivedIndexBytes + 1024); err != nil {
+		_ = f.Close()
+		t.Fatal(err)
+	}
+	_ = f.Close()
+	hugeIdx, err := NewDerivedIndex(oversized, 50*time.Millisecond)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := hugeIdx.loadUnlocked(); err == nil {
+		t.Fatalf("expected loadUnlocked to reject oversized index file")
 	}
 }

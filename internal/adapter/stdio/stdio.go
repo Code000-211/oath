@@ -24,6 +24,8 @@ import (
 	"path/filepath"
 	"sort"
 	"strings"
+	"sync"
+	"syscall"
 	"time"
 
 	"github.com/Code000-211/oath/internal/receipt"
@@ -111,9 +113,7 @@ func NewAdapter() *Adapter {
 	return &Adapter{}
 }
 
-// VerifyBinaryDigest checks that binaryPath is an absolute path to a non-symlink regular
-// executable file whose SHA-256 digest matches expectedHex (64 hex characters).
-func VerifyBinaryDigest(binaryPath, expectedHex string) (string, error) {
+func validateBinaryInputs(binaryPath, expectedHex string) (string, error) {
 	if strings.TrimSpace(binaryPath) == "" || !filepath.IsAbs(binaryPath) {
 		return "", oath.NewGateError(
 			oath.StatusPolicyViolation,
@@ -133,48 +133,42 @@ func VerifyBinaryDigest(binaryPath, expectedHex string) (string, error) {
 			nil,
 		)
 	}
-
-	linfo, err := os.Lstat(binaryPath)
+	parent := filepath.Clean(filepath.Dir(binaryPath))
+	evalParent, err := filepath.EvalSymlinks(parent)
 	if err != nil {
 		return "", oath.NewGateError(
 			oath.StatusInconclusive,
 			oath.ReasonInvalidSignatureOrSchema,
-			fmt.Sprintf("lstat launcher binary %q failed", binaryPath),
+			fmt.Sprintf("resolve launcher parent directory %q failed", parent),
 			false,
 			err,
 		)
 	}
-	if linfo.Mode()&os.ModeSymlink != 0 {
+	if filepath.Clean(evalParent) != parent {
 		return "", oath.NewGateError(
 			oath.StatusPolicyViolation,
 			oath.ReasonEscapingSymlinkOrCollision,
-			fmt.Sprintf("launcher binary %q must not be a symlink", binaryPath),
+			fmt.Sprintf("launcher binary parent directory %q contains symlink (resolved to %q)", parent, evalParent),
 			false,
 			nil,
 		)
 	}
-	if !linfo.Mode().IsRegular() {
-		return "", oath.NewGateError(
-			oath.StatusPolicyViolation,
-			oath.ReasonPolicyViolation,
-			fmt.Sprintf("launcher binary %q must be a regular file", binaryPath),
-			false,
-			nil,
-		)
-	}
-	if linfo.Mode().Perm()&0o111 == 0 {
-		return "", oath.NewGateError(
-			oath.StatusPolicyViolation,
-			oath.ReasonPolicyViolation,
-			fmt.Sprintf("launcher binary %q is not executable", binaryPath),
-			false,
-			nil,
-		)
-	}
+	return want, nil
+}
 
-	f, err := os.Open(binaryPath)
+func openVerifiedRegularExecutable(binaryPath string) (*os.File, error) {
+	fd, err := syscall.Open(binaryPath, syscall.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_CLOEXEC, 0)
 	if err != nil {
-		return "", oath.NewGateError(
+		if errors.Is(err, syscall.ELOOP) {
+			return nil, oath.NewGateError(
+				oath.StatusPolicyViolation,
+				oath.ReasonEscapingSymlinkOrCollision,
+				fmt.Sprintf("launcher binary %q must not be a symlink", binaryPath),
+				false,
+				err,
+			)
+		}
+		return nil, oath.NewGateError(
 			oath.StatusInconclusive,
 			oath.ReasonInvalidSignatureOrSchema,
 			fmt.Sprintf("open launcher binary %q failed", binaryPath),
@@ -182,18 +176,54 @@ func VerifyBinaryDigest(binaryPath, expectedHex string) (string, error) {
 			err,
 		)
 	}
-	defer f.Close()
-
+	f := os.NewFile(uintptr(fd), binaryPath)
 	finfo, err := f.Stat()
-	if err != nil || !finfo.Mode().IsRegular() || !os.SameFile(linfo, finfo) {
-		return "", oath.NewGateError(
+	if err != nil {
+		f.Close()
+		return nil, oath.NewGateError(
 			oath.StatusPolicyViolation,
 			oath.ReasonPolicyViolation,
-			fmt.Sprintf("launcher binary %q changed during verification", binaryPath),
+			fmt.Sprintf("stat launcher binary %q failed", binaryPath),
 			false,
 			err,
 		)
 	}
+	if !finfo.Mode().IsRegular() {
+		f.Close()
+		return nil, oath.NewGateError(
+			oath.StatusPolicyViolation,
+			oath.ReasonPolicyViolation,
+			fmt.Sprintf("launcher binary %q must be a regular file", binaryPath),
+			false,
+			nil,
+		)
+	}
+	if finfo.Mode().Perm()&0o111 == 0 {
+		f.Close()
+		return nil, oath.NewGateError(
+			oath.StatusPolicyViolation,
+			oath.ReasonPolicyViolation,
+			fmt.Sprintf("launcher binary %q is not executable", binaryPath),
+			false,
+			nil,
+		)
+	}
+	return f, nil
+}
+
+// VerifyBinaryDigest checks that binaryPath is an absolute path with non-symlink parent
+// directories pointing to a non-symlink regular executable file whose SHA-256 digest
+// matches expectedHex (64 hex characters).
+func VerifyBinaryDigest(binaryPath, expectedHex string) (string, error) {
+	want, err := validateBinaryInputs(binaryPath, expectedHex)
+	if err != nil {
+		return "", err
+	}
+	f, err := openVerifiedRegularExecutable(binaryPath)
+	if err != nil {
+		return "", err
+	}
+	defer f.Close()
 
 	h := sha256.New()
 	if _, err := io.Copy(h, f); err != nil {
@@ -216,6 +246,97 @@ func VerifyBinaryDigest(binaryPath, expectedHex string) (string, error) {
 		)
 	}
 	return got, nil
+}
+
+// verifyAndStageBinary eliminates verify-vs-exec TOCTOU (P0-16) by opening the binary once
+// with O_RDONLY|O_NOFOLLOW, hashing while copying into a private 0700 ephemeral directory
+// as a 0500 fsynced executable, and returning that staged copy for execution.
+func verifyAndStageBinary(binaryPath, expectedHex string) (stagedPath, stageDir, gotDigest string, err error) {
+	want, err := validateBinaryInputs(binaryPath, expectedHex)
+	if err != nil {
+		return "", "", "", err
+	}
+	src, err := openVerifiedRegularExecutable(binaryPath)
+	if err != nil {
+		return "", "", "", err
+	}
+	defer src.Close()
+
+	dir, err := os.MkdirTemp("", "oath-stdio-*")
+	if err != nil {
+		return "", "", "", oath.NewGateError(oath.StatusInconclusive, oath.ReasonIncompleteExecution, "create ephemeral staging dir failed", false, err)
+	}
+	cleanup := func() { _ = os.RemoveAll(dir) }
+	if err := os.Chmod(dir, 0o700); err != nil {
+		cleanup()
+		return "", "", "", oath.NewGateError(oath.StatusInconclusive, oath.ReasonIncompleteExecution, "chmod ephemeral staging dir failed", false, err)
+	}
+	dstPath := filepath.Join(dir, filepath.Base(binaryPath))
+	dst, err := os.OpenFile(dstPath, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
+	if err != nil {
+		cleanup()
+		return "", "", "", oath.NewGateError(oath.StatusInconclusive, oath.ReasonIncompleteExecution, "create staged binary failed", false, err)
+	}
+
+	h := sha256.New()
+	if _, err := io.Copy(dst, io.TeeReader(src, h)); err != nil {
+		dst.Close()
+		cleanup()
+		return "", "", "", oath.NewGateError(oath.StatusInconclusive, oath.ReasonIncompleteExecution, fmt.Sprintf("stage/hash launcher binary %q failed", binaryPath), false, err)
+	}
+	got := hex.EncodeToString(h.Sum(nil))
+	if subtle.ConstantTimeCompare([]byte(got), []byte(want)) != 1 {
+		dst.Close()
+		cleanup()
+		return "", "", "", oath.NewGateError(
+			oath.StatusPolicyViolation,
+			oath.ReasonInvalidSignatureOrSchema,
+			fmt.Sprintf("launcher binary SHA-256 mismatch: got %s, expected %s", got, want),
+			false,
+			nil,
+		)
+	}
+	if err := dst.Sync(); err != nil {
+		dst.Close()
+		cleanup()
+		return "", "", "", oath.NewGateError(oath.StatusInconclusive, oath.ReasonIncompleteExecution, "fsync staged binary failed", false, err)
+	}
+	if err := dst.Chmod(0o500); err != nil {
+		dst.Close()
+		cleanup()
+		return "", "", "", oath.NewGateError(oath.StatusInconclusive, oath.ReasonIncompleteExecution, "chmod staged binary failed", false, err)
+	}
+	if err := dst.Close(); err != nil {
+		cleanup()
+		return "", "", "", oath.NewGateError(oath.StatusInconclusive, oath.ReasonIncompleteExecution, "close staged binary failed", false, err)
+	}
+	return dstPath, dir, got, nil
+}
+
+func validateWorkDir(workDir string) (string, error) {
+	absWorkDir, err := filepath.Abs(workDir)
+	if err != nil {
+		return "", oath.NewGateError(oath.StatusPolicyViolation, oath.ReasonPolicyViolation, fmt.Sprintf("invalid work_dir %q", workDir), false, err)
+	}
+	cleanAbs := filepath.Clean(absWorkDir)
+	linfo, err := os.Lstat(cleanAbs)
+	if err != nil {
+		return "", oath.NewGateError(oath.StatusPolicyViolation, oath.ReasonPolicyViolation, fmt.Sprintf("lstat work_dir %q failed", cleanAbs), false, err)
+	}
+	if linfo.Mode()&os.ModeSymlink != 0 {
+		return "", oath.NewGateError(oath.StatusPolicyViolation, oath.ReasonEscapingSymlinkOrCollision, fmt.Sprintf("work_dir %q must not be a symlink", cleanAbs), false, nil)
+	}
+	if !linfo.IsDir() {
+		return "", oath.NewGateError(oath.StatusPolicyViolation, oath.ReasonPolicyViolation, fmt.Sprintf("work_dir %q must be a directory", cleanAbs), false, nil)
+	}
+	evalWorkDir, err := filepath.EvalSymlinks(cleanAbs)
+	if err != nil {
+		return "", oath.NewGateError(oath.StatusPolicyViolation, oath.ReasonPolicyViolation, fmt.Sprintf("resolve work_dir %q failed", cleanAbs), false, err)
+	}
+	if filepath.Clean(evalWorkDir) != cleanAbs {
+		return "", oath.NewGateError(oath.StatusPolicyViolation, oath.ReasonEscapingSymlinkOrCollision, fmt.Sprintf("work_dir %q contains symlink component (resolved to %q)", cleanAbs, evalWorkDir), false, nil)
+	}
+	return cleanAbs, nil
 }
 
 // Execute verifies the launcher digest, constructs a minimal environment, runs the verifier
@@ -244,11 +365,39 @@ func (a *Adapter) Execute(ctx context.Context, cfg LauncherConfig, req Request) 
 		)
 	}
 
-	digest, err := VerifyBinaryDigest(cfg.BinaryPath, cfg.ExpectedSHA256)
+	// Reject blocked environment variables in AllowedEnv before BuildMinimalEnv (P0-18).
+	for k := range cfg.AllowedEnv {
+		if runner.IsBlockedEnvVar(k) {
+			err := oath.NewGateError(
+				oath.StatusPolicyViolation,
+				oath.ReasonPolicyViolation,
+				fmt.Sprintf("blocked dangerous environment variable %q in AllowedEnv", k),
+				false,
+				nil,
+			)
+			res.StreamError = err.Error()
+			return res, err
+		}
+	}
+
+	// Reject symlinked WorkDir (P2-03).
+	var safeWorkDir string
+	if req.WorkDir != "" {
+		var wdErr error
+		safeWorkDir, wdErr = validateWorkDir(req.WorkDir)
+		if wdErr != nil {
+			res.StreamError = wdErr.Error()
+			return res, wdErr
+		}
+	}
+
+	// Verify digest and stage private verified copy to eliminate verify-vs-exec TOCTOU (P0-16).
+	stagedPath, stageDir, digest, err := verifyAndStageBinary(cfg.BinaryPath, cfg.ExpectedSHA256)
 	if err != nil {
 		res.StreamError = err.Error()
 		return res, err
 	}
+	defer os.RemoveAll(stageDir)
 	res.BinarySHA256 = digest
 
 	env, envDigest, err := runner.BuildMinimalEnv(cfg.AllowedEnv, cfg.EnvOverrides)
@@ -283,10 +432,10 @@ func (a *Adapter) Execute(ctx context.Context, cfg LauncherConfig, req Request) 
 	runCtx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 
-	cmd := exec.CommandContext(runCtx, cfg.BinaryPath, cfg.Args...)
+	cmd := exec.CommandContext(runCtx, stagedPath, cfg.Args...)
 	cmd.Env = env
-	if req.WorkDir != "" {
-		cmd.Dir = req.WorkDir
+	if safeWorkDir != "" {
+		cmd.Dir = safeWorkDir
 	}
 	cmd.Stdin = bytes.NewReader(canonReq)
 
@@ -308,9 +457,14 @@ func (a *Adapter) Execute(ctx context.Context, cfg LauncherConfig, req Request) 
 		res.StreamError = fmt.Sprintf("stdio verifier timed out after %s", timeout)
 		return res, oath.NewGateError(oath.StatusInconclusive, oath.ReasonIncompleteExecution, res.StreamError, false, runCtx.Err())
 	}
-	if stdoutBuf.truncated {
+	if stdoutBuf.Truncated() {
 		res.Truncated = true
 		res.StreamError = fmt.Sprintf("stdio verifier stdout exceeded %d bytes", maxStdout)
+		return res, oath.NewGateError(oath.StatusInconclusive, oath.ReasonStreamTruncated, res.StreamError, false, nil)
+	}
+	if stderrBuf.Truncated() {
+		res.Truncated = true
+		res.StreamError = fmt.Sprintf("stdio verifier stderr exceeded %d bytes", maxStderr)
 		return res, oath.NewGateError(oath.StatusInconclusive, oath.ReasonStreamTruncated, res.StreamError, false, nil)
 	}
 	if runErr != nil {
@@ -453,6 +607,15 @@ func validateResponseInternal(raw []byte, req Request, independentObserver bool,
 				nil,
 			)
 		}
+		if !isValidCaseOutcomeStatus(c.Status) {
+			return &resp, nil, nil, nil, oath.NewGateError(
+				oath.StatusPolicyViolation,
+				oath.ReasonInvalidSignatureOrSchema,
+				fmt.Sprintf("stdio response cases[%d] (%q) has invalid status %q", i, id, c.Status),
+				false,
+				nil,
+			)
+		}
 		c.ID = id
 		if c.Platform == "" {
 			c.Platform = req.Platform
@@ -535,16 +698,126 @@ func validateResponseInternal(raw []byte, req Request, independentObserver bool,
 		)
 	}
 
+	// Zero-case suite and non-passing cases can never yield domain_verdict=pass (P0-17).
+	if resp.DomainVerdict == oath.VerdictPass {
+		if len(cases) == 0 {
+			return &resp, cases, missing, dupes, oath.NewGateError(
+				oath.StatusFailed,
+				oath.ReasonZeroTestSuite,
+				"stdio response cannot claim domain_verdict=pass with zero cases",
+				false,
+				nil,
+			)
+		}
+		for _, c := range cases {
+			if c.Status != oath.CasePass {
+				return &resp, cases, missing, dupes, oath.NewGateError(
+					oath.StatusPolicyViolation,
+					oath.ReasonInvalidSignatureOrSchema,
+					fmt.Sprintf("stdio response claims domain_verdict=pass while case %q has status %q", c.ID, c.Status),
+					false,
+					nil,
+				)
+			}
+		}
+	}
+
+	// Reconcile optional aggregate counts against resp.Cases when present (P0-17).
+	var actualPassed, actualFailed, actualSkipped oath.Counter
+	for _, c := range cases {
+		switch c.Status {
+		case oath.CasePass:
+			actualPassed++
+		case oath.CaseFail, oath.CaseBuildFail:
+			actualFailed++
+		case oath.CaseSkip, oath.CaseXFail:
+			actualSkipped++
+		}
+	}
+	if resp.PassedCount != nil && *resp.PassedCount != actualPassed {
+		return &resp, cases, missing, dupes, oath.NewGateError(
+			oath.StatusPolicyViolation,
+			oath.ReasonInvalidSignatureOrSchema,
+			fmt.Sprintf("stdio response passed_count=%d does not match observed passing cases=%d", *resp.PassedCount, actualPassed),
+			false,
+			nil,
+		)
+	}
+	if resp.FailedCount != nil && *resp.FailedCount != actualFailed {
+		return &resp, cases, missing, dupes, oath.NewGateError(
+			oath.StatusPolicyViolation,
+			oath.ReasonInvalidSignatureOrSchema,
+			fmt.Sprintf("stdio response failed_count=%d does not match observed failing cases=%d", *resp.FailedCount, actualFailed),
+			false,
+			nil,
+		)
+	}
+	if resp.SkippedCount != nil && *resp.SkippedCount != actualSkipped {
+		return &resp, cases, missing, dupes, oath.NewGateError(
+			oath.StatusPolicyViolation,
+			oath.ReasonInvalidSignatureOrSchema,
+			fmt.Sprintf("stdio response skipped_count=%d does not match observed skipped cases=%d", *resp.SkippedCount, actualSkipped),
+			false,
+			nil,
+		)
+	}
+
+	// Validate every CaseClaimLink references an existing case with consistent Satisfied (P0-17).
+	for i, link := range resp.CaseClaimLinks {
+		cid := strings.TrimSpace(link.CaseID)
+		if cid == "" || strings.TrimSpace(link.ClaimID) == "" {
+			return &resp, cases, missing, dupes, oath.NewGateError(
+				oath.StatusPolicyViolation,
+				oath.ReasonInvalidSignatureOrSchema,
+				fmt.Sprintf("stdio response case_claim_links[%d] missing required case_id or claim_id", i),
+				false,
+				nil,
+			)
+		}
+		obs, ok := byID[cid]
+		if !ok {
+			return &resp, cases, missing, dupes, oath.NewGateError(
+				oath.StatusPolicyViolation,
+				oath.ReasonInvalidSignatureOrSchema,
+				fmt.Sprintf("stdio response case_claim_links[%d] references missing case %q", i, cid),
+				false,
+				nil,
+			)
+		}
+		if link.Satisfied && obs.Status != oath.CasePass {
+			return &resp, cases, missing, dupes, oath.NewGateError(
+				oath.StatusPolicyViolation,
+				oath.ReasonInvalidSignatureOrSchema,
+				fmt.Sprintf("stdio response case_claim_links[%d] marks claim %q satisfied for non-passing case %q (status=%q)", i, link.ClaimID, cid, obs.Status),
+				false,
+				nil,
+			)
+		}
+	}
+
 	return &resp, cases, missing, dupes, nil
 }
 
+func isValidCaseOutcomeStatus(s oath.CaseOutcomeStatus) bool {
+	switch s {
+	case oath.CasePass, oath.CaseFail, oath.CaseSkip, oath.CaseMissing,
+		oath.CaseDuplicate, oath.CaseIncomplete, oath.CaseXFail, oath.CaseXPass, oath.CaseBuildFail:
+		return true
+	default:
+		return false
+	}
+}
+
 type boundedWriter struct {
+	mu        sync.Mutex
 	buf       bytes.Buffer
 	limit     int
 	truncated bool
 }
 
 func (w *boundedWriter) Write(p []byte) (int, error) {
+	w.mu.Lock()
+	defer w.mu.Unlock()
 	rem := w.limit - w.buf.Len()
 	if rem <= 0 {
 		w.truncated = true
@@ -559,7 +832,17 @@ func (w *boundedWriter) Write(p []byte) (int, error) {
 }
 
 func (w *boundedWriter) Bytes() []byte {
-	return w.buf.Bytes()
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	out := make([]byte, w.buf.Len())
+	copy(out, w.buf.Bytes())
+	return out
+}
+
+func (w *boundedWriter) Truncated() bool {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	return w.truncated
 }
 
 func isHexString(s string) bool {

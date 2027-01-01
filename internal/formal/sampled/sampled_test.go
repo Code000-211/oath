@@ -271,3 +271,161 @@ func TestSampleStore_ConcurrentAccess(t *testing.T) {
 	}
 	wg.Wait()
 }
+
+func TestSampleStore_P0_23_NormalizationAndImmutability(t *testing.T) {
+	storePath := filepath.Join(t.TempDir(), "norm.json")
+	st, err := NewSampleStore(storePath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	eff := sha256Hex("inputs-norm")
+	plan := makePlan("plan-1", "seed-1", 4, 32, eff)
+	if _, err := st.LockPlanBeforeLaunch(plan); err != nil {
+		t.Fatal(err)
+	}
+
+	// Trailing-space GeneratorID normalizes to "gen.sort_props" and cannot weaken floors.
+	wsWeak := makePlan("plan-ws-weak", "seed-2", 2, 32, eff)
+	wsWeak.GeneratorID = "gen.sort_props "
+	if _, err := st.LockPlanBeforeLaunch(wsWeak); err == nil {
+		t.Fatal("expected trailing-space GeneratorID floor weakening rejected")
+	}
+
+	// Record failure on canonical generator, then try passing with trailing-space GeneratorID.
+	if _, err := st.RecordRun("plan-1", SampleRun{
+		RunID:         "r-fail-canon",
+		ShardID:       "0",
+		Seed:          "seed-1",
+		Draws:         []string{"a", "b", "c", "d"},
+		ActualSamples: 4,
+		ActualBound:   32,
+		Passed:        false,
+		FailureReason: "bug",
+		ExecutedAt:    plan.LockedAt.Add(time.Minute),
+	}); err == nil {
+		t.Fatal("expected failing run error")
+	}
+	wsPlan := makePlan("plan-ws-ok", "seed-ws", 4, 32, eff)
+	wsPlan.GeneratorID = "gen.sort_props "
+	wsPlan.LockedAt = plan.LockedAt.Add(2 * time.Minute)
+	if _, err := st.LockPlanBeforeLaunch(wsPlan); err != nil {
+		t.Fatalf("LockPlanBeforeLaunch wsPlan: %v", err)
+	}
+	if out, err := st.RecordRun("plan-ws-ok", SampleRun{
+		RunID:         "r-ws-pass",
+		ShardID:       "1",
+		Seed:          "seed-ws",
+		Draws:         []string{"1", "2", "3", "4"},
+		ActualSamples: 4,
+		ActualBound:   32,
+		Passed:        true,
+		ExecutedAt:    wsPlan.LockedAt.Add(time.Minute),
+	}); err == nil || !out.BlockedByPriorFailure {
+		t.Fatalf("trailing-space GeneratorID MUST be blocked by prior failure, got out=%+v err=%v", out, err)
+	}
+
+	// Mutable Distribution, DrawRule, and SeedPolicy across plans for same generator MUST be rejected.
+	for _, tc := range []struct {
+		name   string
+		mutate func(*SamplePlan)
+	}{
+		{"distribution", func(p *SamplePlan) { p.Distribution = "constant_empty" }},
+		{"draw_rule", func(p *SamplePlan) { p.DrawRule = "fixed_zero" }},
+		{"seed_policy", func(p *SamplePlan) { p.SeedPolicy = "fixed" }},
+	} {
+		t.Run("immutable_"+tc.name, func(t *testing.T) {
+			p := makePlan("plan-mut-"+tc.name, "seed-mut", 4, 32, eff)
+			tc.mutate(&p)
+			if _, err := st.LockPlanBeforeLaunch(p); err == nil {
+				t.Fatalf("expected mutable %s change rejected", tc.name)
+			}
+		})
+	}
+
+	// Pre-lock ExecutedAt rejected.
+	if _, err := st.RecordRun("plan-1", SampleRun{
+		RunID:         "r-prelock",
+		ShardID:       "0",
+		Seed:          "seed-1",
+		Draws:         []string{"a", "b", "c", "d"},
+		ActualSamples: 4,
+		ActualBound:   32,
+		Passed:        true,
+		ExecutedAt:    plan.LockedAt.Add(-time.Second),
+	}); err == nil {
+		t.Fatal("expected pre-lock ExecutedAt rejected")
+	}
+
+	// Duplicate RunID rejected.
+	if _, err := st.RecordRun("plan-1", SampleRun{
+		RunID:         "r-fail-canon",
+		ShardID:       "0",
+		Seed:          "seed-1",
+		Draws:         []string{"a", "b", "c", "d"},
+		ActualSamples: 4,
+		ActualBound:   32,
+		Passed:        true,
+		ExecutedAt:    plan.LockedAt.Add(3 * time.Minute),
+	}); err == nil {
+		t.Fatal("expected duplicate RunID rejected")
+	}
+}
+
+func TestSampleStore_P1_11_Hardening(t *testing.T) {
+	dir := t.TempDir()
+
+	// Symlinked parent directory when leaf file does NOT exist yet MUST be rejected.
+	realDir := filepath.Join(dir, "real")
+	if err := os.MkdirAll(realDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	symParent := filepath.Join(dir, "sym_parent")
+	if err := os.Symlink(realDir, symParent); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := NewSampleStore(filepath.Join(symParent, "new_store.json")); err == nil {
+		t.Fatal("expected symlinked parent directory rejected even when leaf does not exist")
+	}
+
+	// Empty schema_version on disk MUST be rejected.
+	badSchemaPath := filepath.Join(dir, "bad_schema.json")
+	if err := os.WriteFile(badSchemaPath, []byte(`{"schema_version":"","plans":[],"runs":[],"failures":[]}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := NewSampleStore(badSchemaPath); err == nil {
+		t.Fatal("expected empty schema_version rejected")
+	}
+
+	// Cross-instance reload in FailuresFor.
+	storePath := filepath.Join(dir, "shared.json")
+	s1, err := NewSampleStore(storePath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	s2, err := NewSampleStore(storePath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	eff := sha256Hex("cross-proc")
+	plan := makePlan("plan-x", "seed-x", 2, 10, eff)
+	if _, err := s1.LockPlanBeforeLaunch(plan); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s1.RecordRun("plan-x", SampleRun{
+		RunID:         "r-x-fail",
+		ShardID:       "0",
+		Seed:          "seed-x",
+		Draws:         []string{"a", "b"},
+		ActualSamples: 2,
+		ActualBound:   10,
+		Passed:        false,
+		FailureReason: "boom",
+		ExecutedAt:    plan.LockedAt.Add(time.Minute),
+	}); err == nil {
+		t.Fatal("expected failure error")
+	}
+	fails := s2.FailuresFor("gen.sort_props", eff)
+	if len(fails) != 1 || fails[0].RunID != "r-x-fail" {
+		t.Fatalf("expected s2.FailuresFor to reload persisted failure from disk, got %+v", fails)
+	}
+}

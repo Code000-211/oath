@@ -20,6 +20,7 @@ const (
 	PredicateTypeAdmission       = "https://oath.dev/admission/v1"
 	PredicateTypeWaiver          = "https://oath.dev/waiver/v1"
 	PredicateTypeSpecChange      = "https://oath.dev/spec-change/v1"
+	PredicateTypeProvenance      = "https://oath.dev/provenance/v1"
 
 	SchemaVersionVerifierOutcome = "oath.verifier/v1.2"
 	SchemaVersionGateEvaluation  = "oath.eval/v1"
@@ -28,11 +29,12 @@ const (
 	SchemaVersionSourceManifest  = "oath.source-manifest/v1"
 	SchemaVersionPolicy          = "oath.policy/v1"
 
-	SSHSIGNamespaceVerifier  = "oath-verifier-v1"
-	SSHSIGNamespaceAdmission = "oath-admission-v1"
-	SSHSIGNamespaceWaiver    = "oath-waiver-v1"
-	SSHSIGNamespaceApproval  = "oath-approval-v1"
-	SSHSIGNamespaceSpec      = "oath-spec-v1"
+	SSHSIGNamespaceVerifier   = "oath-verifier-v1"
+	SSHSIGNamespaceAdmission  = "oath-admission-v1"
+	SSHSIGNamespaceWaiver     = "oath-waiver-v1"
+	SSHSIGNamespaceApproval   = "oath-approval-v1"
+	SSHSIGNamespaceSpec       = "oath-spec-v1"
+	SSHSIGNamespaceProvenance = "oath-provenance-v1"
 
 	MaxPeerWitnessBytes = 4096
 )
@@ -278,6 +280,7 @@ type AuthoritativeView struct {
 	BaseCommit            string `json:"base_commit"`
 	LedgerCommit          string `json:"ledger_commit,omitempty"`
 	RegressionSetRevision string `json:"regression_set_revision,omitempty"`
+	RegressionSetDigest   string `json:"regression_set_digest,omitempty"`
 	ViewDigest            string `json:"view_digest"`
 }
 

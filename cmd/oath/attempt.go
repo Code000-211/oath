@@ -44,6 +44,15 @@ func cmdAttempt(args []string, stdout, stderr io.Writer) int {
 	if err := fs.Parse(args); err != nil {
 		return int(oath.ExitIncomplete)
 	}
+	if len(fs.Args()) > 0 {
+		logDiag(stderr, *quiet, "unexpected positional arguments: %v", fs.Args())
+		return emitAttemptResult(*jsonOut, *quiet, stdout, stderr, attemptSummary{
+			Scope:  "attempt",
+			Action: "invalid",
+			Status: oath.StatusPolicyViolation,
+			Reason: oath.ReasonPolicyViolation,
+		})
+	}
 
 	if *rebuild && *list {
 		logDiag(stderr, *quiet, "specify at most one of --rebuild or --list")

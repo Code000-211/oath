@@ -1,6 +1,7 @@
 // Package provenance implements the opt-in Phase 4 cross-job signed build
 // provenance verifier with explicit machine-verified producer mappings,
-// complete archive manifest coverage, and Tier 3 cold-start enforcement (R31).
+// complete archive manifest coverage, dedicated provenance predicate/namespace,
+// and Tier 3 cold-start enforcement (R31).
 package provenance
 
 import (
@@ -8,11 +9,11 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
-	"path"
 	"slices"
 	"strings"
 	"time"
 
+	"github.com/Code000-211/oath/internal/gitplumb"
 	"github.com/Code000-211/oath/internal/receipt"
 	"github.com/Code000-211/oath/pkg/oath"
 )
@@ -37,6 +38,15 @@ var AllowedHumanSignerRoles = map[string]bool{
 	"maintainer": true,
 	"owner":      true,
 	"security":   true,
+}
+
+// allowedArchiveModes strictly allowlists POSIX/Git modes for imported archive members.
+var allowedArchiveModes = map[string]bool{
+	"100644": true,
+	"0644":   true,
+	"100755": true,
+	"0755":   true,
+	"120000": true,
 }
 
 // ArchiveMember captures one member entry of an imported build archive for
@@ -94,17 +104,46 @@ type ProvenanceRecord struct {
 // ImportVerifyRequest provides policy and runtime requirements for verifying a
 // cross-job build artifact import (R31).
 type ImportVerifyRequest struct {
-	Policy                 *oath.Policy
-	ProjectID              string
-	Profile                string
-	Purpose                string
-	RequiredTier           oath.IsolationTier
-	RequiredTrustDomain    string
-	FromAgentWritableCache bool
-	AuthenticatedTransport bool // Informational only: never substitutes for signed provenance.
-	ProducerMappings       []ProducerMapping
-	AllowedSigners         []oath.SignerIdentity
-	Now                    time.Time
+	Policy                    *oath.Policy
+	ProjectID                 string
+	Profile                   string
+	Purpose                   string
+	RequiredTier              oath.IsolationTier
+	RequiredTrustDomain       string
+	ExpectedBuildInputsDigest string
+	ExpectedInvocationDigest  string
+	ExpectedEnvironmentDigest string
+	FromAgentWritableCache    bool
+	AuthenticatedTransport    bool // Informational only: never substitutes for signed provenance.
+	ProducerMappings          []ProducerMapping
+	AllowedSigners            []oath.SignerIdentity
+	Now                       time.Time
+}
+
+// SignProvenanceRecord wraps rec in an in-toto Statement using the dedicated
+// PredicateTypeProvenance and signs it under SSHSIGNamespaceProvenance.
+func SignProvenanceRecord(rec ProvenanceRecord, keyID string, priv any) (*oath.DSSEEnvelope, error) {
+	if rec.SchemaVersion != SchemaVersionProvenance {
+		return nil, oath.NewGateError(oath.StatusPolicyViolation, oath.ReasonInvalidSignatureOrSchema,
+			fmt.Sprintf("invalid provenance schema_version %q, want %q", rec.SchemaVersion, SchemaVersionProvenance), false, nil)
+	}
+	if !isLowerHex64(rec.ArtifactSHA256) {
+		return nil, oath.NewGateError(oath.StatusPolicyViolation, oath.ReasonInvalidSignatureOrSchema,
+			"provenance artifact_sha256 must be a 64-hex sha256 digest", false, nil)
+	}
+	raw, err := json.Marshal(rec)
+	if err != nil {
+		return nil, err
+	}
+	stmt := &oath.InTotoStatement{
+		Type: oath.InTotoStatementTypeV1,
+		Subject: []oath.InTotoSubject{
+			{Name: rec.ArtifactName, Digest: map[string]string{"sha256": rec.ArtifactSHA256}},
+		},
+		PredicateType: oath.PredicateTypeProvenance,
+		Predicate:     raw,
+	}
+	return receipt.SignStatement(stmt, oath.SSHSIGNamespaceProvenance, keyID, priv)
 }
 
 // VerifyCrossJobImport enforces R31 for opt-in cross-job build provenance imports:
@@ -113,12 +152,16 @@ type ImportVerifyRequest struct {
 //   - Rejects missing DSSE provenance even over authenticated transport.
 //   - Preserves Tier 3 cold starts: rejects mutable imports in Tier 3 unless explicitly
 //     human-signed immutable base image layer.
-//   - Verifies DSSE signature (namespace oath-verifier-v1 or oath-admission-v1, non-revoked
-//     authorized producer role) over exact artifact SHA-256 digest.
-//   - Verifies complete archive manifest coverage (unique paths, no traversal, no escaping
-//     symlinks, exact mode/size/digest parity).
-//   - Verifies explicit machine-verified ProducerMapping, build inputs, invocation,
-//     environment, isolation tier/props, trust domain, purpose, project, profile, and expiry.
+//   - Verifies DSSE signature using dedicated PredicateTypeProvenance and
+//     SSHSIGNamespaceProvenance (non-revoked authorized producer role) over exact
+//     artifact SHA-256 digest.
+//   - Enforces max(req.RequiredTier, req.Policy.HardFloors.MinIsolationTier) and
+//     req.Policy.HardFloors.RequireVerifiedTier2.
+//   - Verifies complete archive manifest coverage using gitplumb cross-platform
+//     collision and iterative component-by-component symlink tree validation.
+//   - Verifies explicit machine-verified ProducerMapping, 64-hex build inputs,
+//     invocation, environment digests (and optional expected pins), isolation
+//     tier/props, trust domain, purpose, project, profile, and expiry.
 func VerifyCrossJobImport(
 	env *oath.DSSEEnvelope,
 	artifactBytes []byte,
@@ -150,7 +193,7 @@ func VerifyCrossJobImport(
 		now = time.Now().UTC()
 	}
 
-	// Verify DSSE envelope against allowed namespaces (oath-verifier-v1 or oath-admission-v1).
+	// Verify DSSE envelope strictly against dedicated provenance predicate type & namespace.
 	stmt, signer, usedNS, err := verifyProvenanceEnvelope(env, req.AllowedSigners, now)
 	if err != nil {
 		return nil, err
@@ -171,7 +214,7 @@ func VerifyCrossJobImport(
 			fmt.Sprintf("invalid provenance schema_version %q, want %q", rec.SchemaVersion, SchemaVersionProvenance), false, nil)
 	}
 
-	mapping, err := findQualifiedProducerMapping(req.ProducerMappings, rec.ProducerID, usedNS, signer, rawFields)
+	mapping, err := findQualifiedProducerMapping(req.ProducerMappings, rec.ProducerID, rec.SchemaVersion, usedNS, signer, rawFields)
 	if err != nil {
 		return nil, err
 	}
@@ -202,16 +245,31 @@ func VerifyCrossJobImport(
 			"in-toto statement subject does not match artifact name and sha256 digest", false, nil)
 	}
 
-	// Verify mandatory build inputs, invocation, environment, and metadata bindings.
-	if strings.TrimSpace(rec.BuildInputsDigest) == "" ||
-		strings.TrimSpace(rec.InvocationDigest) == "" ||
-		strings.TrimSpace(rec.EnvironmentDigest) == "" ||
-		strings.TrimSpace(rec.TrustDomain) == "" ||
+	// Verify mandatory 64-hex build inputs, invocation, environment digests, and metadata bindings.
+	if !isLowerHex64(rec.BuildInputsDigest) ||
+		!isLowerHex64(rec.InvocationDigest) ||
+		!isLowerHex64(rec.EnvironmentDigest) {
+		return nil, oath.NewGateError(oath.StatusPolicyViolation, oath.ReasonInvalidSignatureOrSchema,
+			"provenance record build_inputs_digest, invocation_digest, and environment_digest must be valid 64-hex sha256 digests", false, nil)
+	}
+	if strings.TrimSpace(rec.TrustDomain) == "" ||
 		strings.TrimSpace(rec.ProjectID) == "" ||
 		strings.TrimSpace(rec.Profile) == "" ||
 		strings.TrimSpace(rec.Purpose) == "" {
 		return nil, oath.NewGateError(oath.StatusPolicyViolation, oath.ReasonInvalidSignatureOrSchema,
-			"provenance record missing mandatory build input, invocation, environment, trust domain, project, profile, or purpose fields", false, nil)
+			"provenance record missing mandatory trust domain, project, profile, or purpose fields", false, nil)
+	}
+	if req.ExpectedBuildInputsDigest != "" && rec.BuildInputsDigest != req.ExpectedBuildInputsDigest {
+		return nil, oath.NewGateError(oath.StatusPolicyViolation, oath.ReasonObservableInputsMismatch,
+			"provenance build_inputs_digest does not match expected pin", false, nil)
+	}
+	if req.ExpectedInvocationDigest != "" && rec.InvocationDigest != req.ExpectedInvocationDigest {
+		return nil, oath.NewGateError(oath.StatusPolicyViolation, oath.ReasonObservableInputsMismatch,
+			"provenance invocation_digest does not match expected pin", false, nil)
+	}
+	if req.ExpectedEnvironmentDigest != "" && rec.EnvironmentDigest != req.ExpectedEnvironmentDigest {
+		return nil, oath.NewGateError(oath.StatusPolicyViolation, oath.ReasonObservableInputsMismatch,
+			"provenance environment_digest does not match expected pin", false, nil)
 	}
 	if req.ProjectID != "" && rec.ProjectID != req.ProjectID {
 		return nil, oath.NewGateError(oath.StatusPolicyViolation, oath.ReasonPolicyViolation,
@@ -247,23 +305,34 @@ func VerifyCrossJobImport(
 		return nil, oath.NewGateError(oath.StatusPolicyViolation, oath.ReasonInvalidSignatureOrSchema,
 			"provenance record must declare explicit expires_at", false, nil)
 	}
+	if !rec.ExpiresAt.After(rec.IssuedAt) {
+		return nil, oath.NewGateError(oath.StatusPolicyViolation, oath.ReasonInvalidSignatureOrSchema,
+			"provenance record expires_at must be after issued_at", false, nil)
+	}
 	if !now.Before(*rec.ExpiresAt) {
 		return nil, oath.NewGateError(oath.StatusPolicyViolation, oath.ReasonWaiverExpired,
 			"provenance record has expired", false, nil)
 	}
 
-	// Verify actual isolation tier and verified properties.
-	if rec.ActualIsolationTier < req.RequiredTier {
-		return nil, oath.NewGateError(oath.StatusPolicyViolation, oath.ReasonUnverifiedIsolation,
-			fmt.Sprintf("provenance isolation tier %d below required %d", rec.ActualIsolationTier, req.RequiredTier), false, nil)
+	// Enforce effective tier = max(req.RequiredTier, policy.HardFloors.MinIsolationTier)
+	// and policy.HardFloors.RequireVerifiedTier2.
+	effTier := req.RequiredTier
+	if req.Policy.HardFloors.MinIsolationTier > effTier {
+		effTier = req.Policy.HardFloors.MinIsolationTier
 	}
-	if req.RequiredTier >= oath.Tier2 && !rec.ActualIsolationProps.VerifiedTier2() {
+	requireTier2 := effTier >= oath.Tier2 || req.Policy.HardFloors.RequireVerifiedTier2
+
+	if rec.ActualIsolationTier < effTier {
+		return nil, oath.NewGateError(oath.StatusPolicyViolation, oath.ReasonUnverifiedIsolation,
+			fmt.Sprintf("provenance isolation tier %d below required %d", rec.ActualIsolationTier, effTier), false, nil)
+	}
+	if requireTier2 && !rec.ActualIsolationProps.VerifiedTier2() {
 		return nil, oath.NewGateError(oath.StatusPolicyViolation, oath.ReasonUnverifiedIsolation,
 			"provenance record lacks verified Tier 2 isolation properties", false, nil)
 	}
 	// Preserve Tier 3 cold starts: reject mutable cross-job build imports unless
 	// explicitly human-signed immutable base image layer!
-	if req.RequiredTier == oath.Tier3 {
+	if effTier == oath.Tier3 {
 		if !rec.ActualIsolationProps.VerifiedTier3() {
 			return nil, oath.NewGateError(oath.StatusPolicyViolation, oath.ReasonUnverifiedIsolation,
 				"provenance record lacks verified Tier 3 isolation properties", false, nil)
@@ -272,6 +341,12 @@ func VerifyCrossJobImport(
 			return nil, oath.NewGateError(oath.StatusPolicyViolation, oath.ReasonCacheIsolationViolation,
 				"Tier 3 preserves cold starts: mutable cross-job build imports are rejected unless human-signed immutable base image layer", false, nil)
 		}
+	}
+
+	// Require non-empty archive_manifest when artifact bytes are present.
+	if len(artifactBytes) > 0 && (len(rec.ArchiveManifest) == 0 || len(archiveEntries) == 0) {
+		return nil, oath.NewGateError(oath.StatusPolicyViolation, oath.ReasonInvalidSignatureOrSchema,
+			"non-empty artifact requires non-empty attested and actual archive_manifest", false, nil)
 	}
 
 	// Complete archive manifest coverage verification.
@@ -284,28 +359,22 @@ func VerifyCrossJobImport(
 
 func verifyProvenanceEnvelope(env *oath.DSSEEnvelope, allowed []oath.SignerIdentity, now time.Time) (*oath.InTotoStatement, *oath.SignerIdentity, string, error) {
 	roles := []string{"verifier", "publisher", "maintainer", "owner", "security"}
-	namespaces := []string{oath.SSHSIGNamespaceVerifier, oath.SSHSIGNamespaceAdmission}
-
-	var lastErr error
-	for _, ns := range namespaces {
-		stmt, signers, err := receipt.VerifyEnvelopeQuorum(env, ns, allowed, roles, 1, now)
-		if err == nil {
-			// Verify predicateType aligns with allowed provenance namespaces.
-			if stmt.PredicateType != oath.PredicateTypeVerifierOutcome && stmt.PredicateType != oath.PredicateTypeAdmission {
-				return nil, nil, "", oath.NewGateError(oath.StatusPolicyViolation, oath.ReasonInvalidSignatureOrSchema,
-					fmt.Sprintf("unsupported provenance predicateType %q", stmt.PredicateType), false, nil)
-			}
-			s := signers[0]
-			return stmt, &s, ns, nil
-		}
-		lastErr = err
+	stmt, signers, err := receipt.VerifyEnvelopeQuorum(env, oath.SSHSIGNamespaceProvenance, allowed, roles, 1, now)
+	if err != nil {
+		return nil, nil, "", err
 	}
-	return nil, nil, "", lastErr
+	if stmt.PredicateType != oath.PredicateTypeProvenance {
+		return nil, nil, "", oath.NewGateError(oath.StatusPolicyViolation, oath.ReasonInvalidSignatureOrSchema,
+			fmt.Sprintf("provenance requires predicateType %q, got %q", oath.PredicateTypeProvenance, stmt.PredicateType), false, nil)
+	}
+	s := signers[0]
+	return stmt, &s, oath.SSHSIGNamespaceProvenance, nil
 }
 
 func findQualifiedProducerMapping(
 	mappings []ProducerMapping,
 	producerID string,
+	schemaVersion string,
 	usedNS string,
 	signer *oath.SignerIdentity,
 	rawFields map[string]json.RawMessage,
@@ -329,9 +398,13 @@ func findQualifiedProducerMapping(
 		return nil, oath.NewGateError(oath.StatusPolicyViolation, oath.ReasonOracleNotQualified,
 			fmt.Sprintf("producer mapping %q is not machine-verified", producerID), false, nil)
 	}
-	if matched.AllowedNamespace != oath.SSHSIGNamespaceVerifier && matched.AllowedNamespace != oath.SSHSIGNamespaceAdmission {
+	if matched.SchemaFormat != schemaVersion {
+		return nil, oath.NewGateError(oath.StatusPolicyViolation, oath.ReasonInvalidSignatureOrSchema,
+			fmt.Sprintf("producer mapping %q schema_format %q does not match provenance schema_version %q", producerID, matched.SchemaFormat, schemaVersion), false, nil)
+	}
+	if matched.AllowedNamespace != oath.SSHSIGNamespaceProvenance {
 		return nil, oath.NewGateError(oath.StatusPolicyViolation, oath.ReasonOracleNotQualified,
-			fmt.Sprintf("producer mapping %q has invalid namespace %q", producerID, matched.AllowedNamespace), false, nil)
+			fmt.Sprintf("producer mapping %q must use namespace %q, got %q", producerID, oath.SSHSIGNamespaceProvenance, matched.AllowedNamespace), false, nil)
 	}
 	if matched.AllowedNamespace != usedNS {
 		return nil, oath.NewGateError(oath.StatusPolicyViolation, oath.ReasonInvalidSignatureOrSchema,
@@ -370,12 +443,21 @@ func findQualifiedProducerMapping(
 				fmt.Sprintf("producer mapping %q has empty required field mapping", producerID), false, nil)
 		}
 		rawVal, ok := rawFields[fieldName]
-		if !ok || strings.TrimSpace(string(rawVal)) == "" || strings.TrimSpace(string(rawVal)) == "null" {
+		if !ok || isEmptyJSONValue(rawVal) {
 			return nil, oath.NewGateError(oath.StatusPolicyViolation, oath.ReasonInvalidSignatureOrSchema,
-				fmt.Sprintf("provenance predicate missing mapped required field %q for producer %q", fieldName, producerID), false, nil)
+				fmt.Sprintf("provenance predicate missing or empty mapped required field %q for producer %q", fieldName, producerID), false, nil)
 		}
 	}
 	return matched, nil
+}
+
+func isEmptyJSONValue(raw json.RawMessage) bool {
+	trimmed := strings.TrimSpace(string(raw))
+	switch trimmed {
+	case "", "null", `""`, "[]", "{}":
+		return true
+	}
+	return false
 }
 
 func verifyArchiveManifestCoverage(attested, actual []ArchiveMember) error {
@@ -388,16 +470,14 @@ func verifyArchiveManifestCoverage(attested, actual []ArchiveMember) error {
 		return err
 	}
 
-	// Verify symlink targets do not escape archive root (including chained symlinks).
-	for p, tgt := range attSymlinks {
-		if err := validateArchiveSymlink(p, tgt, attSymlinks); err != nil {
-			return err
-		}
+	// Component-by-component tree-wide symlink validation (catches chained dir-prefix escapes).
+	if badP, badT, detail, ok := gitplumb.ValidateSymlinkTree(attSymlinks); !ok {
+		return oath.NewGateError(oath.StatusPolicyViolation, oath.ReasonEscapingSymlinkOrCollision,
+			fmt.Sprintf("attested archive symlink %q -> %q invalid: %s", badP, badT, detail), false, nil)
 	}
-	for p, tgt := range actSymlinks {
-		if err := validateArchiveSymlink(p, tgt, actSymlinks); err != nil {
-			return err
-		}
+	if badP, badT, detail, ok := gitplumb.ValidateSymlinkTree(actSymlinks); !ok {
+		return oath.NewGateError(oath.StatusPolicyViolation, oath.ReasonEscapingSymlinkOrCollision,
+			fmt.Sprintf("actual archive symlink %q -> %q invalid: %s", badP, badT, detail), false, nil)
 	}
 
 	// Complete bidirectional 1:1 coverage check.
@@ -421,8 +501,10 @@ func verifyArchiveManifestCoverage(attested, actual []ArchiveMember) error {
 
 func indexAndValidateArchive(entries []ArchiveMember, label string) (map[string]ArchiveMember, map[string]string, error) {
 	byPath := make(map[string]ArchiveMember, len(entries))
-	folded := make(map[string]string, len(entries))
+	canonFiles := make(map[string]string, len(entries))
+	canonDirs := make(map[string]string) // canonical dir prefix -> original dir spelling
 	symlinks := make(map[string]string)
+	canonSymlinks := make(map[string]string)
 
 	for _, e := range entries {
 		if err := validateArchiveMemberPath(e.Path, label); err != nil {
@@ -432,89 +514,90 @@ func indexAndValidateArchive(entries []ArchiveMember, label string) (map[string]
 			return nil, nil, oath.NewGateError(oath.StatusPolicyViolation, oath.ReasonEscapingSymlinkOrCollision,
 				fmt.Sprintf("duplicate %s archive path %q", label, e.Path), false, nil)
 		}
-		key := strings.ToLower(e.Path)
-		if prev, dup := folded[key]; dup {
+		canonPath := gitplumb.CanonicalCollisionKey(e.Path)
+		if prev, dup := canonFiles[canonPath]; dup {
 			return nil, nil, oath.NewGateError(oath.StatusPolicyViolation, oath.ReasonEscapingSymlinkOrCollision,
-				fmt.Sprintf("case-colliding %s archive paths %q and %q", label, prev, e.Path), false, nil)
+				fmt.Sprintf("colliding %s archive paths %q and %q", label, prev, e.Path), false, nil)
 		}
-		folded[key] = e.Path
+		// File-vs-directory collision: existing directory prefix matches this member's canonical key.
+		if prevDir, isDir := canonDirs[canonPath]; isDir {
+			return nil, nil, oath.NewGateError(oath.StatusPolicyViolation, oath.ReasonEscapingSymlinkOrCollision,
+				fmt.Sprintf("file-vs-directory collision in %s archive between %q and directory %q", label, e.Path, prevDir), false, nil)
+		}
+		canonFiles[canonPath] = e.Path
+
+		// Validate parent directories for canonical collisions and file-vs-dir collisions.
+		parts := strings.Split(e.Path, "/")
+		for i := 1; i < len(parts); i++ {
+			dirOrig := strings.Join(parts[:i], "/")
+			dirCanon := gitplumb.CanonicalCollisionKey(dirOrig)
+			if prevFile, isFile := canonFiles[dirCanon]; isFile {
+				return nil, nil, oath.NewGateError(oath.StatusPolicyViolation, oath.ReasonEscapingSymlinkOrCollision,
+					fmt.Sprintf("file-vs-directory collision in %s archive between file %q and parent dir of %q", label, prevFile, e.Path), false, nil)
+			}
+			if prevDir, exists := canonDirs[dirCanon]; exists && prevDir != dirOrig {
+				return nil, nil, oath.NewGateError(oath.StatusPolicyViolation, oath.ReasonEscapingSymlinkOrCollision,
+					fmt.Sprintf("parent-directory collision in %s archive between %q and %q", label, prevDir, dirOrig), false, nil)
+			}
+			canonDirs[dirCanon] = dirOrig
+		}
 
 		if !isLowerHex64(e.SHA256) {
 			return nil, nil, oath.NewGateError(oath.StatusPolicyViolation, oath.ReasonInvalidSignatureOrSchema,
 				fmt.Sprintf("%s archive member %q missing valid 64-hex sha256", label, e.Path), false, nil)
 		}
-		if strings.TrimSpace(e.Mode) == "" {
+		if !allowedArchiveModes[e.Mode] {
 			return nil, nil, oath.NewGateError(oath.StatusPolicyViolation, oath.ReasonInvalidSignatureOrSchema,
-				fmt.Sprintf("%s archive member %q missing mode", label, e.Path), false, nil)
+				fmt.Sprintf("%s archive member %q uses disallowed mode %q", label, e.Path, e.Mode), false, nil)
 		}
-		isLink := e.Mode == "120000" || e.SymlinkTarget != ""
-		if isLink {
-			if e.SymlinkTarget == "" {
+		if e.Mode == "120000" {
+			if e.SymlinkTarget == "" || hasControlChars(e.SymlinkTarget) {
 				return nil, nil, oath.NewGateError(oath.StatusPolicyViolation, oath.ReasonEscapingSymlinkOrCollision,
-					fmt.Sprintf("%s archive symlink %q missing target", label, e.Path), false, nil)
+					fmt.Sprintf("%s archive symlink %q missing or invalid target", label, e.Path), false, nil)
+			}
+			if gitplumb.IsEscapingSymlinkTarget(e.Path, e.SymlinkTarget) {
+				return nil, nil, oath.NewGateError(oath.StatusPolicyViolation, oath.ReasonEscapingSymlinkOrCollision,
+					fmt.Sprintf("%s archive symlink %q escapes root via target %q", label, e.Path, e.SymlinkTarget), false, nil)
 			}
 			symlinks[e.Path] = e.SymlinkTarget
+			canonSymlinks[canonPath] = e.Path
+		} else if e.SymlinkTarget != "" {
+			return nil, nil, oath.NewGateError(oath.StatusPolicyViolation, oath.ReasonEscapingSymlinkOrCollision,
+				fmt.Sprintf("%s archive non-symlink member %q must not specify symlink_target", label, e.Path), false, nil)
 		}
 		byPath[e.Path] = e
 	}
+
+	// Reject any regular file or symlink whose ancestor directory path is a symlink.
+	for _, e := range entries {
+		parts := strings.Split(e.Path, "/")
+		for i := 1; i < len(parts); i++ {
+			dirCanon := gitplumb.CanonicalCollisionKey(strings.Join(parts[:i], "/"))
+			if symPath, isSym := canonSymlinks[dirCanon]; isSym {
+				return nil, nil, oath.NewGateError(oath.StatusPolicyViolation, oath.ReasonEscapingSymlinkOrCollision,
+					fmt.Sprintf("%s archive member %q traverses symlink ancestor directory %q", label, e.Path, symPath), false, nil)
+			}
+		}
+	}
+
 	return byPath, symlinks, nil
 }
 
 func validateArchiveMemberPath(p, label string) error {
-	if p == "" || strings.IndexByte(p, 0) >= 0 {
+	if gitplumb.IsEscapingRelPath(p) || hasControlChars(p) || strings.HasSuffix(p, "/") {
 		return oath.NewGateError(oath.StatusPolicyViolation, oath.ReasonEscapingSymlinkOrCollision,
-			fmt.Sprintf("empty or NUL-containing %s archive path", label), false, nil)
-	}
-	if strings.ContainsRune(p, '\\') || strings.HasPrefix(p, "/") || strings.HasSuffix(p, "/") {
-		return oath.NewGateError(oath.StatusPolicyViolation, oath.ReasonEscapingSymlinkOrCollision,
-			fmt.Sprintf("invalid %s archive path %q", label, p), false, nil)
-	}
-	parts := strings.Split(p, "/")
-	for _, seg := range parts {
-		if seg == "" || seg == "." || seg == ".." {
-			return oath.NewGateError(oath.StatusPolicyViolation, oath.ReasonEscapingSymlinkOrCollision,
-				fmt.Sprintf("traversal or non-canonical segment in %s archive path %q", label, p), false, nil)
-		}
+			fmt.Sprintf("invalid or escaping %s archive path %q", label, p), false, nil)
 	}
 	return nil
 }
 
-func validateArchiveSymlink(linkPath, target string, allLinks map[string]string) error {
-	curPath := linkPath
-	curTarget := target
-	visited := make(map[string]bool)
-
-	for hop := 0; hop < 32; hop++ {
-		if visited[curPath] {
-			return oath.NewGateError(oath.StatusPolicyViolation, oath.ReasonEscapingSymlinkOrCollision,
-				fmt.Sprintf("cyclic symlink %q in archive", linkPath), false, nil)
+func hasControlChars(s string) bool {
+	for _, r := range s {
+		if r < 0x20 || r == 0x7f {
+			return true
 		}
-		visited[curPath] = true
-
-		if curTarget == "" || strings.IndexByte(curTarget, 0) >= 0 || strings.ContainsRune(curTarget, '\\') || strings.HasPrefix(curTarget, "/") {
-			return oath.NewGateError(oath.StatusPolicyViolation, oath.ReasonEscapingSymlinkOrCollision,
-				fmt.Sprintf("archive symlink %q escapes root via target %q", linkPath, curTarget), false, nil)
-		}
-		dir := path.Dir(curPath)
-		if dir == "." {
-			dir = ""
-		}
-		joined := path.Join(dir, curTarget)
-		cleaned := path.Clean(joined)
-		if cleaned == ".." || strings.HasPrefix(cleaned, "../") || strings.HasPrefix(cleaned, "/") {
-			return oath.NewGateError(oath.StatusPolicyViolation, oath.ReasonEscapingSymlinkOrCollision,
-				fmt.Sprintf("archive symlink %q escapes archive root (resolves to %q)", linkPath, cleaned), false, nil)
-		}
-		// Check chained symlink prefixes as well.
-		nextTarget, isChained := allLinks[cleaned]
-		if !isChained {
-			return nil
-		}
-		curPath = cleaned
-		curTarget = nextTarget
 	}
-	return oath.NewGateError(oath.StatusPolicyViolation, oath.ReasonEscapingSymlinkOrCollision,
-		fmt.Sprintf("archive symlink %q exceeded hop limit", linkPath), false, nil)
+	return false
 }
 
 func isLowerHex64(s string) bool {

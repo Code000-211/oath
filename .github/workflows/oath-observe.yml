@@ -1,5 +1,14 @@
 name: oath-observe
 
+# Phase 2 B1 Observation Workflow (docs/SPEC.md §2, §3, R52, R62).
+# Security invariants enforced:
+#   - Every third-party action is pinned by full 40-hex commit SHA.
+#   - bin/oath is ALWAYS built strictly from the protected base commit using a
+#     pinned Go toolchain version (never from untrusted PR candidate code).
+#   - Candidate commit objects are fetched without checking them out into the
+#     trusted build tree; any test observation executes strictly inside bwrap Tier-2.
+#   - Zero write permissions, zero signing keys, zero publish authority.
+
 on:
   pull_request:
     branches: [main]
@@ -11,44 +20,54 @@ permissions:
 
 jobs:
   # Non-cancellable fast pre-flight classification (docs/SPEC.md §3, R52).
-  # Exempt from cancel-in-progress: true so policy violations & mandatory
-  # observations complete even when newer pushes supersede expensive runs.
   preflight:
     name: oath-preflight (non-cancellable)
     runs-on: ubuntu-latest
     concurrency:
-      group: oath-preflight-${{ github.ref }}-${{ github.sha }}
+      group: oath-observe-preflight-${{ github.ref }}-${{ github.sha }}
       cancel-in-progress: false
+    permissions:
+      contents: read
     steps:
-      - name: Checkout full history
-        uses: actions/checkout@v4
+      - name: Checkout protected base
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
         with:
+          ref: ${{ (github.event_name == 'pull_request' && github.event.pull_request.base.sha) || (github.event.before != '0000000000000000000000000000000000000000' && github.event.before) || github.sha }}
           fetch-depth: 0
           persist-credentials: false
 
-      - name: Setup Go (no default cache)
-        uses: actions/setup-go@v5
+      - name: Fetch candidate commit object (never checked out into trusted tree)
+        env:
+          CAND_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
+        run: git fetch --no-tags --depth=2 origin "$CAND_SHA"
+
+      - name: Setup pinned Go toolchain (no default cache)
+        uses: actions/setup-go@f111f3307d8850f501ac008e886eec1fd1932a34 # v5.3.0
         with:
-          go-version-file: go.mod
+          go-version: "1.27.5"
           cache: false
 
-      - name: Build static oath binary
+      - name: Build static oath binary from protected base
         run: CGO_ENABLED=0 GOTOOLCHAIN=local go build -trimpath -o bin/oath ./cmd/oath
 
-      - name: Classify transition (B1 observation)
+      - name: Classify transition (B1 observation, non-cancellable per R52)
         env:
           BASE_SHA: ${{ github.event.pull_request.base.sha || github.event.before }}
           CAND_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
+          BASE_REF: ${{ github.event.pull_request.base.ref || github.ref_name }}
         run: |
+          set -euo pipefail
           if [ -z "$BASE_SHA" ] || [ "$BASE_SHA" = "0000000000000000000000000000000000000000" ]; then
             echo "Initial push; skipping diff classification"
             exit 0
           fi
-          ./bin/oath probe --repo . --ref "refs/heads/${GITHUB_BASE_REF:-main}" --json
+          ./bin/oath probe --repo . --ref "refs/heads/${BASE_REF}" --json
+          ./bin/oath check --repo . --base "$BASE_SHA" --candidate "$CAND_SHA" --no-cache --json
 
-  # Isolated candidate observation run (ZERO id-token: write, ZERO signing/publish creds!).
+  # Isolated B1 observation run (ZERO id-token: write, ZERO signing/publish creds).
   observe:
     name: oath-observe (B1, no publish authority)
+    needs: [preflight]
     runs-on: ubuntu-latest
     concurrency:
       group: oath-observe-${{ github.ref }}
@@ -56,31 +75,61 @@ jobs:
     permissions:
       contents: read
     steps:
-      - name: Checkout candidate
-        uses: actions/checkout@v4
+      - name: Checkout protected base
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
         with:
+          ref: ${{ (github.event_name == 'pull_request' && github.event.pull_request.base.sha) || (github.event.before != '0000000000000000000000000000000000000000' && github.event.before) || github.sha }}
           fetch-depth: 0
           persist-credentials: false
 
-      - name: Setup Go (cache disabled per R62)
-        uses: actions/setup-go@v5
+      - name: Fetch candidate commit object (never checked out into trusted tree)
+        env:
+          CAND_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
+        run: git fetch --no-tags --depth=2 origin "$CAND_SHA"
+
+      - name: Setup pinned Go toolchain (cache disabled per R62)
+        uses: actions/setup-go@f111f3307d8850f501ac008e886eec1fd1932a34 # v5.3.0
         with:
-          go-version-file: go.mod
+          go-version: "1.27.5"
           cache: false
 
-      - name: Build static oath binary
+      - name: Build static oath binary from protected base
         run: CGO_ENABLED=0 GOTOOLCHAIN=local go build -trimpath -o bin/oath ./cmd/oath
 
-      - name: Fresh Go test observation (-json -count=1)
+      - name: Verify bubblewrap Tier-2 availability
         run: |
-          set -o pipefail
-          CGO_ENABLED=0 GOTOOLCHAIN=local go test -json -count=1 ./... | tee go-test-output.jsonl
+          if [ ! -x /usr/bin/bwrap ] && [ ! -x /bin/bwrap ]; then
+            echo "error: pinned bwrap (/usr/bin/bwrap or /bin/bwrap) required for sandboxed B1 observation" >&2
+            exit 2
+          fi
 
-      - name: Upload observation stream artifact
+      - name: Run sandboxed B1 observation report (no signing/write creds)
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha || github.event.before }}
+          CAND_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
+          BASE_REF: ${{ github.event.pull_request.base.ref || github.ref_name }}
+        run: |
+          set -euo pipefail
+          if [ -z "$BASE_SHA" ] || [ "$BASE_SHA" = "0000000000000000000000000000000000000000" ]; then
+            echo "Initial push; skipping B1 observation gate"
+            exit 0
+          fi
+          mkdir -p .oath-run
+          ./bin/oath gate \
+            --mode B1 \
+            --repo . \
+            --ref "refs/heads/${BASE_REF}" \
+            --base "$BASE_SHA" \
+            --candidate "$CAND_SHA" \
+            --no-cache \
+            --out-eval .oath-run/observe-eval.json \
+            --json || true
+
+      - name: Upload B1 observation report
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@65c4c4a1ddee5b72f698fdd19549f0f0fb45cf08 # v4.6.0
         with:
-          name: oath-observe-stream-${{ github.sha }}
-          path: go-test-output.jsonl
+          name: oath-observe-report-${{ github.event.pull_request.head.sha || github.sha }}
+          path: .oath-run/observe-eval.json
           if-no-files-found: warn
           retention-days: 7

@@ -239,13 +239,66 @@ func VerifyUNSAT(ev UNSATProofEvidence) (*SMTResult, error) {
 		return res, oath.NewGateError(oath.StatusPolicyViolation, oath.ReasonOracleNotQualified, msg, false, nil)
 	}
 
-	// 6. Z3 / Verus / Bitwuzla without a qualified independent proof path -> ALWAYS "unreplayed".
-	if (solver == SolverZ3 || solver == SolverVerus || solver == SolverBitwuzla) && !ev.QualifiedIndependentProofPath {
-		// Reject explicitly mismatched checker/format even on unreplayed solvers.
+	// 6. Z3 / Verus / Bitwuzla are NEVER promoted to "replayed" by an unauthenticated
+	// boolean flag; they stay "unreplayed" (and still fail closed if a checker failed).
+	if solver == SolverZ3 || solver == SolverVerus || solver == SolverBitwuzla {
 		if (format == ProofFormatCPC && checker == CheckerCarcara) || (format == ProofFormatAlethe && checker == CheckerEthos) {
 			msg := fmt.Sprintf("mismatched proof checker %q for proof format %q", checker, format)
 			res.Errors = append(res.Errors, msg)
 			return res, oath.NewGateError(oath.StatusPolicyViolation, oath.ReasonPolicyViolation, msg, false, nil)
+		}
+		if ev.CheckerExitCode != 0 {
+			msg := fmt.Sprintf("proof checker %q exited with status %d", ev.Checker, ev.CheckerExitCode)
+			res.Errors = append(res.Errors, msg)
+			return res, oath.NewGateError(oath.StatusFailed, oath.ReasonRequiredCaseFailed, msg, false, nil)
+		}
+		if ev.HoleCount < 0 {
+			msg := "hole_count must be non-negative"
+			res.Errors = append(res.Errors, msg)
+			return res, oath.NewGateError(oath.StatusPolicyViolation, oath.ReasonInvalidSignatureOrSchema, msg, false, nil)
+		}
+		if ev.HoleCount > 0 {
+			msg := fmt.Sprintf("proof contains %d hole(s); strict zero-hole proof required", ev.HoleCount)
+			res.Errors = append(res.Errors, msg)
+			return res, oath.NewGateError(oath.StatusPolicyViolation, oath.ReasonPolicyViolation, msg, false, nil)
+		}
+		if ev.TrustStepCount < 0 {
+			msg := "trust_step_count must be non-negative"
+			res.Errors = append(res.Errors, msg)
+			return res, oath.NewGateError(oath.StatusPolicyViolation, oath.ReasonInvalidSignatureOrSchema, msg, false, nil)
+		}
+		if ev.TrustStepCount > 0 && !ev.AllowTrustSteps {
+			msg := fmt.Sprintf("proof contains %d trust step(s); unpermitted under strict completeness", ev.TrustStepCount)
+			res.Errors = append(res.Errors, msg)
+			return res, oath.NewGateError(oath.StatusPolicyViolation, oath.ReasonPolicyViolation, msg, false, nil)
+		}
+		// If a checker was invoked (or checker output supplied), validate it strictly.
+		if checker != "" || strings.TrimSpace(ev.CheckerOutput) != "" || ev.CheckerDigest != "" {
+			switch checker {
+			case CheckerCarcara:
+				if !isCarcaraStrictValid(ev.CheckerOutput) {
+					msg := fmt.Sprintf("carcara did not confirm strict hole-free completeness (output=%q)", ev.CheckerOutput)
+					res.Errors = append(res.Errors, msg)
+					return res, oath.NewGateError(oath.StatusPolicyViolation, oath.ReasonPolicyViolation, msg, false, nil)
+				}
+			case CheckerEthos:
+				if !isEthosCorrect(ev.CheckerOutput) {
+					msg := fmt.Sprintf("ethos output must be exact single-line \"correct\" (rejected output=%q, exit=%d)", ev.CheckerOutput, ev.CheckerExitCode)
+					res.Errors = append(res.Errors, msg)
+					return res, oath.NewGateError(oath.StatusPolicyViolation, oath.ReasonPolicyViolation, msg, false, nil)
+				}
+			default:
+				if strings.TrimSpace(ev.CheckerOutput) != "" || checker != "" {
+					msg := fmt.Sprintf("unsupported or missing proof checker %q for supplied checker output", ev.Checker)
+					res.Errors = append(res.Errors, msg)
+					return res, oath.NewGateError(oath.StatusPolicyViolation, oath.ReasonPolicyViolation, msg, false, nil)
+				}
+			}
+		}
+		if ev.QualifiedIndependentProofPath {
+			msg := fmt.Sprintf("solver %q cannot earn replayed status via unauthenticated qualified_independent_proof_path flag", ev.Solver)
+			res.Errors = append(res.Errors, msg)
+			return res, oath.NewGateError(oath.StatusPolicyViolation, oath.ReasonOracleNotQualified, msg, false, nil)
 		}
 		res.ReplayStatus = "unreplayed"
 		res.DomainVerdict = oath.VerdictPass
@@ -261,7 +314,7 @@ func VerifyUNSAT(ev UNSATProofEvidence) (*SMTResult, error) {
 			res.Errors = append(res.Errors, msg)
 			return res, oath.NewGateError(oath.StatusPolicyViolation, oath.ReasonPolicyViolation, msg, false, nil)
 		}
-		if solver != SolverCVC5 && solver != SolverVeriT && !ev.QualifiedIndependentProofPath {
+		if solver != SolverCVC5 && solver != SolverVeriT {
 			msg := fmt.Sprintf("solver %q is not qualified for alethe proof replay", ev.Solver)
 			res.Errors = append(res.Errors, msg)
 			return res, oath.NewGateError(oath.StatusPolicyViolation, oath.ReasonOracleNotQualified, msg, false, nil)
@@ -282,7 +335,7 @@ func VerifyUNSAT(ev UNSATProofEvidence) (*SMTResult, error) {
 			res.Errors = append(res.Errors, msg)
 			return res, oath.NewGateError(oath.StatusPolicyViolation, oath.ReasonPolicyViolation, msg, false, nil)
 		}
-		if solver != SolverCVC5 && !ev.QualifiedIndependentProofPath {
+		if solver != SolverCVC5 {
 			msg := fmt.Sprintf("solver %q is not qualified for cpc proof replay", ev.Solver)
 			res.Errors = append(res.Errors, msg)
 			return res, oath.NewGateError(oath.StatusPolicyViolation, oath.ReasonOracleNotQualified, msg, false, nil)
@@ -292,7 +345,7 @@ func VerifyUNSAT(ev UNSATProofEvidence) (*SMTResult, error) {
 			return res, err
 		}
 		if !isEthosCorrect(ev.CheckerOutput) {
-			msg := fmt.Sprintf("ethos output must be explicitly \"correct\" (rejected output=%q, exit=%d)", ev.CheckerOutput, ev.CheckerExitCode)
+			msg := fmt.Sprintf("ethos output must be exact single-line \"correct\" (rejected output=%q, exit=%d)", ev.CheckerOutput, ev.CheckerExitCode)
 			res.Errors = append(res.Errors, msg)
 			return res, oath.NewGateError(oath.StatusPolicyViolation, oath.ReasonPolicyViolation, msg, false, nil)
 		}
@@ -303,7 +356,12 @@ func VerifyUNSAT(ev UNSATProofEvidence) (*SMTResult, error) {
 		return res, oath.NewGateError(oath.StatusPolicyViolation, oath.ReasonPolicyViolation, msg, false, nil)
 	}
 
-	res.ReplayStatus = "replayed"
+	// Only complete zero-hole, zero-trust-step UNSAT proofs earn "replayed" (R29).
+	if ev.TrustStepCount > 0 {
+		res.ReplayStatus = "unreplayed"
+	} else {
+		res.ReplayStatus = "replayed"
+	}
 	res.DomainVerdict = oath.VerdictPass
 	res.ReasonCode = oath.ReasonOK
 	return res, nil
@@ -341,12 +399,15 @@ func EvaluateSATModel(formula string, model map[string]Value, premises []string,
 		res.Errors = append(res.Errors, msg)
 		return res, oath.NewGateError(oath.StatusPolicyViolation, oath.ReasonInvalidSignatureOrSchema, msg, false, nil)
 	}
-	if model == nil {
-		model = map[string]Value{}
+	canonModel, err := canonicalizeModel(model)
+	if err != nil {
+		msg := fmt.Sprintf("invalid model: %v", err)
+		res.Errors = append(res.Errors, msg)
+		return res, oath.NewGateError(oath.StatusPolicyViolation, oath.ReasonInvalidSignatureOrSchema, msg, false, err)
 	}
 
 	ec := &evalContext{
-		model:   model,
+		model:   canonModel,
 		unbound: make(map[string]bool),
 	}
 
@@ -451,11 +512,20 @@ func VerifyBounded(ev BoundedEvidence, minRequiredBound oath.Counter) error {
 		return oath.NewGateError(oath.StatusFailed, oath.ReasonRequiredCaseFailed, fmt.Sprintf("bounded verification status %q rejected", ev.SolverStatus), false, nil)
 	}
 
+	if minRequiredBound == 0 {
+		return oath.NewGateError(oath.StatusPolicyViolation, oath.ReasonInvalidSignatureOrSchema, "min_required_bound must be > 0", false, nil)
+	}
+	if ev.ActualBound == 0 {
+		return oath.NewGateError(oath.StatusPolicyViolation, oath.ReasonAssuranceDowngrade, "actual_bound must be > 0", false, nil)
+	}
+	if ev.UnwindBound == 0 || ev.UnwindBound < minRequiredBound {
+		return oath.NewGateError(oath.StatusPolicyViolation, oath.ReasonAssuranceDowngrade, fmt.Sprintf("insufficient unwind_bound: %d < required %d", ev.UnwindBound, minRequiredBound), false, nil)
+	}
 	if ev.ActualBound < minRequiredBound {
 		return oath.NewGateError(oath.StatusPolicyViolation, oath.ReasonAssuranceDowngrade, fmt.Sprintf("insufficient bound: actual %d < required %d", ev.ActualBound, minRequiredBound), false, nil)
 	}
-	if ev.UnwindBound > 0 && ev.UnwindBound < minRequiredBound {
-		return oath.NewGateError(oath.StatusPolicyViolation, oath.ReasonAssuranceDowngrade, fmt.Sprintf("insufficient unwind_bound: %d < required %d", ev.UnwindBound, minRequiredBound), false, nil)
+	if ev.ActualBound > ev.UnwindBound {
+		return oath.NewGateError(oath.StatusPolicyViolation, oath.ReasonInvalidSignatureOrSchema, fmt.Sprintf("actual_bound %d exceeds unwind_bound %d", ev.ActualBound, ev.UnwindBound), false, nil)
 	}
 	return nil
 }
@@ -493,7 +563,11 @@ func isCarcaraStrictValid(output string) bool {
 	if trimmed == "" {
 		return false
 	}
-	badTokens := []string{"hole", "incomplete", "invalid", "error", "unsound", "unknown", "timeout", "fail"}
+	badTokens := []string{
+		"hole", "holey", "incomplete", "invalid", "error", "unsound",
+		"unknown", "timeout", "fail", "trust", "warning", "sorry",
+		"assume", "partial",
+	}
 	for _, tok := range badTokens {
 		if strings.Contains(trimmed, tok) {
 			return false
@@ -511,20 +585,7 @@ func isCarcaraStrictValid(output string) bool {
 }
 
 func isEthosCorrect(output string) bool {
-	trimmed := strings.ToLower(strings.TrimSpace(output))
-	if trimmed == "" {
-		return false
-	}
-	// Explicitly reject "incomplete" (even on exit 0), "invalid", "error", "unknown", "timeout".
-	badTokens := []string{"incomplete", "invalid", "error", "unknown", "timeout", "fail", "hole"}
-	for _, tok := range badTokens {
-		if strings.Contains(trimmed, tok) {
-			return false
-		}
-	}
-	lines := strings.Split(trimmed, "\n")
-	last := strings.TrimSpace(lines[len(lines)-1])
-	return last == "correct"
+	return strings.ToLower(strings.TrimSpace(output)) == "correct"
 }
 
 func auditVerus(va VerusAudit) *VerusSummary {

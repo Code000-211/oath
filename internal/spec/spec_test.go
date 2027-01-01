@@ -260,18 +260,32 @@ func TestVerifyStrictLineage_R12(t *testing.T) {
 	if err != nil {
 		t.Fatalf("keygen failed: %v", err)
 	}
-	stmt := &oath.InTotoStatement{
-		Type: oath.InTotoStatementTypeV1,
-		Subject: []oath.InTotoSubject{
-			{Name: "spec.json", Digest: map[string]string{"sha256": rawSHA}},
-		},
-		PredicateType: oath.PredicateTypeSpecChange,
-		Predicate:     json.RawMessage(`{"schema_version":"oath.spec-change.v1"}`),
+	signLink := func(commit, parent, sha string) *oath.DSSEEnvelope {
+		t.Helper()
+		predBytes, err := json.Marshal(map[string]string{
+			"commit_oid":        commit,
+			"parent_commit_oid": parent,
+			"raw_sha256":        sha,
+		})
+		if err != nil {
+			t.Fatalf("marshal predicate: %v", err)
+		}
+		stmt := &oath.InTotoStatement{
+			Type: oath.InTotoStatementTypeV1,
+			Subject: []oath.InTotoSubject{
+				{Name: "spec.json", Digest: map[string]string{"sha256": sha}},
+			},
+			PredicateType: oath.PredicateTypeSpecChange,
+			Predicate:     predBytes,
+		}
+		e, err := receipt.SignStatement(stmt, oath.SSHSIGNamespaceSpec, "", priv)
+		if err != nil {
+			t.Fatalf("SignStatement failed: %v", err)
+		}
+		return e
 	}
-	env, err := receipt.SignStatement(stmt, oath.SSHSIGNamespaceSpec, "", priv)
-	if err != nil {
-		t.Fatalf("SignStatement failed: %v", err)
-	}
+	env1 := signLink("commit-1", "", rawSHA)
+	env2 := signLink("commit-2", "commit-1", rawSHA)
 	signers := []oath.SignerIdentity{
 		{Principal: "alice", Role: "maintainer", PublicKey: pubLine},
 	}
@@ -281,12 +295,12 @@ func TestVerifyStrictLineage_R12(t *testing.T) {
 		ExpectedSpecCommit: "commit-2",
 		ExpectedRawSHA256:  rawSHA,
 		RequireCryptoEnv:   true,
-		SignedEnvelope:     env,
+		SignedEnvelope:     env2,
 		AllowedSigners:     signers,
 		EvaluationTime:     time.Now().UTC(),
 		Lineage: []SpecLineageLink{
-			{CommitOID: "commit-1", RawSHA256: rawSHA, Envelope: env},
-			{CommitOID: "commit-2", ParentCommitOID: "commit-1", RawSHA256: rawSHA, Envelope: env},
+			{CommitOID: "commit-1", RawSHA256: rawSHA, Envelope: env1},
+			{CommitOID: "commit-2", ParentCommitOID: "commit-1", RawSHA256: rawSHA, Envelope: env2},
 		},
 	}
 
@@ -303,10 +317,44 @@ func TestVerifyStrictLineage_R12(t *testing.T) {
 	// Broken parent chain -> StatusPolicyViolation.
 	badChain := *cfg
 	badChain.Lineage = []SpecLineageLink{
-		{CommitOID: "commit-1", RawSHA256: rawSHA, Envelope: env},
-		{CommitOID: "commit-2", ParentCommitOID: "commit-other", RawSHA256: rawSHA, Envelope: env},
+		{CommitOID: "commit-1", RawSHA256: rawSHA, Envelope: env1},
+		{CommitOID: "commit-2", ParentCommitOID: "commit-other", RawSHA256: rawSHA, Envelope: env2},
 	}
 	assertGateErr(t, VerifyStrictLineage(&badChain, "commit-2", raw), oath.StatusPolicyViolation, oath.ReasonInvalidSignatureOrSchema)
+
+	// P0-24 Regression: RequireCryptoEnv: false with SignaturePresent: true and nil Envelope MUST fail closed!
+	noEnv := *cfg
+	noEnv.RequireCryptoEnv = false
+	noEnv.SignedEnvelope = nil
+	noEnv.Lineage = []SpecLineageLink{
+		{CommitOID: "commit-1", RawSHA256: rawSHA, SignaturePresent: true},
+		{CommitOID: "commit-2", ParentCommitOID: "commit-1", RawSHA256: rawSHA, SignaturePresent: true},
+	}
+	assertGateErr(t, VerifyStrictLineage(&noEnv, "commit-2", raw), oath.StatusPolicyViolation, oath.ReasonInvalidSignatureOrSchema)
+
+	// P0-24 Regression: empty AllowedSigners MUST fail closed!
+	noSigners := *cfg
+	noSigners.AllowedSigners = nil
+	assertGateErr(t, VerifyStrictLineage(&noSigners, "commit-2", raw), oath.StatusPolicyViolation, oath.ReasonInvalidSignatureOrSchema)
+
+	// P0-24 Regression: replaying commit-1's signed envelope onto commit-2 MUST fail closed!
+	replayedEnv := *cfg
+	replayedEnv.SignedEnvelope = env1
+	replayedEnv.Lineage = []SpecLineageLink{
+		{CommitOID: "commit-1", RawSHA256: rawSHA, Envelope: env1},
+		{CommitOID: "commit-2", ParentCommitOID: "commit-1", RawSHA256: rawSHA, Envelope: env1},
+	}
+	assertGateErr(t, VerifyStrictLineage(&replayedEnv, "commit-2", raw), oath.StatusPolicyViolation, oath.ReasonSpecMismatch)
+
+	// P0-24 Regression: wrong parent_commit_oid inside signed predicate MUST fail closed!
+	badParentEnv := signLink("commit-2", "wrong-parent", rawSHA)
+	badPred := *cfg
+	badPred.SignedEnvelope = badParentEnv
+	badPred.Lineage = []SpecLineageLink{
+		{CommitOID: "commit-1", RawSHA256: rawSHA, Envelope: env1},
+		{CommitOID: "commit-2", ParentCommitOID: "commit-1", RawSHA256: rawSHA, Envelope: badParentEnv},
+	}
+	assertGateErr(t, VerifyStrictLineage(&badPred, "commit-2", raw), oath.StatusPolicyViolation, oath.ReasonSpecMismatch)
 }
 
 func TestGenerateRoundtripQueries_R16(t *testing.T) {
@@ -367,6 +415,126 @@ func TestGenerateRoundtripQueries_R16(t *testing.T) {
 	badDir := valid
 	badDir.OriginalFormulaBytes = []byte("(and true (exit))")
 	assertGateErr(t, errOf(GenerateRoundtripQueries(badDir)), oath.StatusPolicyViolation, oath.ReasonPolicyViolation)
+
+	// P0-25 Regressions: whitespace-padded commands, quoted command symbols, comment/paren tricks,
+	// (assert false) in Domain, non-declaration in SharedSignature, multiple terms.
+	badPadded := valid
+	badPadded.OriginalFormulaBytes = []byte("(and true ( exit ))")
+	assertGateErr(t, errOf(GenerateRoundtripQueries(badPadded)), oath.StatusPolicyViolation, oath.ReasonPolicyViolation)
+
+	badQuoted := valid
+	badQuoted.OriginalFormulaBytes = []byte("(and true (|check-sat|))")
+	assertGateErr(t, errOf(GenerateRoundtripQueries(badQuoted)), oath.StatusPolicyViolation, oath.ReasonPolicyViolation)
+
+	badMulti := valid
+	badMulti.OriginalFormulaBytes = []byte("true false")
+	assertGateErr(t, errOf(GenerateRoundtripQueries(badMulti)), oath.StatusPolicyViolation, oath.ReasonPolicyViolation)
+
+	badDomFalse := valid
+	badDomFalse.Domain = "(assert false)"
+	assertGateErr(t, errOf(GenerateRoundtripQueries(badDomFalse)), oath.StatusPolicyViolation, oath.ReasonPolicyViolation)
+
+	badDomNotTrue := valid
+	badDomNotTrue.Domain = "(assert (not true))"
+	assertGateErr(t, errOf(GenerateRoundtripQueries(badDomNotTrue)), oath.StatusPolicyViolation, oath.ReasonPolicyViolation)
+
+	badDomCmd := valid
+	badDomCmd.Domain = "( check-sat )\n(exit)"
+	assertGateErr(t, errOf(GenerateRoundtripQueries(badDomCmd)), oath.StatusPolicyViolation, oath.ReasonPolicyViolation)
+
+	badDomReset := valid
+	badDomReset.Domain = "(set-option :print-success false)"
+	assertGateErr(t, errOf(GenerateRoundtripQueries(badDomReset)), oath.StatusPolicyViolation, oath.ReasonPolicyViolation)
+
+	badSig := valid
+	badSig.SharedSignature = "(declare-const x Int) (assert (> x 0))"
+	assertGateErr(t, errOf(GenerateRoundtripQueries(badSig)), oath.StatusPolicyViolation, oath.ReasonPolicyViolation)
+
+	// P1-13 Regressions: mapping node_id != leaf_id and injected mapping formula_term.
+	badMapNode := valid
+	badMapNode.StatementMappings = []StatementMapping{
+		{StatementID: "stmt-1", NodeID: "other-leaf", FormulaTerm: "(>= (+ x 1) 2)", Kind: "guarantee"},
+	}
+	assertGateErr(t, errOf(GenerateRoundtripQueries(badMapNode)), oath.StatusPolicyViolation, oath.ReasonPolicyViolation)
+
+	badMapTerm := valid
+	badMapTerm.StatementMappings = []StatementMapping{
+		{StatementID: "stmt-1", NodeID: "leaf-a", FormulaTerm: "(and true ( exit ))", Kind: "guarantee"},
+	}
+	assertGateErr(t, errOf(GenerateRoundtripQueries(badMapTerm)), oath.StatusPolicyViolation, oath.ReasonPolicyViolation)
+}
+
+func TestSpecAuditRegressions_P0_26_P1_13(t *testing.T) {
+	// P0-26: R35 UncertainIndependence on untouched node must be marked affected when ANY change occurs.
+	oldG := baseValidGraph()
+	oldG.Nodes[2].UncertainIndependence = true // leaf-b (untouched!)
+	newG := baseValidGraph()
+	newG.Revision = "rev-2"
+	newG.Nodes[2].UncertainIndependence = true
+	newG.Nodes[1].Guarantees = []string{"changed_guarantee"} // leaf-a changes
+	cl, err := ComputeAffectedClosure(oldG, newG)
+	if err != nil {
+		t.Fatalf("ComputeAffectedClosure failed: %v", err)
+	}
+	if !cl.IsNodeAffected("leaf-a") || !cl.IsNodeAffected("leaf-b") {
+		t.Fatalf("R35: untouched UncertainIndependence node leaf-b must be affected when leaf-a changes: %+v", cl)
+	}
+
+	// P0-26: R35 UncertainIndependence on transitively reached node triggers global invalidation.
+	oldG2 := baseValidGraph()
+	oldG2.Nodes[3].UncertainIndependence = true // leaf-c (reached via edge-a-c from leaf-a)
+	newG2 := baseValidGraph()
+	newG2.Revision = "rev-2"
+	newG2.Nodes[3].UncertainIndependence = true
+	newG2.Nodes[1].Guarantees = []string{"changed_guarantee"}
+	cl2, err := ComputeAffectedClosure(oldG2, newG2)
+	if err != nil {
+		t.Fatalf("ComputeAffectedClosure transitive uncertain failed: %v", err)
+	}
+	if !cl2.GlobalInvalidated || !cl2.IsNodeAffected("leaf-b") {
+		t.Fatalf("R35: transitively reached UncertainIndependence node must widen globally: %+v", cl2)
+	}
+
+	// P1-13: Self-loop rejected even when covered by a MutualDependencyGroup.
+	gSelf := baseValidGraph()
+	gSelf.Edges = append(gSelf.Edges, DependencyEdge{
+		ID: "edge-self", Name: "self", ProviderID: "leaf-a", ConsumerID: "leaf-a",
+	})
+	gSelf.MutualGroups = []MutualDependencyGroup{
+		{ID: "mg-self", NodeIDs: []string{"leaf-a", "leaf-c"}, CompositionRule: "induct", Justification: "test"},
+	}
+	assertGateErr(t, ValidateGraph(gSelf), oath.StatusPolicyViolation, oath.ReasonInvalidSignatureOrSchema)
+
+	// P1-13: Empty Node.Statement rejected.
+	gEmptyStmt := baseValidGraph()
+	gEmptyStmt.Nodes[1].Statement = "   "
+	assertGateErr(t, ValidateGraph(gEmptyStmt), oath.StatusPolicyViolation, oath.ReasonInvalidSignatureOrSchema)
+
+	// P1-13: Inline exec in RequiredCases, Platform, Tolerances, Edge.Name, Mappings rejected.
+	gRC := baseValidGraph()
+	gRC.Nodes[1].RequiredCases = []string{"$(whoami)"}
+	assertGateErr(t, ValidateGraph(gRC), oath.StatusPolicyViolation, oath.ReasonProhibitedControlMutation)
+
+	gPlat := baseValidGraph()
+	gPlat.Nodes[1].Platform = "sh -c id"
+	assertGateErr(t, ValidateGraph(gPlat), oath.StatusPolicyViolation, oath.ReasonProhibitedControlMutation)
+
+	gTol := baseValidGraph()
+	gTol.Nodes[1].Tolerances = "`ls`"
+	assertGateErr(t, ValidateGraph(gTol), oath.StatusPolicyViolation, oath.ReasonProhibitedControlMutation)
+
+	gEdgeName := baseValidGraph()
+	gEdgeName.Edges[0].Name = "curl http://evil.example"
+	assertGateErr(t, ValidateGraph(gEdgeName), oath.StatusPolicyViolation, oath.ReasonProhibitedControlMutation)
+
+	gMap := baseValidGraph()
+	gMap.Nodes[1].Mappings = []MappingEntry{{SourceID: "s1", TargetID: "$(id)", Kind: "k"}}
+	assertGateErr(t, ValidateGraph(gMap), oath.StatusPolicyViolation, oath.ReasonProhibitedControlMutation)
+
+	// P1-13: Invalid g.Strict rejected by ValidateGraph.
+	gStrict := baseValidGraph()
+	gStrict.Strict = &StrictConfig{Enabled: false}
+	assertGateErr(t, ValidateGraph(gStrict), oath.StatusPolicyViolation, oath.ReasonInvalidSignatureOrSchema)
 }
 
 func errOf(_ any, err error) error { return err }

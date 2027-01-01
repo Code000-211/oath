@@ -235,8 +235,94 @@ func TestR06_FormalDesignMissingObligationsBlock(t *testing.T) {
 	if ev, err := formaldesign.EvaluateProfileEvidence(obls, d, i, cand); err != nil || ev.Passed {
 		t.Fatalf("missing interface blackbox_tests must block, got ev=%+v err=%v", ev, err)
 	}
+	// Non-distinct interface category cases (3 copies of success only) must NOT satisfy success+boundary+error.
+	dSame, iSame := buildAll("", "", false)
+	for _, out := range iSame {
+		if out.Purpose == formaldesign.CheckBlackboxTests && out.Implementation != nil {
+			out.Implementation.ObservedCases = []oath.ObservedCase{
+				{ID: "IFACE1/success", Package: "pkg", Test: "IFACE1/success", Leaf: "IFACE1/success", Purpose: out.Purpose, Status: oath.CasePass, TerminalCount: 1, Platform: testPlatform, Independent: true},
+				{ID: "IFACE1/success-2", Package: "pkg", Test: "IFACE1/success-2", Leaf: "IFACE1/success-2", Purpose: out.Purpose, Status: oath.CasePass, TerminalCount: 1, Platform: testPlatform, Independent: true},
+				{ID: "IFACE1/success-3", Package: "pkg", Test: "IFACE1/success-3", Leaf: "IFACE1/success-3", Purpose: out.Purpose, Status: oath.CasePass, TerminalCount: 1, Platform: testPlatform, Independent: true},
+			}
+		}
+	}
+	if ev, err := formaldesign.EvaluateProfileEvidence(obls, dSame, iSame, cand); err != nil || ev.Passed {
+		t.Fatalf("non-distinct interface category cases must block, got ev=%+v err=%v", ev, err)
+	}
+	// Exact prefix matching: leaf-10 does NOT satisfy leaf-1.
+	prefixGraph := &spec.ContractGraph{
+		SchemaVersion: spec.SchemaVersionSpecChange,
+		ProjectID:     testProjectID,
+		GraphID:       "g-r06-prefix",
+		Revision:      "rev-1",
+		Nodes:         []spec.Node{{ID: "leaf-1", Type: spec.NodeFormalLeaf, Statement: "leaf 1"}},
+	}
+	prefixObls, err := formaldesign.DeriveObligations(prefixGraph)
+	if err != nil {
+		t.Fatalf("DeriveObligations prefixGraph: %v", err)
+	}
+	var pDesign, pImpl []*oath.VerifierOutcome
+	for _, o := range prefixObls {
+		out := makeFormalOutcome(o, cand, true)
+		if o.SubjectKind == oath.SubjectKindDesign {
+			pDesign = append(pDesign, out)
+		} else {
+			out.Implementation.ObservedCases = []oath.ObservedCase{
+				{ID: "leaf-10/fixture", Package: "pkg", Test: "leaf-10/fixture", Leaf: "leaf-10/fixture", Purpose: o.CheckKind, Status: oath.CasePass, TerminalCount: 1, Platform: testPlatform, Independent: true},
+			}
+			pImpl = append(pImpl, out)
+		}
+	}
+	if ev, err := formaldesign.EvaluateProfileEvidence(prefixObls, pDesign, pImpl, cand); err != nil || ev.Passed {
+		t.Fatalf("leaf-10 must NOT satisfy leaf-1 obligation: ev=%+v err=%v", ev, err)
+	}
+	// Strict outcome invariants: Complete=false, IndependentObserver=false, Tier1, unverified Tier2, bad ReplayStatus, empty Salt each block.
+	for name, mutate := range map[string]func(*oath.VerifierOutcome){
+		"incomplete":           func(o *oath.VerifierOutcome) { o.Complete = false },
+		"non_independent":      func(o *oath.VerifierOutcome) { o.IndependentObserver = false },
+		"tier1_not_tier2":      func(o *oath.VerifierOutcome) { o.ActualIsolationTier = oath.Tier1 },
+		"unverified_tier2":     func(o *oath.VerifierOutcome) { o.ActualIsolationProps.NetworkDenied = false },
+		"unreplayed_status":    func(o *oath.VerifierOutcome) { o.ReplayStatus = "unreplayed" },
+		"empty_salt":           func(o *oath.VerifierOutcome) { o.Salt = "" },
+	} {
+		dBad, iBad := buildAll("", "", false)
+		if len(dBad) == 0 {
+			t.Fatal("expected design outcomes")
+		}
+		mutate(dBad[0])
+		if ev, _ := formaldesign.EvaluateProfileEvidence(obls, dBad, iBad, cand); ev != nil && ev.Passed {
+			t.Fatalf("strict formal-design check %s must block, got %+v", name, ev)
+		}
+	}
+	// Freeze-Review §3 (docs/SPEC.md:591): pre-approval local checks stay blocking when stored eval is missing or stale.
+	r06Sess, err := micropi.NewFormalWorkflowSession("obj-r06", "g-r06", true, g)
+	if err != nil {
+		t.Fatalf("NewFormalWorkflowSession r06: %v", err)
+	}
+	if ok, gaps := r06Sess.CanApprovePlan(true); ok || len(gaps) == 0 {
+		t.Fatalf("R06 Freeze-Review §3: CanApprovePlan(true) must stay blocked when stored eval is missing, got ok=%v gaps=%v", ok, gaps)
+	}
+	r06G2 := *g
+	r06G2.Revision = "rev-2"
+	if err := r06Sess.ReviseFreeText(&r06G2); err != nil {
+		t.Fatalf("ReviseFreeText r06: %v", err)
+	}
+	r06Sess.RecordStoredEvaluation("rev-1", true, nil) // stale rev-1 eval
+	if ok, gaps := r06Sess.CanApprovePlan(true); ok || len(gaps) == 0 {
+		t.Fatalf("R06 Freeze-Review §3: CanApprovePlan(true) must stay blocked when stored eval is stale, got ok=%v gaps=%v", ok, gaps)
+	}
+	r06Sess.RecordStoredEvaluation("rev-2", true, nil)
+	if ok, gaps := r06Sess.CanApprovePlan(true); ok || len(gaps) == 0 {
+		t.Fatalf("R06 Freeze-Review §3: CanApprovePlan(true) must stay blocked until draft is frozen, got ok=%v gaps=%v", ok, gaps)
+	}
+	if err := r06Sess.FreezeDraftForApproval(); err != nil {
+		t.Fatalf("FreezeDraftForApproval r06: %v", err)
+	}
+	if ok, gaps := r06Sess.CanApprovePlan(true); !ok || len(gaps) != 0 {
+		t.Fatalf("R06 Freeze-Review §3: CanApprovePlan(true) should succeed after draft freeze + current eval, got ok=%v gaps=%v", ok, gaps)
+	}
 
-	RecordScenario(t, "R06", "missing premise_sat, unrelated query type, untested ui_behavior, and missing interface blackbox_tests each block even when all other checks pass")
+	RecordScenario(t, "R06", "missing premise_sat, unrelated query type, untested ui_behavior, missing/non-distinct interface blackbox_tests, prefix mismatch (leaf-10 vs leaf-1), strict outcome invariants, and Freeze-Review §3 missing/stale pre-approval blocking verified")
 }
 
 // R11: Code-only fix reuses valid decoupled design proof while re-establishing
@@ -316,7 +402,7 @@ func TestR12_StrictLineageAndSpecAdvanced(t *testing.T) {
 		Type:          oath.InTotoStatementTypeV1,
 		Subject:       []oath.InTotoSubject{{Name: "spec.md", Digest: map[string]string{"sha256": rawSHA}}},
 		PredicateType: oath.PredicateTypeSpecChange,
-		Predicate:     []byte(fmt.Sprintf(`{"commit_oid":%q,"raw_sha256":%q}`, commit1, rawSHA)),
+		Predicate:     []byte(fmt.Sprintf(`{"commit_oid":%q,"parent_commit_oid":"","raw_sha256":%q}`, commit1, rawSHA)),
 	}
 	env, err := receipt.SignStatement(stmt, oath.SSHSIGNamespaceSpec, keyID, priv)
 	if err != nil {
@@ -335,6 +421,31 @@ func TestR12_StrictLineageAndSpecAdvanced(t *testing.T) {
 	}
 	if err := spec.VerifyStrictLineage(cfg, commit1, raw); err != nil {
 		t.Fatalf("expected valid strict lineage pass, got %v", err)
+	}
+	// RequireCryptoEnv: false MUST NOT bypass DSSE envelope verification (P0-24).
+	noEnvCfg := *cfg
+	noEnvCfg.RequireCryptoEnv = false
+	noEnvCfg.SignedEnvelope = nil
+	noEnvCfg.Lineage = []spec.SpecLineageLink{{CommitOID: commit1, RawSHA256: rawSHA, SignaturePresent: true, Envelope: nil}}
+	if err := spec.VerifyStrictLineage(&noEnvCfg, commit1, raw); err == nil {
+		t.Fatal("RequireCryptoEnv=false must NOT bypass DSSE envelope verification")
+	}
+	// Predicate mismatch (wrong parent_commit_oid) MUST fail closed.
+	badParentStmt := &oath.InTotoStatement{
+		Type:          oath.InTotoStatementTypeV1,
+		Subject:       []oath.InTotoSubject{{Name: "spec.md", Digest: map[string]string{"sha256": rawSHA}}},
+		PredicateType: oath.PredicateTypeSpecChange,
+		Predicate:     []byte(fmt.Sprintf(`{"commit_oid":%q,"parent_commit_oid":"deadbeef","raw_sha256":%q}`, commit1, rawSHA)),
+	}
+	badParentEnv, err := receipt.SignStatement(badParentStmt, oath.SSHSIGNamespaceSpec, keyID, priv)
+	if err != nil {
+		t.Fatalf("SignStatement badParent: %v", err)
+	}
+	badParentCfg := *cfg
+	badParentCfg.SignedEnvelope = badParentEnv
+	badParentCfg.Lineage = []spec.SpecLineageLink{{CommitOID: commit1, ParentCommitOID: "", RawSHA256: rawSHA, SignaturePresent: true, Envelope: badParentEnv}}
+	if err := spec.VerifyStrictLineage(&badParentCfg, commit1, raw); err == nil {
+		t.Fatal("mismatched predicate parent_commit_oid must be rejected")
 	}
 	// Tampered raw bytes -> StatusPolicyViolation.
 	err = spec.VerifyStrictLineage(cfg, commit1, []byte("tampered"))
@@ -442,8 +553,45 @@ func TestR16_DeterministicRoundtripQueryGeneration(t *testing.T) {
 	if q1.UsedTranslationLLM || q1.EquivalenceQuerySHA != q2.EquivalenceQuerySHA || q1.PremiseSATQuerySHA != q2.PremiseSATQuerySHA {
 		t.Fatalf("expected deterministic zero-LLM roundtrip queries, got q1=%+v q2=%+v", q1, q2)
 	}
+	// SMT-LIB command/contradiction injection rejected (P0-25).
+	badAssert := valid
+	badAssert.Domain = "(assert false)"
+	if _, err := spec.GenerateRoundtripQueries(badAssert); err == nil {
+		t.Fatal("expected (assert false) domain contradiction to be rejected")
+	}
+	badExit := valid
+	badExit.OriginalFormulaBytes = []byte("( exit )")
+	if _, err := spec.GenerateRoundtripQueries(badExit); err == nil {
+		t.Fatal("expected ( exit ) command injection to be rejected")
+	}
+	// Freeze-Review §3 (docs/SPEC.md:591): pre-approval local checks stay blocking when stored eval is missing or stale.
+	r16Graph := micropiGraph("g-r16", "rev-1", "roundtrip invariant")
+	r16Sess, err := micropi.NewFormalWorkflowSession("obj-r16", "g-r16", true, r16Graph)
+	if err != nil {
+		t.Fatalf("NewFormalWorkflowSession r16: %v", err)
+	}
+	if ok, gaps := r16Sess.CanApprovePlan(true); ok || len(gaps) == 0 {
+		t.Fatalf("R16 Freeze-Review §3: CanApprovePlan(true) must stay blocked when stored eval is missing, got ok=%v gaps=%v", ok, gaps)
+	}
+	r16Sess.RecordStoredEvaluation("rev-1", true, nil)
+	if ok, gaps := r16Sess.CanApprovePlan(true); !ok || len(gaps) != 0 {
+		t.Fatalf("R16 Freeze-Review §3: CanApprovePlan(true) should pass on matching frozen rev-1 eval, got ok=%v gaps=%v", ok, gaps)
+	}
+	if err := r16Sess.ReviseFreeText(micropiGraph("g-r16", "rev-2", "roundtrip invariant v2")); err != nil {
+		t.Fatalf("ReviseFreeText r16: %v", err)
+	}
+	if ok, gaps := r16Sess.CanApprovePlan(true); ok || len(gaps) == 0 {
+		t.Fatalf("R16 Freeze-Review §3: CanApprovePlan(true) must stay blocked when stored eval becomes stale after draft revision, got ok=%v gaps=%v", ok, gaps)
+	}
+	r16Sess.RecordStoredEvaluation("rev-2", true, nil)
+	if err := r16Sess.FreezeDraftForApproval(); err != nil {
+		t.Fatalf("FreezeDraftForApproval r16: %v", err)
+	}
+	if ok, gaps := r16Sess.CanApprovePlan(true); !ok || len(gaps) != 0 {
+		t.Fatalf("R16 Freeze-Review §3: CanApprovePlan(true) should pass after freeze + rev-2 eval, got ok=%v gaps=%v", ok, gaps)
+	}
 
-	RecordScenario(t, "R16", "bare backtranslation/hash/pass rejected, blind reconstruction isolation enforced, and retained formula bytes deterministically synthesize equivalence + premise-SAT queries without an LLM")
+	RecordScenario(t, "R16", "bare backtranslation/hash/pass rejected, blind reconstruction isolation enforced, (assert false)/( exit ) rejected, Freeze-Review §3 missing/stale pre-approval blocking enforced, and deterministic equivalence + premise-SAT queries verified without an LLM")
 }
 
 // R17: Rule A changes while rule B proven independent keeps B's valid design evidence,
@@ -452,6 +600,7 @@ func TestR17_IndependentRuleSelectivePreservation(t *testing.T) {
 	oldG := makeContractGraphBase()
 	newG := makeContractGraphBase()
 	newG.Revision = "rev-2"
+	newG.DomainFacts[0].Content = "int128 bounds" // mutate domain fact F_A referenced ONLY by RULE_A!
 	newG.Nodes[1].Guarantees = []string{"g-a-v2"} // RULE_A changes; RULE_B & INDEP_C untouched
 
 	cl, err := spec.ComputeAffectedClosure(oldG, newG)
@@ -486,12 +635,29 @@ func TestR17_IndependentRuleSelectivePreservation(t *testing.T) {
 			impl = append(impl, makeFormalOutcome(o, candC, true))
 		}
 	}
+	// Verify INDEP_C's exact obligation DomainDigest was genuinely preserved despite F_A mutation (P1-14).
+	var oldIndepDigest, newIndepDigest string
+	for _, o := range oldObls {
+		if o.SubjectKind == oath.SubjectKindDesign && o.NodeID == "INDEP_C" {
+			oldIndepDigest = o.DomainDigest
+			break
+		}
+	}
+	for _, o := range newObls {
+		if o.SubjectKind == oath.SubjectKindDesign && o.NodeID == "INDEP_C" {
+			newIndepDigest = o.DomainDigest
+			break
+		}
+	}
+	if oldIndepDigest == "" || oldIndepDigest != newIndepDigest {
+		t.Fatalf("mutating unrelated fact F_A must NOT invalidate INDEP_C scoped DomainDigest: old=%q new=%q", oldIndepDigest, newIndepDigest)
+	}
 	ev, err := formaldesign.EvaluateProfileEvidence(newObls, design, impl, candC)
 	if err != nil || !ev.Passed || len(ev.ReusedDesignIDs) == 0 {
-		t.Fatalf("expected R17 pass reusing INDEP_C design evidence at candC, got ev=%+v err=%v", ev, err)
+		t.Fatalf("expected R17 pass reusing INDEP_C design evidence at candC after F_A mutation, got ev=%+v err=%v", ev, err)
 	}
 
-	RecordScenario(t, "R17", "independent rule keeps valid design evidence while changed rule recomputes affected claims and verifies implementation at actual candidate C")
+	RecordScenario(t, "R17", "mutating domain fact F_A preserves independent rule INDEP_C scoped DomainDigest and design evidence while recomputing RULE_A/DEP_A and verifying implementation at actual candidate C")
 }
 
 // R25: Opt-in coordinated Cargo.toml+Cargo.lock version bump proceeds ONLY when
@@ -532,8 +698,13 @@ func TestR25_ProjectRuleCargoVersionBump(t *testing.T) {
 	if dec, _ := projectrules.EvaluateCargoVersionBump(true, jointDiff, oldToml, newToml, oldLock, altChecksum); dec.Allowed {
 		t.Fatalf("changed third-party checksum must block: %+v", dec)
 	}
+	// Cargo.toml [[bin]] injection -> BLOCKED (P0-29).
+	binInjectToml := append(append([]byte(nil), newToml...), []byte("\n[[bin]]\nname = \"evil\"\npath = \"evil.rs\"\n")...)
+	if dec, _ := projectrules.EvaluateCargoVersionBump(true, jointDiff, oldToml, binInjectToml, oldLock, newLock); dec.Allowed {
+		t.Fatalf("Cargo.toml [[bin]] injection must block: %+v", dec)
+	}
 
-	RecordScenario(t, "R25", "opt-in coordinated Cargo version bump allowed only when enabled and complete; disabled, split edit, build.rs mix, resolver change, and checksum tamper all blocked")
+	RecordScenario(t, "R25", "opt-in coordinated Cargo version bump allowed only when enabled and complete; disabled, split edit, build.rs mix, resolver change, checksum tamper, and [[bin]] injection all blocked")
 }
 
 func micropiGraph(graphID, rev, stmt string) *spec.ContractGraph {
@@ -567,9 +738,6 @@ func TestR53_R54_MicroPiFormalWorkflowSession(t *testing.T) {
 	if err := s.ReviseFreeText(micropiGraph("graph-a", "rev-2", "revised inv")); err != nil {
 		t.Fatalf("ReviseFreeText: %v", err)
 	}
-	s.Resume()
-	s.Delegate("peer-1")
-	s.SwitchMode("strict")
 	if err := s.SaveAtomic(path); err != nil {
 		t.Fatalf("SaveAtomic: %v", err)
 	}
@@ -577,8 +745,18 @@ func TestR53_R54_MicroPiFormalWorkflowSession(t *testing.T) {
 	if err != nil {
 		t.Fatalf("ReloadSession: %v", err)
 	}
+	reloaded.Resume()
+	reloaded.Delegate("peer-1")
+	reloaded.SwitchMode("strict")
 	if !reloaded.FormalDesignOrigin || reloaded.FrozenRevision != "rev-1" || reloaded.DraftRevision != "rev-2" || reloaded.AutoVerifyTriggeredRev != "rev-1" {
 		t.Fatalf("reloaded session lost origin/frozen/auto-verify state: %+v", reloaded)
+	}
+	// Verify TriggerPostImplVerify fires ONCE on rev-2 AFTER ReviseFreeText + reload + resume + delegate (P1-19).
+	if firedR2, err := reloaded.TriggerPostImplVerify(); err != nil || !firedR2 || reloaded.AutoVerifyTriggeredRev != "rev-2" {
+		t.Fatalf("auto-verify should fire once on rev-2 after reload+resume+delegate: fired=%v rev=%q err=%v", firedR2, reloaded.AutoVerifyTriggeredRev, err)
+	}
+	if firedR2Again, err := reloaded.TriggerPostImplVerify(); err != nil || firedR2Again {
+		t.Fatalf("second auto-verify on rev-2 must not fire: fired=%v err=%v", firedR2Again, err)
 	}
 
 	fresh, err := reloaded.StartNewObjective("obj-2", "graph-b", micropiGraph("graph-b", "rev-1", "new goal"))

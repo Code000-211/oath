@@ -2,11 +2,14 @@ package projectrules
 
 import (
 	"fmt"
+	"regexp"
 	"sort"
 	"strings"
 
 	"github.com/Code000-211/oath/pkg/oath"
 )
+
+var semverStrictRe = regexp.MustCompile(`^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(-[0-9A-Za-z-]+(\.[0-9A-Za-z-]+)*)?(\+[0-9A-Za-z-]+(\.[0-9A-Za-z-]+)*)?$`)
 
 // RuleIDCargoVersionBump identifies the opt-in Moebius coordinated Cargo version-bump rule (R25).
 const RuleIDCargoVersionBump = "cargo-coordinated-version-bump/v1"
@@ -107,9 +110,18 @@ func EvaluateCargoVersionBump(
 			if err := verifyTableOnlyVersionChanged(tbl, oldKV, newKV, oldVer, newVer, true); err != nil {
 				return reject(oath.StatusReviewRequired, oath.ReasonControlChangeUnapproved, err.Error()), nil
 			}
-		case "package":
+	// Check root [package] version inheritance: allow exact key `version.workspace` inside [package] (P1-17).
+	// For root [package], require bump whenever oldKV["version"] == oldVer and version.workspace != true.
+	case "package":
 			if len(oldKV) > 0 || len(newKV) > 0 {
-				if err := verifyTableOnlyVersionChanged(tbl, oldKV, newKV, oldVer, newVer, false); err != nil {
+				rootMustChange := false
+				wsInherited := unquoteTOML(oldKV["version.workspace"]) == "true"
+				if !wsInherited {
+					if ov, ok := oldKV["version"]; ok && unquoteTOML(ov) == oldVer {
+						rootMustChange = true
+					}
+				}
+				if err := verifyTableOnlyVersionChanged(tbl, oldKV, newKV, oldVer, newVer, rootMustChange); err != nil {
 					return reject(oath.StatusReviewRequired, oath.ReasonControlChangeUnapproved, err.Error()), nil
 				}
 				if name, ok := oldKV["name"]; ok {
@@ -137,6 +149,13 @@ func EvaluateCargoVersionBump(
 		return reject(oath.StatusReviewRequired, oath.ReasonControlChangeUnapproved, "Cargo.toml root control keys modified"), nil
 	}
 
+	// Check ALL [[...]] array tables in Cargo.toml (block [[bin]], [[test]], [[bench]], etc. injection!) (P0-29).
+	for _, arrKey := range unionArrayKeys(oldToml.arrays, newToml.arrays) {
+		if !arrayTablesEqual(oldToml.arrays[arrKey], newToml.arrays[arrKey]) {
+			return reject(oath.StatusReviewRequired, oath.ReasonControlChangeUnapproved, fmt.Sprintf("Cargo.toml array table [[%s]] modified outside coordinated version bump", arrKey)), nil
+		}
+	}
+
 	// Verify Cargo.lock root keys (e.g., version = 3/4) and metadata checksums unchanged.
 	if !mapsEqual(oldLock.tables[""], newLock.tables[""]) {
 		return reject(oath.StatusReviewRequired, oath.ReasonControlChangeUnapproved, "Cargo.lock header/version modified"), nil
@@ -148,6 +167,12 @@ func EvaluateCargoVersionBump(
 	for _, tbl := range unionKeys(oldLock.tables, newLock.tables) {
 		if tbl != "" && tbl != "metadata" {
 			return reject(oath.StatusReviewRequired, oath.ReasonControlChangeUnapproved, fmt.Sprintf("unexpected Cargo.lock table [%s] modified", tbl)), nil
+		}
+	}
+	// Reject any array table in Cargo.lock other than "package" (P0-29).
+	for _, arrKey := range unionArrayKeys(oldLock.arrays, newLock.arrays) {
+		if arrKey != "package" {
+			return reject(oath.StatusReviewRequired, oath.ReasonControlChangeUnapproved, fmt.Sprintf("unexpected Cargo.lock array table [[%s]] prohibited", arrKey)), nil
 		}
 	}
 
@@ -208,9 +233,10 @@ func EvaluateCargoVersionBump(
 		}
 
 		// Local workspace package: name, source, checksum, dependencies MUST be identical;
-		// version must either bump oldVer -> newVer OR remain unchanged if not a workspace-bumped crate.
+		// every local package matching oldVer (or listed as a local workspace dep) MUST bump to newVer (P1-17).
 		oVer := unquoteTOML(op["version"])
-		if err := verifyTableOnlyVersionChanged("Cargo.lock:"+name, op, np, oldVer, newVer, localCrateNames[name]); err != nil {
+		mustBump := localCrateNames[name] || oVer == oldVer
+		if err := verifyTableOnlyVersionChanged("Cargo.lock:"+name, op, np, oldVer, newVer, mustBump); err != nil {
 			return reject(oath.StatusReviewRequired, oath.ReasonControlChangeUnapproved, err.Error()), nil
 		}
 		if oVer == oldVer && nVer == newVer {
@@ -341,34 +367,52 @@ func parseTOML(src string) (*tomlDoc, error) {
 		tables: map[string]map[string]string{"": {}},
 		arrays: make(map[string][]map[string]string),
 	}
+	seenTables := make(map[string]bool)
 	curTable := ""
 	var curArray map[string]string
 	lines := strings.Split(src, "\n")
 	for i := 0; i < len(lines); i++ {
-		line := strings.TrimSpace(stripTOMLComment(lines[i]))
+		rawLine := lines[i]
+		// Reject TOML multiline string delimiters (""" / ''') fail-closed (P0-29).
+		if strings.Contains(rawLine, `"""`) || strings.Contains(rawLine, `'''`) {
+			return nil, fmt.Errorf("line %d: multiline TOML strings are not supported", i+1)
+		}
+		stripped, err := stripTOMLCommentStrict(rawLine)
+		if err != nil {
+			return nil, fmt.Errorf("line %d: %w", i+1, err)
+		}
+		line := strings.TrimSpace(stripped)
 		if line == "" {
 			continue
 		}
-		if strings.HasPrefix(line, "[[") && strings.HasSuffix(line, "]]") {
+		if strings.HasPrefix(line, "[[") {
+			if !strings.HasSuffix(line, "]]") {
+				return nil, fmt.Errorf("line %d: malformed array table header %q", i+1, line)
+			}
 			name := strings.TrimSpace(line[2 : len(line)-2])
-			if name == "" {
-				return nil, fmt.Errorf("line %d: empty array table name", i+1)
+			if err := validateTOMLTableName(name); err != nil {
+				return nil, fmt.Errorf("line %d: invalid array table header %q: %w", i+1, name, err)
 			}
 			curTable = ""
 			curArray = make(map[string]string)
 			doc.arrays[name] = append(doc.arrays[name], curArray)
 			continue
 		}
-		if strings.HasPrefix(line, "[") && strings.HasSuffix(line, "]") {
-			name := strings.TrimSpace(line[1 : len(line)-1])
-			if name == "" {
-				return nil, fmt.Errorf("line %d: empty table name", i+1)
+		if strings.HasPrefix(line, "[") {
+			if !strings.HasSuffix(line, "]") {
+				return nil, fmt.Errorf("line %d: malformed table header %q", i+1, line)
 			}
+			name := strings.TrimSpace(line[1 : len(line)-1])
+			if err := validateTOMLTableName(name); err != nil {
+				return nil, fmt.Errorf("line %d: invalid table header %q: %w", i+1, name, err)
+			}
+			if seenTables[name] {
+				return nil, fmt.Errorf("line %d: duplicate TOML table header [%s]", i+1, name)
+			}
+			seenTables[name] = true
 			curTable = name
 			curArray = nil
-			if doc.tables[curTable] == nil {
-				doc.tables[curTable] = make(map[string]string)
-			}
+			doc.tables[curTable] = make(map[string]string)
 			continue
 		}
 		eq := strings.IndexByte(line, '=')
@@ -377,23 +421,51 @@ func parseTOML(src string) (*tomlDoc, error) {
 		}
 		key := strings.TrimSpace(line[:eq])
 		val := strings.TrimSpace(line[eq+1:])
-		// Collect multi-line arrays ([ ... ]).
-		if strings.HasPrefix(val, "[") && !hasBalancedBrackets(val) {
-			var b strings.Builder
-			b.WriteString(val)
-			for i+1 < len(lines) {
-				i++
-				next := strings.TrimSpace(stripTOMLComment(lines[i]))
-				if next == "" {
-					continue
-				}
-				b.WriteByte(' ')
-				b.WriteString(next)
-				if hasBalancedBrackets(b.String()) {
-					break
-				}
+		if val == "" {
+			return nil, fmt.Errorf("line %d: missing value for key %q", i+1, key)
+		}
+		if curTable == "package" && key == "version.workspace" && (val == "true" || val == "false") {
+			// Explicitly allow Cargo workspace version inheritance flag inside [package].
+		} else if err := validateTOMLKey(key); err != nil {
+			return nil, fmt.Errorf("line %d: invalid TOML key %q: %w", i+1, key, err)
+		}
+		// Collect multi-line arrays ([ ... ]) and fail closed on unclosed brackets/strings.
+		if strings.HasPrefix(val, "[") {
+			depth, bErr := bracketDepthStrict(val)
+			if bErr != nil {
+				return nil, fmt.Errorf("line %d: %w", i+1, bErr)
 			}
-			val = b.String()
+			if depth > 0 {
+				var b strings.Builder
+				b.WriteString(val)
+				for depth > 0 {
+					if i+1 >= len(lines) {
+						return nil, fmt.Errorf("line %d: unclosed TOML array '[' for key %q", i+1, key)
+					}
+					i++
+					nextRaw := lines[i]
+					if strings.Contains(nextRaw, `"""`) || strings.Contains(nextRaw, `'''`) {
+						return nil, fmt.Errorf("line %d: multiline TOML strings are not supported", i+1)
+					}
+					nextStripped, err := stripTOMLCommentStrict(nextRaw)
+					if err != nil {
+						return nil, fmt.Errorf("line %d: %w", i+1, err)
+					}
+					next := strings.TrimSpace(nextStripped)
+					if next == "" {
+						continue
+					}
+					b.WriteByte(' ')
+					b.WriteString(next)
+					depth, bErr = bracketDepthStrict(b.String())
+					if bErr != nil {
+						return nil, fmt.Errorf("line %d: %w", i+1, bErr)
+					}
+				}
+				val = b.String()
+			}
+		} else if depth, bErr := bracketDepthStrict(val); bErr != nil || depth != 0 {
+			return nil, fmt.Errorf("line %d: unbalanced brackets in value for key %q", i+1, key)
 		}
 		val = normalizeTOMLValue(val)
 		target := curArray
@@ -408,37 +480,47 @@ func parseTOML(src string) (*tomlDoc, error) {
 	return doc, nil
 }
 
-func parseInlineTable(raw string) (map[string]string, error) {
-	s := strings.TrimSpace(raw)
-	if !strings.HasPrefix(s, "{") || !strings.HasSuffix(s, "}") {
-		return nil, fmt.Errorf("not an inline table")
+func validateTOMLTableName(name string) error {
+	if name == "" {
+		return fmt.Errorf("empty table name")
 	}
-	inner := strings.TrimSpace(s[1 : len(s)-1])
-	out := make(map[string]string)
-	if inner == "" {
-		return out, nil
+	if strings.ContainsAny(name, "[] \t\r\n\"'") {
+		return fmt.Errorf("disallowed characters or whitespace/quotes in table name")
 	}
-	parts := splitTopLevelComma(inner)
-	for _, part := range parts {
-		part = strings.TrimSpace(part)
-		if part == "" {
-			continue
+	parts := strings.Split(name, ".")
+	for _, p := range parts {
+		if p == "" {
+			return fmt.Errorf("empty segment in table name")
 		}
-		eq := strings.IndexByte(part, '=')
-		if eq <= 0 {
-			return nil, fmt.Errorf("invalid inline table entry %q", part)
+		for i := 0; i < len(p); i++ {
+			c := p[i]
+			ok := (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_' || c == '-'
+			if !ok {
+				return fmt.Errorf("invalid character %q in table name", c)
+			}
 		}
-		k := strings.TrimSpace(part[:eq])
-		v := normalizeTOMLValue(strings.TrimSpace(part[eq+1:]))
-		if _, dup := out[k]; dup {
-			return nil, fmt.Errorf("duplicate inline table key %q", k)
-		}
-		out[k] = v
 	}
-	return out, nil
+	return nil
 }
 
-func stripTOMLComment(line string) string {
+func validateTOMLKey(key string) error {
+	if key == "" {
+		return fmt.Errorf("empty key")
+	}
+	if strings.ContainsAny(key, ". \t\r\n\"'[]{}") {
+		return fmt.Errorf("dotted, quoted, or malformed key rejected")
+	}
+	for i := 0; i < len(key); i++ {
+		c := key[i]
+		ok := (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_' || c == '-'
+		if !ok {
+			return fmt.Errorf("invalid character %q in key", c)
+		}
+	}
+	return nil
+}
+
+func stripTOMLCommentStrict(line string) (string, error) {
 	inBasic, inLit := false, false
 	for i := 0; i < len(line); i++ {
 		c := line[i]
@@ -455,13 +537,16 @@ func stripTOMLComment(line string) string {
 			continue
 		}
 		if c == '#' && !inBasic && !inLit {
-			return line[:i]
+			return line[:i], nil
 		}
 	}
-	return line
+	if inBasic || inLit {
+		return "", fmt.Errorf("unclosed TOML string literal")
+	}
+	return line, nil
 }
 
-func hasBalancedBrackets(s string) bool {
+func bracketDepthStrict(s string) (int, error) {
 	depth := 0
 	inBasic, inLit := false, false
 	for i := 0; i < len(s); i++ {
@@ -485,9 +570,48 @@ func hasBalancedBrackets(s string) bool {
 			depth++
 		} else if c == ']' {
 			depth--
+			if depth < 0 {
+				return 0, fmt.Errorf("unbalanced closing bracket ']'")
+			}
 		}
 	}
-	return depth == 0
+	if inBasic || inLit {
+		return 0, fmt.Errorf("unclosed string literal inside value")
+	}
+	return depth, nil
+}
+
+func parseInlineTable(raw string) (map[string]string, error) {
+	s := strings.TrimSpace(raw)
+	if !strings.HasPrefix(s, "{") || !strings.HasSuffix(s, "}") {
+		return nil, fmt.Errorf("not an inline table")
+	}
+	inner := strings.TrimSpace(s[1 : len(s)-1])
+	out := make(map[string]string)
+	if inner == "" {
+		return out, nil
+	}
+	parts := splitTopLevelComma(inner)
+	for _, part := range parts {
+		part = strings.TrimSpace(part)
+		if part == "" {
+			continue
+		}
+		eq := strings.IndexByte(part, '=')
+		if eq <= 0 {
+			return nil, fmt.Errorf("invalid inline table entry %q", part)
+		}
+		k := strings.TrimSpace(part[:eq])
+		if err := validateTOMLKey(k); err != nil {
+			return nil, fmt.Errorf("invalid inline table key %q: %w", k, err)
+		}
+		v := normalizeTOMLValue(strings.TrimSpace(part[eq+1:]))
+		if _, dup := out[k]; dup {
+			return nil, fmt.Errorf("duplicate inline table key %q", k)
+		}
+		out[k] = v
+	}
+	return out, nil
 }
 
 func splitTopLevelComma(s string) []string {
@@ -578,11 +702,35 @@ func unquoteTOML(s string) string {
 }
 
 func isValidVersion(v string) bool {
-	if v == "" || strings.ContainsAny(v, " \t\r\n") {
+	return semverStrictRe.MatchString(v)
+}
+
+func arrayTablesEqual(a, b []map[string]string) bool {
+	if len(a) != len(b) {
 		return false
 	}
-	// Accept semver-like strings: digits, dots, optional -prerelease / +build.
-	return strings.Contains(v, ".")
+	for i := range a {
+		if !mapsEqual(a[i], b[i]) {
+			return false
+		}
+	}
+	return true
+}
+
+func unionArrayKeys(a, b map[string][]map[string]string) []string {
+	seen := make(map[string]bool, len(a)+len(b))
+	for k := range a {
+		seen[k] = true
+	}
+	for k := range b {
+		seen[k] = true
+	}
+	out := make([]string, 0, len(seen))
+	for k := range seen {
+		out = append(out, k)
+	}
+	sort.Strings(out)
+	return out
 }
 
 func mapsEqual(a, b map[string]string) bool {

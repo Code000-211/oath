@@ -175,10 +175,26 @@ func (s *SampleStore) LockPlanBeforeLaunch(plan SamplePlan) (*SamplePlan, error)
 	}
 
 	s.mu.RLock()
-	existing, exists := s.plans[plan.PlanID]
+	var existing SamplePlan
+	var exists bool
 	var prevGenPlans []SamplePlan
-	for _, p := range s.plans {
-		if p.GeneratorID == plan.GeneratorID && p.PlanID != plan.PlanID {
+	for k, p := range s.plans {
+		trimPID := strings.TrimSpace(p.PlanID)
+		trimKey := strings.TrimSpace(k)
+		if trimPID == plan.PlanID || trimKey == plan.PlanID {
+			if p.PlanID != plan.PlanID || k != plan.PlanID {
+				s.mu.RUnlock()
+				return nil, oath.NewGateError(oath.StatusPolicyViolation, oath.ReasonPolicyViolation, fmt.Sprintf("whitespace-variant plan_id collision between %q and %q", k, plan.PlanID), false, nil)
+			}
+			existing = p
+			exists = true
+			continue
+		}
+		if strings.TrimSpace(p.GeneratorID) == plan.GeneratorID {
+			if p.GeneratorID != plan.GeneratorID {
+				s.mu.RUnlock()
+				return nil, oath.NewGateError(oath.StatusPolicyViolation, oath.ReasonPolicyViolation, fmt.Sprintf("whitespace-variant generator_id collision between %q and %q", p.GeneratorID, plan.GeneratorID), false, nil)
+			}
 			prevGenPlans = append(prevGenPlans, p)
 		}
 	}
@@ -208,6 +224,15 @@ func (s *SampleStore) LockPlanBeforeLaunch(plan SamplePlan) (*SamplePlan, error)
 		}
 		if plan.Domain != prev.Domain {
 			return nil, oath.NewGateError(oath.StatusPolicyViolation, oath.ReasonAssuranceDowngrade, fmt.Sprintf("generator %q domain changed from %q to %q", plan.GeneratorID, prev.Domain, plan.Domain), false, nil)
+		}
+		if plan.Distribution != prev.Distribution {
+			return nil, oath.NewGateError(oath.StatusPolicyViolation, oath.ReasonAssuranceDowngrade, fmt.Sprintf("generator %q distribution changed from %q to %q", plan.GeneratorID, prev.Distribution, plan.Distribution), false, nil)
+		}
+		if plan.DrawRule != prev.DrawRule {
+			return nil, oath.NewGateError(oath.StatusPolicyViolation, oath.ReasonAssuranceDowngrade, fmt.Sprintf("generator %q draw_rule changed from %q to %q", plan.GeneratorID, prev.DrawRule, plan.DrawRule), false, nil)
+		}
+		if strings.ToLower(plan.SeedPolicy) != strings.ToLower(strings.TrimSpace(prev.SeedPolicy)) {
+			return nil, oath.NewGateError(oath.StatusPolicyViolation, oath.ReasonAssuranceDowngrade, fmt.Sprintf("generator %q seed_policy changed from %q to %q", plan.GeneratorID, prev.SeedPolicy, plan.SeedPolicy), false, nil)
 		}
 	}
 
@@ -243,10 +268,16 @@ func (s *SampleStore) LockPlanBeforeLaunch(plan SamplePlan) (*SamplePlan, error)
 // Persistent failure invariant (R09): a new seed, timestamp, or different shard
 // split NEVER erases an unresolved failure for the same (generator_id, effective_inputs_digest).
 func (s *SampleStore) RecordRun(planID string, run SampleRun) (*RunOutcome, error) {
-	if strings.TrimSpace(planID) == "" {
+	planID = strings.TrimSpace(planID)
+	run.RunID = strings.TrimSpace(run.RunID)
+	run.PlanID = strings.TrimSpace(run.PlanID)
+	run.ShardID = strings.TrimSpace(run.ShardID)
+	run.Seed = strings.TrimSpace(run.Seed)
+	run.EffectiveInputsDigest = strings.TrimSpace(run.EffectiveInputsDigest)
+	if planID == "" {
 		return nil, oath.NewGateError(oath.StatusPolicyViolation, oath.ReasonInvalidSignatureOrSchema, "plan_id is required", false, nil)
 	}
-	if strings.TrimSpace(run.RunID) == "" {
+	if run.RunID == "" {
 		return nil, oath.NewGateError(oath.StatusPolicyViolation, oath.ReasonInvalidSignatureOrSchema, "run_id is required", false, nil)
 	}
 	if run.PlanID != "" && run.PlanID != planID {
@@ -284,6 +315,14 @@ func (s *SampleStore) RecordRun(planID string, run SampleRun) (*RunOutcome, erro
 
 	if !exists {
 		return nil, oath.NewGateError(oath.StatusPolicyViolation, oath.ReasonPolicyViolation, fmt.Sprintf("sample plan %q was not locked before launch", planID), false, nil)
+	}
+	for _, existingRun := range nextRuns {
+		if strings.TrimSpace(existingRun.RunID) == run.RunID {
+			return nil, oath.NewGateError(oath.StatusPolicyViolation, oath.ReasonPolicyViolation, fmt.Sprintf("duplicate run_id %q", run.RunID), false, nil)
+		}
+	}
+	if run.ExecutedAt.Before(plan.LockedAt) {
+		return nil, oath.NewGateError(oath.StatusPolicyViolation, oath.ReasonPolicyViolation, fmt.Sprintf("run %q executed_at (%s) precedes plan %q locked_at (%s)", run.RunID, run.ExecutedAt.UTC().Format(time.RFC3339Nano), plan.PlanID, plan.LockedAt.UTC().Format(time.RFC3339Nano)), false, nil)
 	}
 
 	effDigest := run.EffectiveInputsDigest
@@ -387,13 +426,24 @@ func (s *SampleStore) RecordRun(planID string, run SampleRun) (*RunOutcome, erro
 }
 
 // FailuresFor returns a defensive copy of all retained FailureRecords matching
-// generatorID and effectiveInputsDigest.
+// generatorID and effectiveInputsDigest. When backed by a file, it reloads under
+// a shared lock to observe failures persisted by other processes.
 func (s *SampleStore) FailuresFor(generatorID, effectiveInputsDigest string) []FailureRecord {
+	generatorID = strings.TrimSpace(generatorID)
+	effectiveInputsDigest = strings.TrimSpace(effectiveInputsDigest)
+	if s.path != "" {
+		s.writeMu.Lock()
+		if unlock, err := lockFileShared(s.path + ".lock"); err == nil {
+			_ = s.loadFromDisk()
+			unlock()
+		}
+		s.writeMu.Unlock()
+	}
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 	var out []FailureRecord
 	for _, f := range s.failures {
-		if f.GeneratorID == generatorID && f.EffectiveInputsDigest == effectiveInputsDigest {
+		if strings.TrimSpace(f.GeneratorID) == generatorID && strings.TrimSpace(f.EffectiveInputsDigest) == effectiveInputsDigest {
 			out = append(out, cloneFailure(f))
 		}
 	}
@@ -429,12 +479,23 @@ func CheckReclassification(enumeratedIDs []string, sampledIDs []string) error {
 }
 
 func validateSamplePlan(plan *SamplePlan) error {
+	plan.SchemaVersion = strings.TrimSpace(plan.SchemaVersion)
 	if plan.SchemaVersion == "" {
 		plan.SchemaVersion = SchemaVersionSamplePlan
 	}
 	if plan.SchemaVersion != SchemaVersionSamplePlan {
 		return oath.NewGateError(oath.StatusPolicyViolation, oath.ReasonInvalidSignatureOrSchema, fmt.Sprintf("invalid sample plan schema_version %q", plan.SchemaVersion), false, nil)
 	}
+	plan.PlanID = strings.TrimSpace(plan.PlanID)
+	plan.GeneratorID = strings.TrimSpace(plan.GeneratorID)
+	plan.GeneratorVersion = strings.TrimSpace(plan.GeneratorVersion)
+	plan.Distribution = strings.TrimSpace(plan.Distribution)
+	plan.Domain = strings.TrimSpace(plan.Domain)
+	plan.SeedPolicy = strings.ToLower(strings.TrimSpace(plan.SeedPolicy))
+	plan.LockedSeed = strings.TrimSpace(plan.LockedSeed)
+	plan.DrawRule = strings.TrimSpace(plan.DrawRule)
+	plan.EffectiveInputsDigest = strings.TrimSpace(plan.EffectiveInputsDigest)
+
 	required := []struct{ name, val string }{
 		{"plan_id", plan.PlanID},
 		{"generator_id", plan.GeneratorID},
@@ -446,11 +507,11 @@ func validateSamplePlan(plan *SamplePlan) error {
 		{"draw_rule", plan.DrawRule},
 	}
 	for _, f := range required {
-		if strings.TrimSpace(f.val) == "" {
+		if f.val == "" {
 			return oath.NewGateError(oath.StatusPolicyViolation, oath.ReasonInvalidSignatureOrSchema, fmt.Sprintf("sample plan missing required field %q", f.name), false, nil)
 		}
 	}
-	if !AllowedSeedPolicies[strings.ToLower(strings.TrimSpace(plan.SeedPolicy))] {
+	if !AllowedSeedPolicies[plan.SeedPolicy] {
 		return oath.NewGateError(oath.StatusPolicyViolation, oath.ReasonPolicyViolation, fmt.Sprintf("invalid seed_policy %q", plan.SeedPolicy), false, nil)
 	}
 	if plan.MinSamples == 0 {
@@ -493,7 +554,7 @@ func (s *SampleStore) loadFromDisk() error {
 	if err := receipt.DecodeStrictJSON(data, &ps); err != nil {
 		return fmt.Errorf("decode sample store %q: %w", s.path, err)
 	}
-	if ps.SchemaVersion != "" && ps.SchemaVersion != SchemaVersionSampleStore {
+	if ps.SchemaVersion != SchemaVersionSampleStore {
 		return fmt.Errorf("unsupported sample store schema_version %q", ps.SchemaVersion)
 	}
 	plans := make(map[string]SamplePlan, len(ps.Plans))
@@ -543,44 +604,69 @@ func persistSampleStore(path string, plans map[string]SamplePlan, runs []SampleR
 }
 
 func rejectSymlink(path string) error {
-	info, err := os.Lstat(path)
-	if err == nil {
-		if info.Mode()&os.ModeSymlink != 0 {
-			return oath.NewGateError(oath.StatusPolicyViolation, oath.ReasonEscapingSymlinkOrCollision, fmt.Sprintf("refusing symlinked path %q", path), false, nil)
-		}
-		resolved, err := filepath.EvalSymlinks(path)
-		if err != nil {
-			return err
-		}
-		absPath, err := filepath.Abs(path)
-		if err != nil {
-			return err
-		}
-		parentResolved, err := filepath.EvalSymlinks(filepath.Dir(absPath))
-		if err == nil {
-			expected := filepath.Join(parentResolved, filepath.Base(absPath))
-			if resolved != expected {
-				return oath.NewGateError(oath.StatusPolicyViolation, oath.ReasonEscapingSymlinkOrCollision, fmt.Sprintf("path %q resolves unexpectedly to %q", path, resolved), false, nil)
-			}
-		}
-	} else if !errors.Is(err, os.ErrNotExist) {
+	absPath, err := filepath.Abs(path)
+	if err != nil {
 		return err
+	}
+	absPath = filepath.Clean(absPath)
+
+	// Walk upward checking every existing component for symlinks, including
+	// parent directories when the leaf file does not exist yet (P1-11).
+	cur := absPath
+	var deepestExisting string
+	for {
+		info, lerr := os.Lstat(cur)
+		if lerr == nil {
+			if info.Mode()&os.ModeSymlink != 0 {
+				return oath.NewGateError(oath.StatusPolicyViolation, oath.ReasonEscapingSymlinkOrCollision, fmt.Sprintf("refusing symlinked path %q", cur), false, nil)
+			}
+			if deepestExisting == "" {
+				deepestExisting = cur
+			}
+		} else if !errors.Is(lerr, os.ErrNotExist) {
+			return lerr
+		}
+		parent := filepath.Dir(cur)
+		if parent == cur {
+			break
+		}
+		cur = parent
+	}
+	if deepestExisting != "" {
+		resolved, err := filepath.EvalSymlinks(deepestExisting)
+		if err != nil {
+			return err
+		}
+		if filepath.Clean(resolved) != filepath.Clean(deepestExisting) {
+			return oath.NewGateError(oath.StatusPolicyViolation, oath.ReasonEscapingSymlinkOrCollision, fmt.Sprintf("path %q resolves unexpectedly via symlink to %q", deepestExisting, resolved), false, nil)
+		}
 	}
 	return nil
 }
 
 func lockFileExclusive(lockPath string) (func(), error) {
+	return lockFileMode(lockPath, syscall.LOCK_EX)
+}
+
+func lockFileShared(lockPath string) (func(), error) {
+	return lockFileMode(lockPath, syscall.LOCK_SH)
+}
+
+func lockFileMode(lockPath string, mode int) (func(), error) {
 	if err := rejectSymlink(lockPath); err != nil {
 		return nil, err
 	}
 	if err := os.MkdirAll(filepath.Dir(lockPath), 0o755); err != nil {
 		return nil, err
 	}
-	f, err := os.OpenFile(lockPath, os.O_CREATE|os.O_RDWR, 0o600)
+	f, err := os.OpenFile(lockPath, os.O_CREATE|os.O_RDWR|syscall.O_NOFOLLOW, 0o600)
 	if err != nil {
+		if errors.Is(err, syscall.ELOOP) {
+			return nil, oath.NewGateError(oath.StatusPolicyViolation, oath.ReasonEscapingSymlinkOrCollision, fmt.Sprintf("refusing symlinked lock file %q", lockPath), false, err)
+		}
 		return nil, err
 	}
-	if err := syscall.Flock(int(f.Fd()), syscall.LOCK_EX); err != nil {
+	if err := syscall.Flock(int(f.Fd()), mode); err != nil {
 		_ = f.Close()
 		return nil, err
 	}

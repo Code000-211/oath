@@ -290,7 +290,25 @@ func (m *CheckpointManager) Capture(ctx context.Context, workspace, baseOID stri
 		stagedEntry, inStaged := stagedMap[rel]
 
 		// Handle genuine staged-only edits (index differs from base while working
-		// tree still matches base bytes/mode).
+		// tree still matches base bytes/mode) AND staged-only new files removed
+		// from the working tree.
+		if opts.IncludeStaged && !inBase && inStaged && !fp.exists {
+			stagedDigest, err := m.blobSHA256(ctx, stagedEntry.oid)
+			if err != nil {
+				return nil, err
+			}
+			kind := modeToKind(stagedEntry.mode)
+			fmt.Fprintf(&indexInfo, "%s blob %s\t%s\x00", stagedEntry.mode, stagedEntry.oid, rel)
+			entries = append(entries, EntryRecord{
+				Path:          rel,
+				Kind:          kind,
+				GitMode:       stagedEntry.mode,
+				BlobOID:       stagedEntry.oid,
+				ContentSHA256: stagedDigest,
+				StagedOnly:    true,
+			})
+			continue
+		}
 		if opts.IncludeStaged && inBase && fp.exists {
 			wtMatchesBase := m.workingTreeMatchesBase(ctx, fp, baseEntry)
 			if wtMatchesBase {
@@ -476,7 +494,10 @@ func (m *CheckpointManager) Capture(ctx context.Context, workspace, baseOID stri
 	commitOID := strings.TrimSpace(string(commitOut))
 	refName := AttemptRefPrefix + workspace + "/" + commitOID
 
-	if err := m.git.ConditionalUpdateRef(ctx, refName, commitOID, ""); err != nil {
+	// Make checkpoint ref pinning idempotent when the ref already equals commitOID.
+	if curOID, revErr := m.git.RevParse(ctx, refName); revErr == nil && curOID == commitOID {
+		// Already pinned to this exact immutable commit OID.
+	} else if err := m.git.ConditionalUpdateRef(ctx, refName, commitOID, ""); err != nil {
 		return nil, fmt.Errorf("attempt: pin ref %s: %w", refName, err)
 	}
 
@@ -576,6 +597,72 @@ func (m *CheckpointManager) readCheckpointCommit(ctx context.Context, refName, c
 	}
 	if rec.SchemaVersion != SchemaVersionAttempt {
 		return nil, fmt.Errorf("attempt: commit %s unsupported schema %q", commitOID, rec.SchemaVersion)
+	}
+	if err := validateWorkspaceName(rec.Workspace); err != nil {
+		return nil, fmt.Errorf("attempt: commit %s invalid workspace: %w", commitOID, err)
+	}
+	expectedRef := AttemptRefPrefix + rec.Workspace + "/" + commitOID
+	if refName != expectedRef {
+		return nil, oath.NewGateError(
+			oath.StatusPolicyViolation,
+			oath.ReasonAuthoritativeConflict,
+			fmt.Sprintf("attempt: commit %s workspace %q does not match ref %q", commitOID, rec.Workspace, refName),
+			false,
+			nil,
+		)
+	}
+	if rec.MetadataDigest == "" {
+		return nil, oath.NewGateError(
+			oath.StatusPolicyViolation,
+			oath.ReasonInvalidSignatureOrSchema,
+			fmt.Sprintf("attempt: commit %s missing metadata_digest", commitOID),
+			false,
+			nil,
+		)
+	}
+	checkCopy := rec
+	checkCopy.CommitOID = ""
+	checkCopy.RefName = ""
+	checkCopy.MetadataDigest = ""
+	checkCopy.IndexContended = false
+	computedDigest, err := receipt.SHA256Canonical(&checkCopy)
+	if err != nil {
+		return nil, fmt.Errorf("attempt: compute metadata_digest for %s: %w", commitOID, err)
+	}
+	if computedDigest != rec.MetadataDigest {
+		return nil, oath.NewGateError(
+			oath.StatusPolicyViolation,
+			oath.ReasonAuthoritativeConflict,
+			fmt.Sprintf("attempt: commit %s metadata_digest mismatch: got %s want %s", commitOID, rec.MetadataDigest, computedDigest),
+			false,
+			nil,
+		)
+	}
+	actualTree, err := m.git.CommitTree(ctx, commitOID)
+	if err != nil {
+		return nil, fmt.Errorf("attempt: verify commit tree for %s: %w", commitOID, err)
+	}
+	if actualTree != rec.TreeOID {
+		return nil, oath.NewGateError(
+			oath.StatusPolicyViolation,
+			oath.ReasonAuthoritativeConflict,
+			fmt.Sprintf("attempt: commit %s tree mismatch: git=%s metadata=%s", commitOID, actualTree, rec.TreeOID),
+			false,
+			nil,
+		)
+	}
+	parents, err := m.git.CommitParents(ctx, commitOID)
+	if err != nil {
+		return nil, fmt.Errorf("attempt: verify commit parents for %s: %w", commitOID, err)
+	}
+	if len(parents) != 1 || parents[0] != rec.BaseOID {
+		return nil, oath.NewGateError(
+			oath.StatusPolicyViolation,
+			oath.ReasonAuthoritativeConflict,
+			fmt.Sprintf("attempt: commit %s parent mismatch: git=%v metadata=%s", commitOID, parents, rec.BaseOID),
+			false,
+			nil,
+		)
 	}
 	rec.CommitOID = commitOID
 	rec.RefName = refName
@@ -685,7 +772,16 @@ func (m *CheckpointManager) walkWorkingTree() ([]string, error) {
 			return err
 		}
 		rel = filepath.ToSlash(rel)
-		if rel == ".git" || strings.HasPrefix(rel, ".git/") {
+		skipGit := d.Name() == ".git"
+		if !skipGit {
+			for _, seg := range strings.Split(rel, "/") {
+				if seg == ".git" {
+					skipGit = true
+					break
+				}
+			}
+		}
+		if skipGit {
 			if d.IsDir() {
 				return filepath.SkipDir
 			}
@@ -825,18 +921,28 @@ func (m *CheckpointManager) runGit(ctx context.Context, indexFile string, stdin 
 }
 
 func validateWorkspaceName(ws string) error {
-	if ws == "" || len(ws) > maxWorkspaceLen {
-		return fmt.Errorf("attempt: invalid workspace name %q", ws)
+	invalid := func(msg string) error {
+		return oath.NewGateError(oath.StatusPolicyViolation, oath.ReasonInvalidSignatureOrSchema, msg, false, nil)
 	}
-	if strings.Contains(ws, "..") || strings.HasPrefix(ws, ".") || strings.HasPrefix(ws, "-") {
-		return fmt.Errorf("attempt: invalid workspace name %q", ws)
+	if ws == "" || len(ws) > maxWorkspaceLen {
+		return invalid(fmt.Sprintf("attempt: invalid workspace name %q", ws))
+	}
+	if strings.Contains(ws, "..") || strings.HasPrefix(ws, ".") || strings.HasPrefix(ws, "-") || strings.HasSuffix(ws, ".") {
+		return invalid(fmt.Sprintf("attempt: invalid workspace name %q", ws))
+	}
+	if strings.HasSuffix(strings.ToLower(ws), ".lock") {
+		return invalid(fmt.Sprintf("attempt: workspace name %q must not end with .lock", ws))
 	}
 	for i := 0; i < len(ws); i++ {
 		ch := ws[i]
 		ok := (ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') || (ch >= '0' && ch <= '9') || ch == '-' || ch == '_' || ch == '.'
 		if !ok {
-			return fmt.Errorf("attempt: illegal character in workspace name %q", ws)
+			return invalid(fmt.Sprintf("attempt: illegal character in workspace name %q", ws))
 		}
+	}
+	sampleRef := AttemptRefPrefix + ws + "/" + strings.Repeat("a", 40)
+	if !gitplumb.IsValidGitRefName(sampleRef) {
+		return invalid(fmt.Sprintf("attempt: workspace name %q produces invalid git ref %q", ws, sampleRef))
 	}
 	return nil
 }

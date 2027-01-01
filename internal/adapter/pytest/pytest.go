@@ -15,6 +15,7 @@ import (
 	"fmt"
 	"io"
 	"math"
+	"path"
 	"path/filepath"
 	"sort"
 	"strconv"
@@ -22,6 +23,7 @@ import (
 	"unicode"
 
 	"github.com/Code000-211/oath/internal/receipt"
+	"github.com/Code000-211/oath/internal/runner"
 	"github.com/Code000-211/oath/pkg/oath"
 )
 
@@ -38,6 +40,9 @@ var independentBlockedEnvVars = map[string]bool{
 	"PYTHONSTARTUP":  true,
 	"PYTHONPATH":     true,
 	"PYTHONOPTIMIZE": true,
+	"PYTHONUSERBASE": true,
+	"PYTHONHOME":     true,
+	"VIRTUAL_ENV":    true,
 }
 
 var projectBlockedEnvVars = map[string]bool{
@@ -49,6 +54,36 @@ var prohibitedCandidateShims = map[string]bool{
 	"conftest.py":      true,
 	"sitecustomize.py": true,
 	"usercustomize.py": true,
+}
+
+var autoDiscoveredConfigFiles = map[string]bool{
+	"pytest.ini":     true,
+	".pytest.ini":    true,
+	"pyproject.toml": true,
+	"setup.cfg":      true,
+	"tox.ini":        true,
+}
+
+var allowedIndependentSingleFlags = map[string]bool{
+	"-v":               true,
+	"--verbose":        true,
+	"-q":               true,
+	"--quiet":          true,
+	"-s":               true,
+	"--no-header":      true,
+	"--no-summary":     true,
+	"--strict-markers": true,
+	"--strict-config":  true,
+	"--json-report":    true,
+	"--capture=no":     true,
+	"--capture=sys":    true,
+	"--capture=fd":     true,
+	"--tb=short":       true,
+	"--tb=long":        true,
+	"--tb=line":        true,
+	"--tb=no":          true,
+	"--tb=native":      true,
+	"--tb=auto":        true,
 }
 
 // PytestConfig configures invocation validation for project-fixture vs independent acceptance runs.
@@ -127,10 +162,22 @@ func ValidateInvocation(args []string, cfg PytestConfig) error {
 	}
 
 	// Audit environment variables.
+	sawDisablePluginAutoload := false
+	seenEnvUpper := make(map[string]string, len(cfg.Env))
 	for k, v := range cfg.Env {
 		upper := strings.ToUpper(k)
+		if prev, dup := seenEnvUpper[upper]; dup {
+			return oath.NewGateError(
+				oath.StatusPolicyViolation,
+				oath.ReasonPolicyViolation,
+				fmt.Sprintf("case-colliding environment variables %q and %q", prev, k),
+				false,
+				nil,
+			)
+		}
+		seenEnvUpper[upper] = k
 		if cfg.IndependentAcceptance {
-			if independentBlockedEnvVars[upper] {
+			if independentBlockedEnvVars[upper] || runner.IsBlockedEnvVar(k) {
 				return oath.NewGateError(
 					oath.StatusPolicyViolation,
 					oath.ReasonProhibitedControlMutation,
@@ -139,14 +186,17 @@ func ValidateInvocation(args []string, cfg PytestConfig) error {
 					nil,
 				)
 			}
-			if upper == "PYTEST_DISABLE_PLUGIN_AUTOLOAD" && strings.TrimSpace(v) != "1" {
-				return oath.NewGateError(
-					oath.StatusPolicyViolation,
-					oath.ReasonProhibitedControlMutation,
-					fmt.Sprintf("PYTEST_DISABLE_PLUGIN_AUTOLOAD=%q forbidden; must be \"1\"", v),
-					false,
-					nil,
-				)
+			if upper == "PYTEST_DISABLE_PLUGIN_AUTOLOAD" {
+				if strings.TrimSpace(v) != "1" {
+					return oath.NewGateError(
+						oath.StatusPolicyViolation,
+						oath.ReasonProhibitedControlMutation,
+						fmt.Sprintf("PYTEST_DISABLE_PLUGIN_AUTOLOAD=%q forbidden; must be \"1\"", v),
+						false,
+						nil,
+					)
+				}
+				sawDisablePluginAutoload = true
 			}
 		} else {
 			if projectBlockedEnvVars[upper] {
@@ -174,11 +224,22 @@ func ValidateInvocation(args []string, cfg PytestConfig) error {
 			}
 		}
 	}
+	if cfg.IndependentAcceptance && !sawDisablePluginAutoload {
+		return oath.NewGateError(
+			oath.StatusPolicyViolation,
+			oath.ReasonProhibitedControlMutation,
+			`independent acceptance pytest invocation requires env PYTEST_DISABLE_PLUGIN_AUTOLOAD="1"`,
+			false,
+			nil,
+		)
+	}
 
-	// Reject candidate-supplied auto-discovered shims for independent acceptance runs.
+	// Reject candidate-supplied auto-discovered shims for independent acceptance runs (normalizing \ to /).
+	var autoDiscoveredConfigs []string
 	if cfg.IndependentAcceptance {
 		for _, f := range cfg.CandidateFiles {
-			base := strings.ToLower(filepath.Base(f))
+			norm := strings.ReplaceAll(f, "\\", "/")
+			base := strings.ToLower(path.Base(norm))
 			if prohibitedCandidateShims[base] || strings.HasSuffix(base, ".pth") {
 				return oath.NewGateError(
 					oath.StatusPolicyViolation,
@@ -187,6 +248,9 @@ func ValidateInvocation(args []string, cfg PytestConfig) error {
 					false,
 					nil,
 				)
+			}
+			if autoDiscoveredConfigFiles[base] {
+				autoDiscoveredConfigs = append(autoDiscoveredConfigs, f)
 			}
 		}
 	}
@@ -304,6 +368,25 @@ func ValidateInvocation(args []string, cfg PytestConfig) error {
 					return oath.NewGateError(oath.StatusPolicyViolation, oath.ReasonProhibitedControlMutation, fmt.Sprintf("--rootdir %q outside protected import paths", val), false, nil)
 				}
 			}
+
+		case cfg.IndependentAcceptance && strings.HasPrefix(arg, "-"):
+			if allowedIndependentSingleFlags[arg] || strings.HasPrefix(arg, "--json-report-file=") {
+				continue
+			}
+			if arg == "--json-report-file" {
+				if i+1 >= len(args) {
+					return oath.NewGateError(oath.StatusPolicyViolation, oath.ReasonInvalidSignatureOrSchema, "missing value for --json-report-file", false, nil)
+				}
+				i++
+				continue
+			}
+			return oath.NewGateError(
+				oath.StatusPolicyViolation,
+				oath.ReasonProhibitedControlMutation,
+				fmt.Sprintf("disallowed or combined pytest flag %q in independent acceptance run", arg),
+				false,
+				nil,
+			)
 		}
 	}
 
@@ -335,6 +418,15 @@ func ValidateInvocation(args []string, cfg PytestConfig) error {
 				nil,
 			)
 		}
+		if !sawProtectedConfig && len(autoDiscoveredConfigs) > 0 {
+			return oath.NewGateError(
+				oath.StatusPolicyViolation,
+				oath.ReasonProhibitedControlMutation,
+				fmt.Sprintf("candidate auto-discovered config file %q forbidden when -c/--config-file is omitted in independent acceptance run", autoDiscoveredConfigs[0]),
+				false,
+				nil,
+			)
+		}
 	}
 	return nil
 }
@@ -362,6 +454,16 @@ func inspectOverrideIni(kv string, independent bool) (isEmptyAddopts bool, err e
 				nil,
 			)
 		}
+		return false, nil
+	}
+	if independent {
+		return false, oath.NewGateError(
+			oath.StatusPolicyViolation,
+			oath.ReasonProhibitedControlMutation,
+			fmt.Sprintf("disallowed -o/--override-ini key %q in independent acceptance run; only addopts=\"\" is allowed", key),
+			false,
+			nil,
+		)
 	}
 	return false, nil
 }
@@ -590,6 +692,17 @@ func finalizeReport(res *ParseResult, report *pytestReport, opts ParseOptions) e
 
 	res.ZeroCaseSuite = len(report.Tests) == 0
 
+	// Check non-zero exit code conflict (P1-08).
+	if report.ExitCode != nil && *report.ExitCode != 0 && cntFail == 0 && cntError == 0 && cntXPass == 0 {
+		return oath.NewGateError(
+			oath.StatusFailed,
+			oath.ReasonIncompleteExecution,
+			fmt.Sprintf("pytest report exited with non-zero exitcode=%d while no tests reported failure/error", *report.ExitCode),
+			false,
+			nil,
+		)
+	}
+
 	// Check summary consistency if summary was provided.
 	if report.Summary != nil {
 		s := report.Summary
@@ -599,6 +712,9 @@ func finalizeReport(res *ParseResult, report *pytestReport, opts ParseOptions) e
 		if s.Collected > 0 && len(report.Tests) == 0 {
 			res.ZeroCaseSuite = true
 			return oath.NewGateError(oath.StatusPolicyViolation, oath.ReasonZeroTestSuite, fmt.Sprintf("pytest summary.collected=%d but tests[] is empty", s.Collected), false, nil)
+		}
+		if s.Collected > 0 && s.Collected != len(report.Tests) {
+			return oath.NewGateError(oath.StatusPolicyViolation, oath.ReasonIncompleteExecution, fmt.Sprintf("pytest summary.collected=%d does not match len(tests)=%d", s.Collected, len(report.Tests)), false, nil)
 		}
 		if s.Failed > cntFail {
 			return oath.NewGateError(oath.StatusPolicyViolation, oath.ReasonInvalidSignatureOrSchema, fmt.Sprintf("pytest summary.failed=%d inconsistent with tests[]", s.Failed), false, nil)
@@ -811,6 +927,10 @@ func classifyPytestTest(tc pytestTest) (status oath.CaseOutcomeStatus, isErr boo
 		return oath.CaseSkip, false, diagBuf.String(), durationSec
 	}
 	if phaseIncomplete {
+		return oath.CaseIncomplete, false, diagBuf.String(), durationSec
+	}
+	if tc.Setup != nil && tc.Call == nil && topOutcome == "passed" {
+		appendBounded(&diagBuf, "setup passed without call phase", maxDiagnosticBytes)
 		return oath.CaseIncomplete, false, diagBuf.String(), durationSec
 	}
 	if topOutcome == "passed" {

@@ -305,3 +305,137 @@ func TestNestedTestSuitesPreserveAllCases(t *testing.T) {
 	_ = caseByID(t, res, "inner/i/nested")
 	_ = caseByID(t, res, "outer/o/after")
 }
+
+// Regression tests for P0-12, P1-06, P2-02.
+func TestRejectDuplicateXMLAttributes(t *testing.T) {
+	cases := []struct {
+		name string
+		xml  string
+	}{
+		{
+			name: "ctest_status_overwrite",
+			xml:  `<testsuite name="s" tests="1"><testcase name="t1" status="disabled" status="run"/></testsuite>`,
+		},
+		{
+			name: "gtest_status_result_overwrite",
+			xml:  `<testsuite name="s" tests="1"><testcase name="t1" status="notrun" result="suppressed" status="run" result="completed"/></testsuite>`,
+		},
+		{
+			name: "duplicate_testcase_name",
+			xml:  `<testsuite name="s" tests="1"><testcase name="a" name="b"/></testsuite>`,
+		},
+		{
+			name: "duplicate_testsuite_tests",
+			xml:  `<testsuite name="s" tests="1" tests="0"><testcase name="t1"/></testsuite>`,
+		},
+		{
+			name: "duplicate_testsuite_failures",
+			xml:  `<testsuite name="s" tests="1" failures="1" failures="0"><testcase name="t1"/></testsuite>`,
+		},
+		{
+			name: "duplicate_testsuites_tests",
+			xml:  `<testsuites tests="1" tests="0"><testsuite name="s" tests="1"><testcase name="t1"/></testsuite></testsuites>`,
+		},
+		{
+			name: "duplicate_child_failure_attr",
+			xml:  `<testsuite name="s" tests="1"><testcase name="t1"><failure message="m1" message="m2"/></testcase></testsuite>`,
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			res, err := ParseXML(strings.NewReader(tc.xml), ParseOptions{Dialect: DialectCTest})
+			if err == nil || res.StreamValid {
+				t.Fatalf("%s: expected duplicate attribute rejection, got valid=%v err=%v", tc.name, res.StreamValid, err)
+			}
+			var ge *oath.GateError
+			if !errors.As(err, &ge) || ge.Status != oath.StatusPolicyViolation {
+				t.Fatalf("%s: expected StatusPolicyViolation, got %v", tc.name, err)
+			}
+		})
+	}
+}
+
+func TestSuppressedAcrossAllDialectsAndCounterReconciliation(t *testing.T) {
+	supXML := `<testsuite name="s" tests="1"><testcase classname="c" name="t1" status="notrun" result="suppressed"/></testsuite>`
+	for _, dialect := range []Dialect{DialectStandardV1, DialectCTest, DialectGTest} {
+		res, err := ParseXML(strings.NewReader(supXML), ParseOptions{Dialect: dialect})
+		if err != nil {
+			t.Fatalf("dialect %s: unexpected error: %v", dialect, err)
+		}
+		got := caseByID(t, res, "s/c/t1")
+		if got.Status == oath.CasePass {
+			t.Fatalf("dialect %s: result=suppressed must NEVER pass, got %+v", dialect, got)
+		}
+		if len(res.SuppressedCases) != 1 {
+			t.Fatalf("dialect %s: expected SuppressedCases populated, got %v", dialect, res.SuppressedCases)
+		}
+	}
+
+	// Partially stripped failures (declares failures=2, only 1 failing testcase).
+	partialFail := `<testsuite name="s" tests="2" failures="2" errors="0">
+		<testcase classname="c" name="ok"/>
+		<testcase classname="c" name="f1"><failure>boom</failure></testcase>
+	</testsuite>`
+	if res, err := ParseXML(strings.NewReader(partialFail), ParseOptions{Dialect: DialectStandardV1}); err == nil || res.StreamValid {
+		t.Fatalf("expected partial stripped failure mismatch rejection, got valid=%v err=%v", res.StreamValid, err)
+	}
+
+	// Suite disabled/skipped counter mismatches.
+	badDisabled := `<testsuite name="s" tests="1" disabled="1"><testcase classname="c" name="ok"/></testsuite>`
+	if res, err := ParseXML(strings.NewReader(badDisabled), ParseOptions{Dialect: DialectCTest}); err == nil || res.StreamValid {
+		t.Fatalf("expected testsuite disabled mismatch rejection, got valid=%v err=%v", res.StreamValid, err)
+	}
+	badSkipped := `<testsuite name="s" tests="1" skipped="1"><testcase classname="c" name="ok"/></testsuite>`
+	if res, err := ParseXML(strings.NewReader(badSkipped), ParseOptions{Dialect: DialectStandardV1}); err == nil || res.StreamValid {
+		t.Fatalf("expected testsuite skipped mismatch rejection, got valid=%v err=%v", res.StreamValid, err)
+	}
+
+	// Root <testsuites> counter mismatches.
+	badRoot := `<testsuites tests="2" failures="1"><testsuite name="s" tests="1" failures="0"><testcase classname="c" name="ok"/></testsuite></testsuites>`
+	if res, err := ParseXML(strings.NewReader(badRoot), ParseOptions{Dialect: DialectStandardV1}); err == nil || res.StreamValid {
+		t.Fatalf("expected root <testsuites> counter mismatch rejection, got valid=%v err=%v", res.StreamValid, err)
+	}
+
+	// Multiple root elements / trailing element after </testsuites>.
+	multiRoot := `<testsuites><testsuite name="s" tests="1"><testcase name="t1"/></testsuite></testsuites><testsuite name="evil" tests="0"/>`
+	if res, err := ParseXML(strings.NewReader(multiRoot), ParseOptions{Dialect: DialectStandardV1}); err == nil || res.StreamValid {
+		t.Fatalf("expected multiple root elements rejection, got valid=%v err=%v", res.StreamValid, err)
+	}
+	multiSuiteRoot := `<testsuite name="s1" tests="1"><testcase name="t1"/></testsuite><testsuite name="s2" tests="1"><testcase name="t2"/></testsuite>`
+	if res, err := ParseXML(strings.NewReader(multiSuiteRoot), ParseOptions{Dialect: DialectStandardV1}); err == nil || res.StreamValid {
+		t.Fatalf("expected trailing <testsuite> after root close rejection, got valid=%v err=%v", res.StreamValid, err)
+	}
+}
+
+func TestNamespacesAndCaseIDCollisionsRejected(t *testing.T) {
+	nsElem := `<ns:testsuite xmlns:ns="http://evil.example" name="s" tests="1"><ns:testcase name="t1"/></ns:testsuite>`
+	if res, err := ParseXML(strings.NewReader(nsElem), ParseOptions{Dialect: DialectStandardV1}); err == nil || res.StreamValid {
+		t.Fatalf("expected namespaced element rejection, got valid=%v err=%v", res.StreamValid, err)
+	}
+	nsAttr := `<testsuite xmlns:evil="http://evil.example" name="s" tests="1"><testcase name="t1" evil:status="run"/></testsuite>`
+	if res, err := ParseXML(strings.NewReader(nsAttr), ParseOptions{Dialect: DialectStandardV1}); err == nil || res.StreamValid {
+		t.Fatalf("expected namespaced attribute rejection, got valid=%v err=%v", res.StreamValid, err)
+	}
+
+	// Slash inside suite/classname must not collide.
+	slashDoc := `<testsuites>
+		<testsuite name="a/b" tests="1"><testcase classname="c" name="d"/></testsuite>
+		<testsuite name="a" tests="1"><testcase classname="b/c" name="d"/></testsuite>
+	</testsuites>`
+	res, err := ParseXML(strings.NewReader(slashDoc), ParseOptions{Dialect: DialectStandardV1})
+	if err != nil || !res.StreamValid {
+		t.Fatalf("unexpected error on distinct slash-containing names: %v", err)
+	}
+	if len(res.ObservedCases) != 2 {
+		t.Fatalf("expected 2 distinct cases without join collision, got %d: %+v", len(res.ObservedCases), res.ObservedCases)
+	}
+
+	// Empty-slot collision: (suite="a", class="", name="b") vs (suite="", class="a", name="b").
+	slotCollision := `<testsuites>
+		<testsuite name="a" tests="1"><testcase classname="" name="b"/></testsuite>
+		<testsuite name="" tests="1"><testcase classname="a" name="b"/></testsuite>
+	</testsuites>`
+	if res, err := ParseXML(strings.NewReader(slotCollision), ParseOptions{Dialect: DialectStandardV1}); err == nil || res.StreamValid {
+		t.Fatalf("expected empty-slot case ID collision rejection, got valid=%v err=%v", res.StreamValid, err)
+	}
+}

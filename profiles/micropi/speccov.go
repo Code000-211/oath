@@ -38,13 +38,14 @@ type StaticSpecIndex struct {
 
 // DynamicCatalog is rebuilt freshly on every run with actual observed outcomes (R58, R59).
 type DynamicCatalog struct {
-	RunID                 string            `json:"run_id"`
-	Purpose               string            `json:"purpose"` // PurposeSpecCovPartial or PurposeSpecCovFull
-	OuterTestPassed       bool              `json:"outer_test_passed"`
-	ObservedSubtests      map[string]bool   `json:"observed_subtests"`      // subtestID -> passed
-	ClaimMappings         map[string]string `json:"claim_mappings"`         // claimID -> subtestID
-	DirectFixtureResults  map[string]bool   `json:"direct_fixture_results"` // fixtureID -> passed
-	HubBehavioralResults  map[string]bool   `json:"hub_behavioral_results"` // hubFixtureID -> passed
+	RunID                string              `json:"run_id"`
+	Purpose              string              `json:"purpose"` // PurposeSpecCovPartial or PurposeSpecCovFull
+	OuterTestPassed      bool                `json:"outer_test_passed"`
+	ObservedSubtests     map[string]bool     `json:"observed_subtests"`            // subtestID -> passed
+	ClaimMappings        map[string]string   `json:"claim_mappings"`               // claimID -> subtestID
+	MultiClaimMappings   map[string][]string `json:"multi_claim_mappings,omitempty"` // claimID -> []subtestID (P2-07)
+	DirectFixtureResults map[string]bool     `json:"direct_fixture_results"`       // fixtureID -> passed
+	HubBehavioralResults map[string]bool     `json:"hub_behavioral_results"`       // hubFixtureID -> passed
 }
 
 // ReconcileReport captures joint subtest/claim/fixture verification results (R58, R59).
@@ -69,22 +70,55 @@ type SpecCoverageReconciler struct {
 	scanCalls   atomic.Int32
 }
 
-// BuildStaticSpecIndex builds the single immutable StaticSpecIndex once.
+// BuildStaticSpecIndex builds the single immutable StaticSpecIndex once,
+// deduplicating and trimming entries BEFORE enforcing required counts (P1-16).
 func BuildStaticSpecIndex(fileCount int, requiredClaims, requiredSubtests, requiredDirectFixtures, requiredHubFixtures []string) (*StaticSpecIndex, error) {
-	if len(requiredDirectFixtures) != ExpectedDirectGoFixtureCount {
+	if fileCount <= 0 {
 		return nil, oath.NewGateError(
 			oath.StatusPolicyViolation,
 			oath.ReasonInvalidSignatureOrSchema,
-			fmt.Sprintf("documented direct Go fixture count must be %d, got %d", ExpectedDirectGoFixtureCount, len(requiredDirectFixtures)),
+			fmt.Sprintf("static spec index file_count must be > 0, got %d", fileCount),
 			false,
 			nil,
 		)
 	}
-	if len(requiredHubFixtures) != ExpectedHubBehavioralFixtureCount {
+	claims := dedupSortedCopy(requiredClaims)
+	subtests := dedupSortedCopy(requiredSubtests)
+	direct := dedupSortedCopy(requiredDirectFixtures)
+	hub := dedupSortedCopy(requiredHubFixtures)
+
+	if len(claims) == 0 {
 		return nil, oath.NewGateError(
 			oath.StatusPolicyViolation,
 			oath.ReasonInvalidSignatureOrSchema,
-			fmt.Sprintf("documented Hub behavioral fixture count must be %d, got %d", ExpectedHubBehavioralFixtureCount, len(requiredHubFixtures)),
+			"static spec index requires at least one non-empty claim",
+			false,
+			nil,
+		)
+	}
+	if len(subtests) == 0 {
+		return nil, oath.NewGateError(
+			oath.StatusPolicyViolation,
+			oath.ReasonInvalidSignatureOrSchema,
+			"static spec index requires at least one non-empty subtest",
+			false,
+			nil,
+		)
+	}
+	if len(direct) != ExpectedDirectGoFixtureCount {
+		return nil, oath.NewGateError(
+			oath.StatusPolicyViolation,
+			oath.ReasonInvalidSignatureOrSchema,
+			fmt.Sprintf("documented unique direct Go fixture count must be %d, got %d", ExpectedDirectGoFixtureCount, len(direct)),
+			false,
+			nil,
+		)
+	}
+	if len(hub) != ExpectedHubBehavioralFixtureCount {
+		return nil, oath.NewGateError(
+			oath.StatusPolicyViolation,
+			oath.ReasonInvalidSignatureOrSchema,
+			fmt.Sprintf("documented unique Hub behavioral fixture count must be %d, got %d", ExpectedHubBehavioralFixtureCount, len(hub)),
 			false,
 			nil,
 		)
@@ -92,10 +126,10 @@ func BuildStaticSpecIndex(fileCount int, requiredClaims, requiredSubtests, requi
 	idx := &StaticSpecIndex{
 		FileCount:              fileCount,
 		ScanCount:              1,
-		RequiredClaims:         dedupSortedCopy(requiredClaims),
-		RequiredSubtests:       dedupSortedCopy(requiredSubtests),
-		RequiredDirectFixtures: dedupSortedCopy(requiredDirectFixtures),
-		RequiredHubFixtures:    dedupSortedCopy(requiredHubFixtures),
+		RequiredClaims:         claims,
+		RequiredSubtests:       subtests,
+		RequiredDirectFixtures: direct,
+		RequiredHubFixtures:    hub,
 	}
 	digest, err := receipt.SHA256Canonical(idx)
 	if err != nil {
@@ -117,9 +151,22 @@ func NewSpecCoverageReconciler(idx *StaticSpecIndex) (*SpecCoverageReconciler, e
 	return r, nil
 }
 
-// StaticIndex returns the shared immutable index digest and scan count.
+// StaticIndex returns a deep copy of the shared immutable index (P1-16).
 func (r *SpecCoverageReconciler) StaticIndex() StaticSpecIndex {
-	return *r.staticIndex
+	cp := *r.staticIndex
+	if r.staticIndex.RequiredClaims != nil {
+		cp.RequiredClaims = append([]string(nil), r.staticIndex.RequiredClaims...)
+	}
+	if r.staticIndex.RequiredSubtests != nil {
+		cp.RequiredSubtests = append([]string(nil), r.staticIndex.RequiredSubtests...)
+	}
+	if r.staticIndex.RequiredDirectFixtures != nil {
+		cp.RequiredDirectFixtures = append([]string(nil), r.staticIndex.RequiredDirectFixtures...)
+	}
+	if r.staticIndex.RequiredHubFixtures != nil {
+		cp.RequiredHubFixtures = append([]string(nil), r.staticIndex.RequiredHubFixtures...)
+	}
+	return cp
 }
 
 // StaticScanCount returns how many times the static index was built (must remain 1 across partial + full!).
@@ -169,9 +216,30 @@ func (r *SpecCoverageReconciler) evaluate(cat DynamicCatalog) *ReconcileReport {
 
 	// Negative condition (1) per R59 Freeze-Review §4:
 	// Missing required claim mapping blocks even with green outer Go test!
+	// Supports both single (ClaimMappings) and multi-subtest (MultiClaimMappings) mappings (P2-07).
 	for _, claim := range r.staticIndex.RequiredClaims {
-		mappedSubtest, ok := cat.ClaimMappings[claim]
-		if !ok || strings.TrimSpace(mappedSubtest) == "" || !cat.ObservedSubtests[mappedSubtest] {
+		var mapped []string
+		if single, ok := cat.ClaimMappings[claim]; ok && strings.TrimSpace(single) != "" {
+			mapped = append(mapped, strings.TrimSpace(single))
+		}
+		for _, sub := range cat.MultiClaimMappings[claim] {
+			if t := strings.TrimSpace(sub); t != "" {
+				mapped = append(mapped, t)
+			}
+		}
+		mapped = dedupSortedCopy(mapped)
+		if len(mapped) == 0 {
+			rep.MissingClaimMappings = append(rep.MissingClaimMappings, claim)
+			continue
+		}
+		allPassed := true
+		for _, sub := range mapped {
+			if !cat.ObservedSubtests[sub] {
+				allPassed = false
+				break
+			}
+		}
+		if !allPassed {
 			rep.MissingClaimMappings = append(rep.MissingClaimMappings, claim)
 		}
 	}

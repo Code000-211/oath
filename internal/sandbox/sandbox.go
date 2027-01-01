@@ -34,6 +34,8 @@ import (
 	"os/exec"
 	"path/filepath"
 	"runtime"
+	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -49,10 +51,13 @@ const (
 	defaultMaxOutputBytes   = 64 * 1024 * 1024 // 64 MiB
 	defaultMaxStderrBytes   = 4 * 1024 * 1024  // 4 MiB
 	defaultCPUSeconds       = 300
-	defaultMaxFileSizeBytes = 256 * 1024 * 1024 // 256 MiB
+	defaultMaxFileSizeBytes = 256 * 1024 * 1024      // 256 MiB
 	defaultMaxOpenFiles     = 1024
+	defaultMemoryBytes      = 8 * 1024 * 1024 * 1024 // 8 GiB virtual address space (RLIMIT_AS)
+	defaultMaxProcs         = 4096                   // RLIMIT_NPROC (high enough for busy host UID + Go threads)
 	defaultTimeout          = 5 * time.Minute
 	defaultSandboxPATH      = "/usr/local/go/bin:/usr/bin:/bin"
+	roInputsPrefix          = "/ro-inputs/"
 )
 
 var pinnedBwrapPaths = []string{
@@ -70,8 +75,20 @@ type ResourceLimits struct {
 	CPUSeconds       int   // RLIMIT_CPU (seconds); default 300 if <= 0
 	MaxFileSizeBytes int64 // RLIMIT_FSIZE (bytes); default 256 MiB if <= 0
 	MaxOpenFiles     int   // RLIMIT_NOFILE; default 1024 if <= 0
-	MemoryBytes      int64 // optional RLIMIT_AS (bytes); omitted when <= 0
-	MaxProcs         int   // optional RLIMIT_NPROC; omitted when <= 0
+	MemoryBytes      int64 // RLIMIT_AS (bytes); default 8 GiB if <= 0
+	MaxProcs         int   // RLIMIT_NPROC; default 4096 if <= 0
+}
+
+// DefaultResourceLimits returns concrete non-zero default limits for all Tier-2
+// resource controls (CPU, file size, open files, virtual memory, and processes).
+func DefaultResourceLimits() ResourceLimits {
+	return ResourceLimits{
+		CPUSeconds:       defaultCPUSeconds,
+		MaxFileSizeBytes: defaultMaxFileSizeBytes,
+		MaxOpenFiles:     defaultMaxOpenFiles,
+		MemoryBytes:      defaultMemoryBytes,
+		MaxProcs:         defaultMaxProcs,
+	}
 }
 
 func (l ResourceLimits) normalized() ResourceLimits {
@@ -85,6 +102,12 @@ func (l ResourceLimits) normalized() ResourceLimits {
 	if out.MaxOpenFiles <= 0 {
 		out.MaxOpenFiles = defaultMaxOpenFiles
 	}
+	if out.MemoryBytes <= 0 {
+		out.MemoryBytes = defaultMemoryBytes
+	}
+	if out.MaxProcs <= 0 {
+		out.MaxProcs = defaultMaxProcs
+	}
 	return out
 }
 
@@ -94,12 +117,9 @@ func (l ResourceLimits) shellPrefix() string {
 		fmt.Sprintf("ulimit -t %d", n.CPUSeconds),
 		fmt.Sprintf("ulimit -f %d", (n.MaxFileSizeBytes+511)/512),
 		fmt.Sprintf("ulimit -n %d", n.MaxOpenFiles),
-	}
-	if n.MemoryBytes > 0 {
-		parts = append(parts, fmt.Sprintf("ulimit -v %d", (n.MemoryBytes+1023)/1024))
-	}
-	if n.MaxProcs > 0 {
-		parts = append(parts, fmt.Sprintf("ulimit -u %d", n.MaxProcs))
+		fmt.Sprintf("ulimit -v %d", (n.MemoryBytes+1023)/1024),
+		// Portable RLIMIT_NPROC: bash uses -u (-p is pipe size), Debian/Ubuntu dash uses -p (-u is illegal).
+		fmt.Sprintf("if (ulimit -u >/dev/null 2>&1); then ulimit -u %d; else ulimit -p %d; fi", n.MaxProcs, n.MaxProcs),
 	}
 	return strings.Join(parts, " && ") + ` && exec "$@"`
 }
@@ -177,7 +197,7 @@ func NewTier2Launcher(ctx context.Context) (*Tier2Launcher, oath.IsolationProper
 		GoBin:     goBin,
 		GoRoot:    goRoot,
 		Adapter:   gotest.NewAdapter(),
-		Limits:    ResourceLimits{}.normalized(),
+		Limits:    DefaultResourceLimits(),
 	}, props, nil
 }
 
@@ -247,6 +267,7 @@ func baseMinimalRootArgs(goRoot string) []string {
 		"--die-with-parent",
 		"--new-session",
 		"--clearenv",
+		"--cap-drop", "ALL",
 		"--ro-bind", "/usr", "/usr",
 	}
 
@@ -284,10 +305,16 @@ func baseMinimalRootArgs(goRoot string) []string {
 }
 
 // ProbeTier2 probes real kernel namespace isolation, read-only bind enforcement,
-// private writable mounts, network denial, and rlimit enforcement using pinned bwrap.
+// private writable mounts, network denial, and default rlimit enforcement using pinned bwrap.
 // Every boolean field in the returned IsolationProperties reflects an actually
 // verified property — never hardcoded assumptions.
 func ProbeTier2(ctx context.Context) (oath.IsolationProperties, string, error) {
+	return ProbeTier2WithLimits(ctx, DefaultResourceLimits())
+}
+
+// ProbeTier2WithLimits probes Tier-2 isolation properties and verifies that
+// the exact configured ResourceLimits hold inside the sandbox.
+func ProbeTier2WithLimits(ctx context.Context, limits ResourceLimits) (oath.IsolationProperties, string, error) {
 	var props oath.IsolationProperties
 	if ctx == nil {
 		ctx = context.Background()
@@ -402,13 +429,21 @@ cat /proc/net/dev`
 		}
 	}
 
-	// Step 4: verify resource limits (ulimit) enforce inside the sandbox.
-	limScript := (ResourceLimits{}).shellPrefix()
+	// Step 4: verify ALL configured resource limits (CPU, fsize, nofile, virtual mem, nproc)
+	// hold inside the sandbox.
+	nLim := limits.normalized()
+	limScript := nLim.shellPrefix()
+	wantBlocks := (nLim.MaxFileSizeBytes + 511) / 512
+	wantMemKB := (nLim.MemoryBytes + 1023) / 1024
+	checkLimitCmd := fmt.Sprintf(
+		`test "$(ulimit -t)" = "%d" && test "$(ulimit -f)" = "%d" && test "$(ulimit -n)" = "%d" && test "$(ulimit -v)" = "%d" && nproc_val="$( (ulimit -u 2>/dev/null) || ulimit -p )" && test "$nproc_val" = "%d"`,
+		nLim.CPUSeconds, wantBlocks, nLim.MaxOpenFiles, wantMemKB, nLim.MaxProcs,
+	)
 	limArgs := append(baseMinimalRootArgs(""),
 		"--tmpfs", "/tmp",
 		"--setenv", "PATH", defaultSandboxPATH,
 		"/bin/sh", "-c", limScript, "--", "/bin/sh", "-c",
-		fmt.Sprintf("test \"$(ulimit -t)\" = \"%d\" && test \"$(ulimit -n)\" = \"%d\"", defaultCPUSeconds, defaultMaxOpenFiles),
+		checkLimitCmd,
 	)
 	limCmd := exec.CommandContext(probeCtx, bwrapPath, limArgs...)
 	limCmd.Env = []string{}
@@ -438,14 +473,76 @@ func (l *Tier2Launcher) RunSandboxed(ctx context.Context, cfg RunConfig) (*oath.
 	if adapter == nil {
 		adapter = gotest.NewAdapter()
 	}
-	goBin := l.GoBin
-	goRoot := l.GoRoot
-	if goBin == "" {
-		var err error
-		goBin, goRoot, err = resolvePinnedGo()
-		if err != nil {
-			return nil, oath.IsolationProperties{}, err
+	pinnedGoBin, pinnedGoRoot, err := resolvePinnedGo()
+	if err != nil {
+		return nil, oath.IsolationProperties{}, err
+	}
+	goBin := pinnedGoBin
+	goRoot := pinnedGoRoot
+	if l.GoBin != "" {
+		resolvedGo, evalErr := filepath.EvalSymlinks(l.GoBin)
+		if evalErr != nil || resolvedGo != pinnedGoBin {
+			return &oath.RunResult{
+				RunID:          cfg.RunID,
+				ExecutionError: oath.SomeExecutionError(oath.ReasonPolicyViolation),
+				DomainVerdict:  oath.VerdictUnknown,
+			}, oath.IsolationProperties{}, oath.NewGateError(
+				oath.StatusPolicyViolation,
+				oath.ReasonPolicyViolation,
+				fmt.Sprintf("configured GoBin %q does not match pinned Go binary %q", l.GoBin, pinnedGoBin),
+				false,
+				evalErr,
+			)
 		}
+		goBin = resolvedGo
+	}
+	if l.GoRoot != "" && filepath.Clean(l.GoRoot) != filepath.Clean(pinnedGoRoot) {
+		return &oath.RunResult{
+			RunID:          cfg.RunID,
+			ExecutionError: oath.SomeExecutionError(oath.ReasonPolicyViolation),
+			DomainVerdict:  oath.VerdictUnknown,
+		}, oath.IsolationProperties{}, oath.NewGateError(
+			oath.StatusPolicyViolation,
+			oath.ReasonPolicyViolation,
+			fmt.Sprintf("configured GoRoot %q does not match pinned Go root %q", l.GoRoot, pinnedGoRoot),
+			false,
+			nil,
+		)
+	}
+
+	// Enforce immutable commit OID whenever RepoDir is provided (P0-03).
+	if cfg.RepoDir != "" && !isValidCommitOID(cfg.CommitOID) {
+		return &oath.RunResult{
+			RunID:          cfg.RunID,
+			ExecutionError: oath.SomeExecutionError(oath.ReasonPolicyViolation),
+			DomainVerdict:  oath.VerdictUnknown,
+		}, oath.IsolationProperties{}, oath.NewGateError(
+			oath.StatusPolicyViolation,
+			oath.ReasonPolicyViolation,
+			fmt.Sprintf("CommitOID %q must be an immutable 40- or 64-character lowercase hex Git commit OID", cfg.CommitOID),
+			false,
+			nil,
+		)
+	}
+
+	// Strictly allowlist GoTestArgs before touching the sandbox (P0-02).
+	goArgs, err := buildProtectedGoTestArgs(cfg.GoTestArgs, cfg.Packages)
+	if err != nil {
+		return &oath.RunResult{
+			RunID:          cfg.RunID,
+			ExecutionError: oath.SomeExecutionError(oath.ReasonPolicyViolation),
+			DomainVerdict:  oath.VerdictUnknown,
+		}, oath.IsolationProperties{}, err
+	}
+
+	// Canonicalize, restrict, sort, and digest ReadOnlyMounts (P0-01, P2-01).
+	roMounts, err := canonicalizeAndHashReadOnlyMounts(cfg.ReadOnlyMounts)
+	if err != nil {
+		return &oath.RunResult{
+			RunID:          cfg.RunID,
+			ExecutionError: oath.SomeExecutionError(oath.ReasonPolicyViolation),
+			DomainVerdict:  oath.VerdictUnknown,
+		}, oath.IsolationProperties{}, err
 	}
 
 	// Reject flag injection via positional package arguments.
@@ -492,7 +589,7 @@ func (l *Tier2Launcher) RunSandboxed(ctx context.Context, cfg RunConfig) (*oath.
 	}
 
 	// Verify isolation properties genuinely match what we are about to enforce.
-	props, probedBwrap, probeErr := ProbeTier2(ctx)
+	props, probedBwrap, probeErr := ProbeTier2WithLimits(ctx, l.Limits)
 	if probeErr != nil {
 		return &oath.RunResult{
 			RunID:            cfg.RunID,
@@ -586,29 +683,21 @@ func (l *Tier2Launcher) RunSandboxed(ctx context.Context, cfg RunConfig) (*oath.
 		"--chdir", "/work",
 	)
 
-	// Mount any explicitly approved read-only host inputs (e.g., staged module cache).
-	for hostPath, dest := range cfg.ReadOnlyMounts {
-		if !filepath.IsAbs(dest) || strings.HasPrefix(dest, "/work/") || dest == "/work" {
-			return nil, props, oath.NewGateError(
-				oath.StatusPolicyViolation,
-				oath.ReasonPolicyViolation,
-				fmt.Sprintf("invalid sandbox mount destination %q", dest),
-				false,
-				nil,
-			)
-		}
-		resolved, err := filepath.EvalSymlinks(hostPath)
-		if err != nil {
-			return nil, props, fmt.Errorf("sandbox: resolve read-only mount %q: %w", hostPath, err)
-		}
-		bwrapArgs = append(bwrapArgs, "--ro-bind", resolved, dest)
+	// Mount any explicitly approved read-only host inputs in deterministic order
+	// strictly under /ro-inputs/<name> (P0-01, P2-01).
+	for _, m := range roMounts {
+		bwrapArgs = append(bwrapArgs, "--ro-bind", m.HostPath, m.Dest)
 	}
 
-	for k, v := range envMap {
-		bwrapArgs = append(bwrapArgs, "--setenv", k, v)
+	envKeys := make([]string, 0, len(envMap))
+	for k := range envMap {
+		envKeys = append(envKeys, k)
+	}
+	sort.Strings(envKeys)
+	for _, k := range envKeys {
+		bwrapArgs = append(bwrapArgs, "--setenv", k, envMap[k])
 	}
 
-	goArgs := buildProtectedGoTestArgs(cfg.GoTestArgs, cfg.Packages)
 	bwrapArgs = append(bwrapArgs,
 		"/bin/sh", "-c", l.Limits.shellPrefix(), "--", goBin,
 	)
@@ -618,24 +707,27 @@ func (l *Tier2Launcher) RunSandboxed(ctx context.Context, cfg RunConfig) (*oath.
 	if err != nil {
 		return nil, props, fmt.Errorf("sandbox: hash go binary: %w", err)
 	}
+	mountDigests := mountDigestSlice(roMounts)
 	invDigest, err := receipt.SHA256Canonical(struct {
-		BwrapPath string         `json:"bwrap_path"`
-		GoBin     string         `json:"go_bin"`
-		Args      []string       `json:"args"`
-		Limits    ResourceLimits `json:"limits"`
-		Platform  string         `json:"platform"`
-		Profile   string         `json:"profile"`
-		Purpose   string         `json:"purpose"`
-		Group     string         `json:"group"`
+		BwrapPath      string             `json:"bwrap_path"`
+		GoBin          string             `json:"go_bin"`
+		Args           []string           `json:"args"`
+		Limits         ResourceLimits     `json:"limits"`
+		Platform       string             `json:"platform"`
+		Profile        string             `json:"profile"`
+		Purpose        string             `json:"purpose"`
+		Group          string             `json:"group"`
+		ReadOnlyMounts []mountDigestEntry `json:"read_only_mounts,omitempty"`
 	}{
-		BwrapPath: l.BwrapPath,
-		GoBin:     goBin,
-		Args:      goArgs,
-		Limits:    l.Limits.normalized(),
-		Platform:  cfg.Platform,
-		Profile:   cfg.Profile,
-		Purpose:   cfg.Purpose,
-		Group:     cfg.Group,
+		BwrapPath:      l.BwrapPath,
+		GoBin:          goBin,
+		Args:           goArgs,
+		Limits:         l.Limits.normalized(),
+		Platform:       cfg.Platform,
+		Profile:        cfg.Profile,
+		Purpose:        cfg.Purpose,
+		Group:          cfg.Group,
+		ReadOnlyMounts: mountDigests,
 	})
 	if err != nil {
 		return nil, props, err
@@ -777,11 +869,30 @@ func (l *Tier2Launcher) AttestRun(ctx context.Context, cfg AttestConfig) (*oath.
 	if cfg.Run.RepoDir == "" || cfg.Run.CommitOID == "" {
 		return nil, nil, errors.New("sandbox: AttestRun requires Run.RepoDir and Run.CommitOID")
 	}
+	if !isValidCommitOID(cfg.Run.CommitOID) {
+		return nil, nil, oath.NewGateError(
+			oath.StatusPolicyViolation,
+			oath.ReasonPolicyViolation,
+			fmt.Sprintf("AttestRun CommitOID %q must be an immutable 40- or 64-character lowercase hex Git commit OID", cfg.Run.CommitOID),
+			false,
+			nil,
+		)
+	}
 	if len(cfg.SigningKey) != ed25519.PrivateKeySize {
 		return nil, nil, oath.NewGateError(oath.StatusPolicyViolation, oath.ReasonInvalidSignatureOrSchema, "invalid ed25519 signing key", false, nil)
 	}
 	if strings.TrimSpace(cfg.Salt) == "" {
 		return nil, nil, oath.NewGateError(oath.StatusPolicyViolation, oath.ReasonSaltMismatch, "AttestRun requires non-empty Salt", false, nil)
+	}
+	if strings.TrimSpace(cfg.PolicyDigest) == "" {
+		return nil, nil, oath.NewGateError(oath.StatusPolicyViolation, oath.ReasonPolicyViolation, "AttestRun requires non-empty PolicyDigest", false, nil)
+	}
+	if strings.TrimSpace(cfg.SpecIdentity) == "" {
+		return nil, nil, oath.NewGateError(oath.StatusPolicyViolation, oath.ReasonPolicyViolation, "AttestRun requires non-empty SpecIdentity", false, nil)
+	}
+	roMounts, err := canonicalizeAndHashReadOnlyMounts(cfg.Run.ReadOnlyMounts)
+	if err != nil {
+		return nil, nil, err
 	}
 
 	gp, err := gitplumb.New(cfg.Run.RepoDir)
@@ -863,29 +974,24 @@ func (l *Tier2Launcher) AttestRun(ctx context.Context, cfg AttestConfig) (*oath.
 	if depDigest == "" {
 		depDigest = sha256Hex([]byte("deps|" + manifest.Digest))
 	}
-	policyDigest := cfg.PolicyDigest
-	if policyDigest == "" {
-		policyDigest = sha256Hex([]byte("policy-unpinned"))
-	}
-	specIdentity := cfg.SpecIdentity
-	if specIdentity == "" {
-		specIdentity = sha256Hex([]byte("spec-unpinned"))
-	}
+	policyDigest := strings.TrimSpace(cfg.PolicyDigest)
+	specIdentity := strings.TrimSpace(cfg.SpecIdentity)
 	effCfgDigest := cfg.EffectiveConfigDigest
 	if effCfgDigest == "" {
 		effCfgDigest = sha256Hex([]byte(runRes.EnvironmentDigest + "|" + runRes.InvocationDigest))
 	}
 
 	obsInputsDigest, err := receipt.SHA256Canonical(struct {
-		ManifestDigest    string `json:"manifest_digest"`
-		CommitOID         string `json:"commit_oid"`
-		TreeOID           string `json:"tree_oid"`
-		Salt              string `json:"salt"`
-		EnvironmentDigest string `json:"environment_digest"`
-		InvocationDigest  string `json:"invocation_digest"`
-		Platform          string `json:"platform"`
-		Profile           string `json:"profile"`
-		Purpose           string `json:"purpose"`
+		ManifestDigest    string             `json:"manifest_digest"`
+		CommitOID         string             `json:"commit_oid"`
+		TreeOID           string             `json:"tree_oid"`
+		Salt              string             `json:"salt"`
+		EnvironmentDigest string             `json:"environment_digest"`
+		InvocationDigest  string             `json:"invocation_digest"`
+		Platform          string             `json:"platform"`
+		Profile           string             `json:"profile"`
+		Purpose           string             `json:"purpose"`
+		ReadOnlyMounts    []mountDigestEntry `json:"read_only_mounts,omitempty"`
 	}{
 		ManifestDigest:    manifest.Digest,
 		CommitOID:         cfg.Run.CommitOID,
@@ -896,6 +1002,7 @@ func (l *Tier2Launcher) AttestRun(ctx context.Context, cfg AttestConfig) (*oath.
 		Platform:          platform,
 		Profile:           profile,
 		Purpose:           purpose,
+		ReadOnlyMounts:    mountDigestSlice(roMounts),
 	})
 	if err != nil {
 		return nil, nil, err
@@ -906,12 +1013,8 @@ func (l *Tier2Launcher) AttestRun(ctx context.Context, cfg AttestConfig) (*oath.
 		actualTier = oath.Tier2
 	}
 
+	// Preserve ExpectedScope explicitly instead of backfilling from observed cases (P1-03).
 	expectedScope := append([]string{}, cfg.Run.ExpectedScope...)
-	if len(expectedScope) == 0 {
-		for _, obs := range runRes.ObservedCases {
-			expectedScope = append(expectedScope, obs.ID)
-		}
-	}
 
 	outcome := &oath.VerifierOutcome{
 		SchemaVersion:            oath.SchemaVersionVerifierOutcome,
@@ -994,33 +1097,291 @@ func (l *Tier2Launcher) AttestRun(ctx context.Context, cfg AttestConfig) (*oath.
 	return validated, env, nil
 }
 
-func buildProtectedGoTestArgs(extraArgs, packages []string) []string {
+func isValidCommitOID(s string) bool {
+	if len(s) != 40 && len(s) != 64 {
+		return false
+	}
+	allZero := true
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if !((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f')) {
+			return false
+		}
+		if c != '0' {
+			allZero = false
+		}
+	}
+	return !allZero
+}
+
+type readOnlyMount struct {
+	HostPath string
+	Dest     string
+	SHA256   string
+}
+
+type mountDigestEntry struct {
+	Dest   string `json:"dest"`
+	SHA256 string `json:"sha256"`
+}
+
+func mountDigestSlice(mounts []readOnlyMount) []mountDigestEntry {
+	if len(mounts) == 0 {
+		return nil
+	}
+	out := make([]mountDigestEntry, len(mounts))
+	for i, m := range mounts {
+		out[i] = mountDigestEntry{Dest: m.Dest, SHA256: m.SHA256}
+	}
+	return out
+}
+
+func validateReadOnlyMountDest(dest string) (string, error) {
+	if dest == "" || !filepath.IsAbs(dest) {
+		return "", oath.NewGateError(oath.StatusPolicyViolation, oath.ReasonPolicyViolation, fmt.Sprintf("sandbox mount destination %q must be absolute", dest), false, nil)
+	}
+	cleanDest := filepath.Clean(dest)
+	if dest != cleanDest {
+		return "", oath.NewGateError(oath.StatusPolicyViolation, oath.ReasonPolicyViolation, fmt.Sprintf("sandbox mount destination %q is not canonical (clean=%q)", dest, cleanDest), false, nil)
+	}
+	for _, seg := range strings.Split(cleanDest, "/") {
+		if seg == ".." || seg == "." {
+			return "", oath.NewGateError(oath.StatusPolicyViolation, oath.ReasonPolicyViolation, fmt.Sprintf("sandbox mount destination %q contains traversal segment", dest), false, nil)
+		}
+	}
+	if !strings.HasPrefix(cleanDest, roInputsPrefix) || len(cleanDest) <= len(roInputsPrefix) {
+		return "", oath.NewGateError(oath.StatusPolicyViolation, oath.ReasonPolicyViolation, fmt.Sprintf("sandbox mount destination %q must reside strictly under %s<name>", dest, roInputsPrefix), false, nil)
+	}
+	return cleanDest, nil
+}
+
+func canonicalizeAndHashReadOnlyMounts(mounts map[string]string) ([]readOnlyMount, error) {
+	if len(mounts) == 0 {
+		return nil, nil
+	}
+	hostKeys := make([]string, 0, len(mounts))
+	for k := range mounts {
+		hostKeys = append(hostKeys, k)
+	}
+	sort.Strings(hostKeys)
+
+	seenDest := make(map[string]string, len(mounts))
+	out := make([]readOnlyMount, 0, len(mounts))
+	for _, hostPath := range hostKeys {
+		dest := mounts[hostPath]
+		cleanDest, err := validateReadOnlyMountDest(dest)
+		if err != nil {
+			return nil, err
+		}
+		if prevHost, dup := seenDest[cleanDest]; dup {
+			return nil, oath.NewGateError(
+				oath.StatusPolicyViolation,
+				oath.ReasonPolicyViolation,
+				fmt.Sprintf("duplicate sandbox mount destination %q for %q and %q", cleanDest, prevHost, hostPath),
+				false,
+				nil,
+			)
+		}
+		seenDest[cleanDest] = hostPath
+
+		resolved, err := filepath.EvalSymlinks(hostPath)
+		if err != nil {
+			return nil, fmt.Errorf("sandbox: resolve read-only mount %q: %w", hostPath, err)
+		}
+		digest, err := sha256PathOrTree(resolved)
+		if err != nil {
+			return nil, fmt.Errorf("sandbox: hash read-only mount %q: %w", hostPath, err)
+		}
+		out = append(out, readOnlyMount{
+			HostPath: resolved,
+			Dest:     cleanDest,
+			SHA256:   digest,
+		})
+	}
+	sort.Slice(out, func(i, j int) bool {
+		if out[i].Dest != out[j].Dest {
+			return out[i].Dest < out[j].Dest
+		}
+		return out[i].HostPath < out[j].HostPath
+	})
+	return out, nil
+}
+
+func sha256PathOrTree(root string) (string, error) {
+	info, err := os.Lstat(root)
+	if err != nil {
+		return "", err
+	}
+	if info.Mode().IsRegular() {
+		return sha256File(root)
+	}
+	if !info.IsDir() {
+		return "", fmt.Errorf("unsupported non-regular, non-directory mount source %q (mode %s)", root, info.Mode())
+	}
+	var rels []string
+	err = filepath.WalkDir(root, func(p string, d os.DirEntry, walkErr error) error {
+		if walkErr != nil {
+			return walkErr
+		}
+		if p == root {
+			return nil
+		}
+		rel, relErr := filepath.Rel(root, p)
+		if relErr != nil {
+			return relErr
+		}
+		relSlash := filepath.ToSlash(rel)
+		if d.Type()&os.ModeSymlink != 0 {
+			return oath.NewGateError(oath.StatusPolicyViolation, oath.ReasonPolicyViolation, fmt.Sprintf("read-only mount directory contains symlink %q", relSlash), false, nil)
+		}
+		if !d.IsDir() && !d.Type().IsRegular() {
+			return oath.NewGateError(oath.StatusPolicyViolation, oath.ReasonPolicyViolation, fmt.Sprintf("read-only mount directory contains special file %q", relSlash), false, nil)
+		}
+		rels = append(rels, relSlash)
+		return nil
+	})
+	if err != nil {
+		return "", err
+	}
+	sort.Strings(rels)
+	h := sha256.New()
+	for _, rel := range rels {
+		full := filepath.Join(root, filepath.FromSlash(rel))
+		fi, err := os.Lstat(full)
+		if err != nil {
+			return "", err
+		}
+		if fi.IsDir() {
+			fmt.Fprintf(h, "D\x00%s\x00%o\n", rel, fi.Mode().Perm())
+			continue
+		}
+		fd, err := sha256File(full)
+		if err != nil {
+			return "", err
+		}
+		fmt.Fprintf(h, "F\x00%s\x00%o\x00%d\x00%s\n", rel, fi.Mode().Perm(), fi.Size(), fd)
+	}
+	return hex.EncodeToString(h.Sum(nil)), nil
+}
+
+func isValidBuildTags(val string) bool {
+	if val == "" || strings.HasPrefix(val, "-") {
+		return false
+	}
+	for i := 0; i < len(val); i++ {
+		c := val[i]
+		ok := (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
+			(c >= '0' && c <= '9') || c == '_' || c == '.' || c == ',' || c == '+' || c == '-'
+		if !ok {
+			return false
+		}
+	}
+	return true
+}
+
+func isValidPositiveInt(val string) bool {
+	if val == "" {
+		return false
+	}
+	n, err := strconv.Atoi(val)
+	return err == nil && n >= 1
+}
+
+func isValidCPUList(val string) bool {
+	if val == "" {
+		return false
+	}
+	for _, part := range strings.Split(val, ",") {
+		if !isValidPositiveInt(part) {
+			return false
+		}
+	}
+	return true
+}
+
+// buildProtectedGoTestArgs enforces a strict allowlist of safe `go test` flags (P0-02).
+// Any unrecognized or dangerous flag (-exec, -toolexec, -overlay, -modfile, -run,
+// -skip, -short, -gcflags, -ldflags, -asmflags, -args, --, etc.) fails closed.
+func buildProtectedGoTestArgs(extraArgs, packages []string) ([]string, error) {
 	out := []string{"test", "-json", "-count=1"}
+	reject := func(arg, reason string) ([]string, error) {
+		return nil, oath.NewGateError(
+			oath.StatusPolicyViolation,
+			oath.ReasonPolicyViolation,
+			fmt.Sprintf("disallowed go test flag %q: %s", arg, reason),
+			false,
+			nil,
+		)
+	}
+
 	for i := 0; i < len(extraArgs); i++ {
 		arg := extraArgs[i]
 		if i == 0 && arg == "test" {
 			continue
 		}
-		if arg == "-json" || arg == "--json" {
-			continue
+		if arg == "--" {
+			return reject(arg, "end-of-flags separator forbidden")
 		}
-		if arg == "-count" || arg == "--count" {
-			if i+1 < len(extraArgs) {
-				i++
+		switch {
+		case arg == "-v" || arg == "-race":
+			out = append(out, arg)
+		case arg == "-json" || arg == "--json":
+			// Always forced above; harmless to normalize.
+			continue
+		case arg == "-count=1" || arg == "--count=1":
+			// Always forced above; harmless to normalize.
+			continue
+		case arg == "-count" || arg == "--count":
+			if i+1 >= len(extraArgs) || extraArgs[i+1] != "1" {
+				return reject(arg, "only -count=1 is permitted")
 			}
-			continue
+			i++
+		case strings.HasPrefix(arg, "-tags="):
+			val := strings.TrimPrefix(arg, "-tags=")
+			if !isValidBuildTags(val) {
+				return reject(arg, "invalid build tags value")
+			}
+			out = append(out, "-tags="+val)
+		case arg == "-tags":
+			if i+1 >= len(extraArgs) || !isValidBuildTags(extraArgs[i+1]) {
+				return reject(arg, "missing or invalid build tags value")
+			}
+			i++
+			out = append(out, "-tags="+extraArgs[i])
+		case strings.HasPrefix(arg, "-parallel="):
+			val := strings.TrimPrefix(arg, "-parallel=")
+			if !isValidPositiveInt(val) {
+				return reject(arg, "-parallel requires a positive integer")
+			}
+			out = append(out, "-parallel="+val)
+		case arg == "-parallel":
+			if i+1 >= len(extraArgs) || !isValidPositiveInt(extraArgs[i+1]) {
+				return reject(arg, "-parallel requires a positive integer")
+			}
+			i++
+			out = append(out, "-parallel="+extraArgs[i])
+		case strings.HasPrefix(arg, "-cpu="):
+			val := strings.TrimPrefix(arg, "-cpu=")
+			if !isValidCPUList(val) {
+				return reject(arg, "-cpu requires comma-separated positive integers")
+			}
+			out = append(out, "-cpu="+val)
+		case arg == "-cpu":
+			if i+1 >= len(extraArgs) || !isValidCPUList(extraArgs[i+1]) {
+				return reject(arg, "-cpu requires comma-separated positive integers")
+			}
+			i++
+			out = append(out, "-cpu="+extraArgs[i])
+		default:
+			return reject(arg, "flag not in strict sandbox allowlist")
 		}
-		if strings.HasPrefix(arg, "-count=") || strings.HasPrefix(arg, "--count=") {
-			continue
-		}
-		out = append(out, arg)
 	}
 	if len(packages) == 0 {
 		out = append(out, "./...")
 	} else {
 		out = append(out, packages...)
 	}
-	return out
+	return out, nil
 }
 
 func hashEnvMap(envMap map[string]string) string {
@@ -1028,14 +1389,7 @@ func hashEnvMap(envMap map[string]string) string {
 	for k := range envMap {
 		keys = append(keys, k)
 	}
-	// Deterministic sort.
-	for i := 0; i < len(keys); i++ {
-		for j := i + 1; j < len(keys); j++ {
-			if keys[j] < keys[i] {
-				keys[i], keys[j] = keys[j], keys[i]
-			}
-		}
-	}
+	sort.Strings(keys)
 	h := sha256.New()
 	for _, k := range keys {
 		h.Write([]byte(k + "=" + envMap[k]))

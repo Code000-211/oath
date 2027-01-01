@@ -172,6 +172,48 @@ func (s *FormalWorkflowSession) RecordStoredEvaluation(revision string, passed b
 	s.ApprovalGaps = append([]ApprovalGap(nil), gaps...)
 }
 
+// FreezeDraftForApproval explicitly promotes the current DraftGraph to FrozenRevision/ActiveGraph
+// so a plan can become approvable again after ReviseFreeText (P1-15).
+// Strictly gated on !s.VerificationActive, valid draft graph digest, and a passing stored
+// evaluation bound to s.DraftRevision with zero approval gaps.
+func (s *FormalWorkflowSession) FreezeDraftForApproval() error {
+	if s.VerificationActive {
+		return oath.NewGateError(oath.StatusPolicyViolation, oath.ReasonPolicyViolation, "cannot freeze draft while verification is active", false, nil)
+	}
+	if s.DraftGraph == nil {
+		return oath.NewGateError(oath.StatusPolicyViolation, oath.ReasonInvalidSignatureOrSchema, "no draft graph available to freeze", false, nil)
+	}
+	if err := spec.ValidateGraph(s.DraftGraph); err != nil {
+		return err
+	}
+	if s.DraftGraph.GraphID != s.GraphID {
+		return oath.NewGateError(oath.StatusPolicyViolation, oath.ReasonInvalidSignatureOrSchema, "draft graph_id does not match session graph_id", false, nil)
+	}
+	if s.DraftGraph.Revision != s.DraftRevision {
+		return oath.NewGateError(oath.StatusStale, oath.ReasonSpecAdvanced, "draft graph revision does not match session draft_revision", false, nil)
+	}
+	digest, err := spec.ComputeGraphDigest(s.DraftGraph)
+	if err != nil {
+		return err
+	}
+	if digest != s.DraftDependentDigest {
+		return oath.NewGateError(oath.StatusStale, oath.ReasonObservableInputsMismatch, "draft graph digest mismatch against draft_dependent_digest", false, nil)
+	}
+	if s.LastStoredEvalRevision != s.DraftRevision || !s.LastStoredEvalPassed || len(s.ApprovalGaps) > 0 {
+		return oath.NewGateError(oath.StatusPolicyViolation, oath.ReasonIncompleteExecution, "draft requires a passing stored evaluation for draft_revision with zero approval gaps before freezing", false, nil)
+	}
+	s.FrozenRevision = s.DraftRevision
+	s.FrozenDependentDigest = digest
+	s.ActiveGraph = cloneGraph(s.DraftGraph)
+	s.LastStoredEvalStale = false
+	return nil
+}
+
+// PromoteDraft is an alias for FreezeDraftForApproval.
+func (s *FormalWorkflowSession) PromoteDraft() error {
+	return s.FreezeDraftForApproval()
+}
+
 // SubmitBoundAnswer strictly validates (ObjectiveID, GraphID, Revision, DependentDigest)
 // so a late backtranslation, solver, or dialog answer for draft A can NEVER bind to draft B (R54).
 func (s *FormalWorkflowSession) SubmitBoundAnswer(ans BoundAnswer) error {
@@ -272,9 +314,10 @@ func (s *FormalWorkflowSession) SaveAtomic(path string) error {
 }
 
 // ReloadSession loads and strictly validates a persisted FormalWorkflowSession,
-// preserving FormalDesignOrigin, FrozenRevision, and AutoVerifyTriggeredRev (R53).
+// verifying graph digests and preserving FormalDesignOrigin, FrozenRevision, and
+// AutoVerifyTriggeredRev (R53, P1-15).
 func ReloadSession(path string) (*FormalWorkflowSession, error) {
-	if err := rejectSymlink(path); err != nil {
+	if err := rejectSymlinkWithAncestors(path); err != nil {
 		return nil, err
 	}
 	raw, err := os.ReadFile(path)
@@ -288,14 +331,35 @@ func ReloadSession(path string) (*FormalWorkflowSession, error) {
 	if s.SchemaVersion != SchemaVersionSession {
 		return nil, oath.NewGateError(oath.StatusPolicyViolation, oath.ReasonInvalidSignatureOrSchema, fmt.Sprintf("invalid session schema_version %q", s.SchemaVersion), false, nil)
 	}
-	if s.ActiveGraph != nil {
-		if err := spec.ValidateGraph(s.ActiveGraph); err != nil {
-			return nil, err
-		}
+	if s.ActiveGraph == nil {
+		return nil, oath.NewGateError(oath.StatusPolicyViolation, oath.ReasonInvalidSignatureOrSchema, "reloaded session missing active_graph", false, nil)
+	}
+	if err := spec.ValidateGraph(s.ActiveGraph); err != nil {
+		return nil, err
+	}
+	activeDigest, err := spec.ComputeGraphDigest(s.ActiveGraph)
+	if err != nil {
+		return nil, err
+	}
+	if s.ActiveGraph.Revision != s.FrozenRevision {
+		return nil, oath.NewGateError(oath.StatusPolicyViolation, oath.ReasonSpecMismatch, fmt.Sprintf("reloaded active_graph revision %q != frozen_revision %q", s.ActiveGraph.Revision, s.FrozenRevision), false, nil)
+	}
+	if activeDigest != s.FrozenDependentDigest {
+		return nil, oath.NewGateError(oath.StatusPolicyViolation, oath.ReasonSpecMismatch, "reloaded active_graph digest does not match frozen_dependent_digest", false, nil)
 	}
 	if s.DraftGraph != nil {
 		if err := spec.ValidateGraph(s.DraftGraph); err != nil {
 			return nil, err
+		}
+		draftDigest, err := spec.ComputeGraphDigest(s.DraftGraph)
+		if err != nil {
+			return nil, err
+		}
+		if s.DraftGraph.Revision != s.DraftRevision {
+			return nil, oath.NewGateError(oath.StatusPolicyViolation, oath.ReasonSpecMismatch, fmt.Sprintf("reloaded draft_graph revision %q != draft_revision %q", s.DraftGraph.Revision, s.DraftRevision), false, nil)
+		}
+		if draftDigest != s.DraftDependentDigest {
+			return nil, oath.NewGateError(oath.StatusPolicyViolation, oath.ReasonSpecMismatch, "reloaded draft_graph digest does not match draft_dependent_digest", false, nil)
 		}
 	}
 	return &s, nil
@@ -327,24 +391,71 @@ func rejectSymlink(path string) error {
 	return nil
 }
 
+func rejectSymlinkWithAncestors(path string) error {
+	abs, err := filepath.Abs(path)
+	if err != nil {
+		return err
+	}
+	cur := abs
+	for {
+		if err := rejectSymlink(cur); err != nil {
+			return err
+		}
+		parent := filepath.Dir(cur)
+		if parent == cur {
+			break
+		}
+		cur = parent
+	}
+	return nil
+}
+
+func fsyncDir(dir string) error {
+	df, err := os.Open(dir)
+	if err != nil {
+		return err
+	}
+	defer df.Close()
+	return df.Sync()
+}
+
 func atomicWriteFileFlocked(path string, data []byte) error {
+	if err := rejectSymlinkWithAncestors(path); err != nil {
+		return err
+	}
 	dir := filepath.Dir(path)
 	if err := os.MkdirAll(dir, 0o700); err != nil {
 		return err
 	}
+	if err := rejectSymlinkWithAncestors(dir); err != nil {
+		return err
+	}
 	lockPath := path + ".lock"
-	lf, err := os.OpenFile(lockPath, os.O_CREATE|os.O_RDWR, 0o600)
+	if err := rejectSymlink(lockPath); err != nil {
+		return err
+	}
+	lf, err := os.OpenFile(lockPath, os.O_CREATE|os.O_RDWR|syscall.O_NOFOLLOW, 0o600)
 	if err != nil {
+		if errors.Is(err, syscall.ELOOP) {
+			return oath.NewGateError(oath.StatusPolicyViolation, oath.ReasonEscapingSymlinkOrCollision, "refusing symlink lock file in micropi", false, err)
+		}
 		return err
 	}
 	defer lf.Close()
+	linfo, err := lf.Stat()
+	if err != nil {
+		return err
+	}
+	if !linfo.Mode().IsRegular() {
+		return oath.NewGateError(oath.StatusPolicyViolation, oath.ReasonEscapingSymlinkOrCollision, "lock file must be a regular file", false, nil)
+	}
 	if err := syscall.Flock(int(lf.Fd()), syscall.LOCK_EX); err != nil {
 		return err
 	}
 	defer syscall.Flock(int(lf.Fd()), syscall.LOCK_UN)
 
-	// Re-check symlink under lock.
-	if err := rejectSymlink(path); err != nil {
+	// Re-check symlink on path and ancestors under lock.
+	if err := rejectSymlinkWithAncestors(path); err != nil {
 		return err
 	}
 
@@ -367,5 +478,9 @@ func atomicWriteFileFlocked(path string, data []byte) error {
 		os.Remove(tmpName)
 		return err
 	}
-	return os.Rename(tmpName, path)
+	if err := os.Rename(tmpName, path); err != nil {
+		os.Remove(tmpName)
+		return err
+	}
+	return fsyncDir(dir)
 }

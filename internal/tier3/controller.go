@@ -97,10 +97,11 @@ func NewHeldOutController(cfg ControllerConfig, cases []HiddenCase) (*HeldOutCon
 	if !isLowerHex64(strings.TrimSpace(cfg.ImmutableBaseDigest)) {
 		return nil, oath.NewGateError(oath.StatusPolicyViolation, oath.ReasonCacheIsolationViolation, "tier3 requires valid 64-hex immutable_base_digest", false, nil)
 	}
-	if cfg.SuiteDir != "" && cfg.CandidateWorkspace != "" {
-		if err := ensureOutsideWorkspace(cfg.SuiteDir, cfg.CandidateWorkspace); err != nil {
-			return nil, err
-		}
+	if strings.TrimSpace(cfg.SuiteDir) == "" || strings.TrimSpace(cfg.CandidateWorkspace) == "" {
+		return nil, oath.NewGateError(oath.StatusPolicyViolation, oath.ReasonPolicyViolation, "tier3 requires both suite_dir and candidate_workspace to be non-empty", false, nil)
+	}
+	if err := ensureOutsideWorkspace(cfg.SuiteDir, cfg.CandidateWorkspace); err != nil {
+		return nil, err
 	}
 	if len(cases) == 0 {
 		return nil, oath.NewGateError(oath.StatusPolicyViolation, oath.ReasonZeroTestSuite, "tier3 hidden suite must not be empty", false, nil)
@@ -109,14 +110,22 @@ func NewHeldOutController(cfg ControllerConfig, cases []HiddenCase) (*HeldOutCon
 	copied := make([]HiddenCase, len(cases))
 	idx := make(map[string]int, len(cases))
 	for i, c := range cases {
-		if strings.TrimSpace(c.ID) == "" {
+		id := strings.TrimSpace(c.ID)
+		if id == "" {
 			return nil, oath.NewGateError(oath.StatusPolicyViolation, oath.ReasonInvalidSignatureOrSchema, "tier3 case ID must not be empty", false, nil)
 		}
-		if _, dup := idx[c.ID]; dup {
-			return nil, oath.NewGateError(oath.StatusPolicyViolation, oath.ReasonInvalidSignatureOrSchema, fmt.Sprintf("duplicate tier3 case ID %q", c.ID), false, nil)
+		if strings.TrimSpace(c.Prompt) == "" {
+			return nil, oath.NewGateError(oath.StatusPolicyViolation, oath.ReasonInvalidSignatureOrSchema, fmt.Sprintf("tier3 case %q prompt must not be empty", id), false, nil)
 		}
+		if strings.TrimSpace(c.ExpectedAnswer) == "" {
+			return nil, oath.NewGateError(oath.StatusPolicyViolation, oath.ReasonInvalidSignatureOrSchema, fmt.Sprintf("tier3 case %q expected_answer must not be empty", id), false, nil)
+		}
+		if _, dup := idx[id]; dup {
+			return nil, oath.NewGateError(oath.StatusPolicyViolation, oath.ReasonInvalidSignatureOrSchema, fmt.Sprintf("duplicate tier3 case ID %q", id), false, nil)
+		}
+		c.ID = id
 		copied[i] = c
-		idx[c.ID] = i
+		idx[id] = i
 	}
 
 	return &HeldOutController{
@@ -148,7 +157,7 @@ func (h *HeldOutController) MarkExposedToAgent(caseID string) {
 func (h *HeldOutController) IsExposed(caseID string) bool {
 	h.mu.Lock()
 	defer h.mu.Unlock()
-	return h.exposedLedger[caseID]
+	return h.exposedLedger[strings.TrimSpace(caseID)]
 }
 
 // NextInteraction yields strictly ONE unexposed pending interaction at a time.
@@ -192,18 +201,19 @@ func (h *HeldOutController) SubmitResponse(sessionID, caseID, response string) (
 	h.mu.Lock()
 	defer h.mu.Unlock()
 
+	id := strings.TrimSpace(caseID)
 	if h.activeSession == "" || sessionID != h.activeSession {
 		return nil, oath.NewGateError(oath.StatusPolicyViolation, oath.ReasonPolicyViolation, "unauthorized session on tier3 submit", false, nil)
 	}
-	if h.pendingCaseID == "" || caseID != h.pendingCaseID {
+	if h.pendingCaseID == "" || id != h.pendingCaseID {
 		return nil, oath.NewGateError(oath.StatusPolicyViolation, oath.ReasonPolicyViolation, "response does not match active in-flight interaction", false, nil)
 	}
-	if h.exposedLedger[caseID] {
+	if h.exposedLedger[id] {
 		h.pendingCaseID = ""
 		return nil, oath.NewGateError(oath.StatusPolicyViolation, oath.ReasonPolicyViolation, "exposed case excluded from hidden evidence", false, nil)
 	}
 
-	idx, ok := h.caseIndex[caseID]
+	idx, ok := h.caseIndex[id]
 	if !ok {
 		h.pendingCaseID = ""
 		return nil, oath.NewGateError(oath.StatusPolicyViolation, oath.ReasonPolicyViolation, "unknown hidden case", false, nil)
@@ -214,13 +224,13 @@ func (h *HeldOutController) SubmitResponse(sessionID, caseID, response string) (
 	actualHash := sha256.Sum256([]byte(strings.TrimSpace(response)))
 	passed := expectedHash == actualHash
 
-	h.results[caseID] = passed
+	h.results[id] = passed
 	h.pendingCaseID = ""
 
 	if passed {
 		return &InteractionResult{
 			SessionID:  sessionID,
-			CaseID:     caseID,
+			CaseID:     id,
 			Passed:     true,
 			ReasonCode: oath.ReasonOK,
 		}, nil
@@ -228,7 +238,7 @@ func (h *HeldOutController) SubmitResponse(sessionID, caseID, response string) (
 	// Strictly opaque allowlisted reason code — zero answer key or prompt leakage (R52).
 	return &InteractionResult{
 		SessionID:  sessionID,
-		CaseID:     caseID,
+		CaseID:     id,
 		Passed:     false,
 		ReasonCode: oath.SafeReasonCode(oath.ReasonRequiredCaseFailed),
 	}, nil
@@ -284,17 +294,89 @@ func (h *HeldOutController) Summary() HeldOutSummary {
 	}
 }
 
-// SaveExposureLedger persists the exposure taint ledger atomically with Flock and symlink protection.
+// SaveExposureLedger monotonically unions in-memory and existing on-disk exposure taints
+// under exclusive Flock with full symlink/ancestor protection before atomic write (P0-30).
 func (h *HeldOutController) SaveExposureLedger(path string) error {
-	if err := rejectSymlinkTarget(path); err != nil {
+	if err := rejectSymlinkWithAncestors(path); err != nil {
 		return err
 	}
+	dir := filepath.Dir(path)
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		return err
+	}
+	if err := rejectSymlinkWithAncestors(dir); err != nil {
+		return err
+	}
+	lockPath := path + ".lock"
+	if err := rejectSymlinkTarget(lockPath); err != nil {
+		return err
+	}
+	lf, err := os.OpenFile(lockPath, os.O_CREATE|os.O_RDWR|syscall.O_NOFOLLOW, 0o600)
+	if err != nil {
+		if errors.Is(err, syscall.ELOOP) {
+			return oath.NewGateError(oath.StatusPolicyViolation, oath.ReasonEscapingSymlinkOrCollision, "refusing symlink lock file path", false, err)
+		}
+		return err
+	}
+	defer lf.Close()
+	linfo, err := lf.Stat()
+	if err != nil {
+		return err
+	}
+	if !linfo.Mode().IsRegular() {
+		return oath.NewGateError(oath.StatusPolicyViolation, oath.ReasonEscapingSymlinkOrCollision, "lock file must be a regular file", false, nil)
+	}
+	if err := syscall.Flock(int(lf.Fd()), syscall.LOCK_EX); err != nil {
+		return err
+	}
+	defer syscall.Flock(int(lf.Fd()), syscall.LOCK_UN)
+
+	// Re-verify target and parent dirs strictly under lock.
+	if err := rejectSymlinkWithAncestors(path); err != nil {
+		return err
+	}
+
+	merged := make(map[string]bool)
+	// Read existing on-disk ledger (if present) and union monotonically.
+	existingRaw, err := os.ReadFile(path)
+	if err != nil && !errors.Is(err, os.ErrNotExist) {
+		return err
+	}
+	if err == nil {
+		var existing exposureLedgerFile
+		if err := receipt.DecodeStrictJSON(existingRaw, &existing); err != nil {
+			return err
+		}
+		if existing.SchemaVersion != "oath.tier3-exposure/v1" {
+			return oath.NewGateError(oath.StatusPolicyViolation, oath.ReasonInvalidSignatureOrSchema, "invalid tier3 exposure ledger schema_version", false, nil)
+		}
+		for _, id := range existing.ExposedIDs {
+			if t := strings.TrimSpace(id); t != "" {
+				merged[t] = true
+			}
+		}
+	}
+
+	// Merge in-memory taints and propagate any newly seen on-disk taints back into memory.
 	h.mu.Lock()
-	ids := make([]string, 0, len(h.exposedLedger))
 	for id := range h.exposedLedger {
-		ids = append(ids, id)
+		if t := strings.TrimSpace(id); t != "" {
+			merged[t] = true
+		}
+	}
+	for id := range merged {
+		h.exposedLedger[id] = true
+		delete(h.results, id)
+		if h.pendingCaseID == id {
+			h.pendingCaseID = ""
+		}
 	}
 	h.mu.Unlock()
+
+	ids := make([]string, 0, len(merged))
+	for id := range merged {
+		ids = append(ids, id)
+	}
 	sort.Strings(ids)
 
 	doc := exposureLedgerFile{
@@ -309,12 +391,12 @@ func (h *HeldOutController) SaveExposureLedger(path string) error {
 	if err != nil {
 		return err
 	}
-	return atomicWriteWithFlock(path, raw)
+	return writeAtomicInDir(dir, path, raw)
 }
 
 // LoadExposureLedger loads and merges persisted exposure taints into the controller.
 func (h *HeldOutController) LoadExposureLedger(path string) error {
-	if err := rejectSymlinkTarget(path); err != nil {
+	if err := rejectSymlinkWithAncestors(path); err != nil {
 		return err
 	}
 	raw, err := os.ReadFile(path)
@@ -334,6 +416,38 @@ func (h *HeldOutController) LoadExposureLedger(path string) error {
 	return nil
 }
 
+func resolveDeepestExisting(absPath string) (string, error) {
+	clean := filepath.Clean(absPath)
+	var tail []string
+	cur := clean
+	for {
+		resolved, err := filepath.EvalSymlinks(cur)
+		if err == nil {
+			for i := len(tail) - 1; i >= 0; i-- {
+				resolved = filepath.Join(resolved, tail[i])
+			}
+			return filepath.Clean(resolved), nil
+		}
+		if !errors.Is(err, os.ErrNotExist) {
+			return "", err
+		}
+		parent := filepath.Dir(cur)
+		if parent == cur {
+			return clean, nil
+		}
+		tail = append(tail, filepath.Base(cur))
+		cur = parent
+	}
+}
+
+func isPathContained(base, target string) bool {
+	rel, err := filepath.Rel(base, target)
+	if err != nil {
+		return true // Fail closed on uncomputable relative path.
+	}
+	return rel == "." || (!strings.HasPrefix(rel, ".."+string(os.PathSeparator)) && rel != "..")
+}
+
 func ensureOutsideWorkspace(suiteDir, candWorkspace string) error {
 	absSuite, err := filepath.Abs(suiteDir)
 	if err != nil {
@@ -343,23 +457,16 @@ func ensureOutsideWorkspace(suiteDir, candWorkspace string) error {
 	if err != nil {
 		return oath.NewGateError(oath.StatusPolicyViolation, oath.ReasonEscapingSymlinkOrCollision, "cannot resolve candidate_workspace", false, err)
 	}
-	realSuite, err := filepath.EvalSymlinks(absSuite)
+	realSuite, err := resolveDeepestExisting(absSuite)
 	if err != nil {
-		if !errors.Is(err, os.ErrNotExist) {
-			return oath.NewGateError(oath.StatusPolicyViolation, oath.ReasonEscapingSymlinkOrCollision, "cannot eval symlinks on suite_dir", false, err)
-		}
-		realSuite = absSuite
+		return oath.NewGateError(oath.StatusPolicyViolation, oath.ReasonEscapingSymlinkOrCollision, "cannot eval symlinks on suite_dir", false, err)
 	}
-	realCand, err := filepath.EvalSymlinks(absCand)
+	realCand, err := resolveDeepestExisting(absCand)
 	if err != nil {
-		if !errors.Is(err, os.ErrNotExist) {
-			return oath.NewGateError(oath.StatusPolicyViolation, oath.ReasonEscapingSymlinkOrCollision, "cannot eval symlinks on candidate_workspace", false, err)
-		}
-		realCand = absCand
+		return oath.NewGateError(oath.StatusPolicyViolation, oath.ReasonEscapingSymlinkOrCollision, "cannot eval symlinks on candidate_workspace", false, err)
 	}
-	rel, err := filepath.Rel(realCand, realSuite)
-	if err == nil && (rel == "." || (!strings.HasPrefix(rel, ".."+string(os.PathSeparator)) && rel != "..")) {
-		return oath.NewGateError(oath.StatusPolicyViolation, oath.ReasonPolicyViolation, "tier3 suite_dir must reside strictly outside candidate_workspace", false, nil)
+	if isPathContained(realCand, realSuite) || isPathContained(realSuite, realCand) {
+		return oath.NewGateError(oath.StatusPolicyViolation, oath.ReasonPolicyViolation, "tier3 suite_dir and candidate_workspace must be strictly disjoint (neither may contain the other)", false, nil)
 	}
 	return nil
 }
@@ -375,22 +482,35 @@ func rejectSymlinkTarget(path string) error {
 	return nil
 }
 
-func atomicWriteWithFlock(path string, data []byte) error {
-	dir := filepath.Dir(path)
-	if err := os.MkdirAll(dir, 0o700); err != nil {
-		return err
-	}
-	lockPath := path + ".lock"
-	lf, err := os.OpenFile(lockPath, os.O_CREATE|os.O_RDWR, 0o600)
+func rejectSymlinkWithAncestors(path string) error {
+	abs, err := filepath.Abs(path)
 	if err != nil {
 		return err
 	}
-	defer lf.Close()
-	if err := syscall.Flock(int(lf.Fd()), syscall.LOCK_EX); err != nil {
+	cur := abs
+	for {
+		if err := rejectSymlinkTarget(cur); err != nil {
+			return err
+		}
+		parent := filepath.Dir(cur)
+		if parent == cur {
+			break
+		}
+		cur = parent
+	}
+	return nil
+}
+
+func fsyncDir(dir string) error {
+	df, err := os.Open(dir)
+	if err != nil {
 		return err
 	}
-	defer syscall.Flock(int(lf.Fd()), syscall.LOCK_UN)
+	defer df.Close()
+	return df.Sync()
+}
 
+func writeAtomicInDir(dir, path string, data []byte) error {
 	tmp, err := os.CreateTemp(dir, ".tier3-tmp-*")
 	if err != nil {
 		return err
@@ -410,7 +530,11 @@ func atomicWriteWithFlock(path string, data []byte) error {
 		os.Remove(tmpName)
 		return err
 	}
-	return os.Rename(tmpName, path)
+	if err := os.Rename(tmpName, path); err != nil {
+		os.Remove(tmpName)
+		return err
+	}
+	return fsyncDir(dir)
 }
 
 func isLowerHex64(s string) bool {

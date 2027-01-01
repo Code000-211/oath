@@ -1,11 +1,15 @@
 package review
 
 import (
+	"encoding/json"
 	"fmt"
+	"slices"
 	"sort"
 	"strings"
 	"time"
+	"unicode/utf8"
 
+	"github.com/Code000-211/oath/internal/gitplumb"
 	"github.com/Code000-211/oath/internal/receipt"
 	"github.com/Code000-211/oath/pkg/oath"
 )
@@ -18,7 +22,107 @@ type CompositionRule struct {
 	OrderedChangeIDs             []string
 	AuthorizedCombinedSpecDigest string
 	AuthorizedDisjointSpecDigest string
+	AllowedSigners               []oath.SignerIdentity
+	RuleActor                    string
+	RuleActorRole                string
+	RuleAuthorizationProof       string
 	ComputeCombinedSpecDigest    func(parentSpecDigest string, ordered []oath.AssignmentRecord) string
+}
+
+// CompositionRulePayload produces the canonical RFC 8785 JSON payload signed
+// by a human approver authorizing an overlapping multi-assignment composition rule.
+func CompositionRulePayload(parentSpecDigest string, rule CompositionRule) ([]byte, error) {
+	payload := struct {
+		ParentSpecDigest             string   `json:"parent_spec_digest"`
+		OrderedChangeIDs             []string `json:"ordered_change_ids"`
+		AuthorizedCombinedSpecDigest string   `json:"authorized_combined_spec_digest"`
+		Actor                        string   `json:"actor"`
+		ActorRole                    string   `json:"actor_role"`
+	}{
+		ParentSpecDigest:             parentSpecDigest,
+		OrderedChangeIDs:             rule.OrderedChangeIDs,
+		AuthorizedCombinedSpecDigest: rule.AuthorizedCombinedSpecDigest,
+		Actor:                        rule.RuleActor,
+		ActorRole:                    rule.RuleActorRole,
+	}
+	raw, err := json.Marshal(payload)
+	if err != nil {
+		return nil, err
+	}
+	return receipt.CanonicalizeJSON(raw)
+}
+
+// VerifyCompositionRuleProof cryptographically verifies rule.RuleAuthorizationProof
+// against rule.AllowedSigners for overlapping multi-assignment composition rules.
+func VerifyCompositionRuleProof(parentSpecDigest string, rule CompositionRule, now time.Time) error {
+	proof := strings.TrimSpace(rule.RuleAuthorizationProof)
+	if proof == "" {
+		return oath.NewGateError(oath.StatusPolicyViolation, oath.ReasonAssignmentInvalid,
+			"missing composition rule authorization_proof for overlapping assignments", false, nil)
+	}
+	if !isAllowedHumanRole(rule.RuleActorRole) {
+		return oath.NewGateError(oath.StatusPolicyViolation, oath.ReasonAssignmentInvalid,
+			fmt.Sprintf("unauthorized composition rule actor_role %q", rule.RuleActorRole), false, nil)
+	}
+	if strings.TrimSpace(rule.RuleActor) == "" {
+		return oath.NewGateError(oath.StatusPolicyViolation, oath.ReasonAssignmentInvalid,
+			"missing composition rule actor", false, nil)
+	}
+	if now.IsZero() {
+		now = time.Now().UTC()
+	}
+	msg, err := CompositionRulePayload(parentSpecDigest, rule)
+	if err != nil {
+		return oath.NewGateError(oath.StatusPolicyViolation, oath.ReasonAssignmentInvalid,
+			"canonicalize composition rule payload", false, err)
+	}
+
+	revokedKeys := make(map[string]bool)
+	for _, s := range rule.AllowedSigners {
+		if !s.Revoked {
+			continue
+		}
+		if _, keyID, err := receipt.ParseOpenSSHPublicKey(s.PublicKey); err == nil {
+			revokedKeys[keyID] = true
+		}
+	}
+
+	var matchedRevoked bool
+	for _, s := range rule.AllowedSigners {
+		pub, keyID, err := receipt.ParseOpenSSHPublicKey(s.PublicKey)
+		if err != nil {
+			continue
+		}
+		if err := receipt.VerifySSHSIG([]byte(proof), pub, oath.SSHSIGNamespaceApproval, msg); err != nil {
+			continue
+		}
+		if s.Revoked || revokedKeys[keyID] {
+			matchedRevoked = true
+			continue
+		}
+		if !isAllowedHumanRole(s.Role) {
+			continue
+		}
+		if len(s.Namespaces) > 0 && !slices.Contains(s.Namespaces, oath.SSHSIGNamespaceApproval) {
+			continue
+		}
+		if s.ValidAfter != nil && now.Before(*s.ValidAfter) {
+			continue
+		}
+		if s.ValidBefore != nil && !now.Before(*s.ValidBefore) {
+			continue
+		}
+		if s.Principal != rule.RuleActor {
+			continue
+		}
+		return nil
+	}
+	if matchedRevoked {
+		return oath.NewGateError(oath.StatusPolicyViolation, oath.ReasonAssignmentInvalid,
+			"composition rule authorization_proof signed by revoked key", false, nil)
+	}
+	return oath.NewGateError(oath.StatusPolicyViolation, oath.ReasonAssignmentInvalid,
+		"composition rule authorization_proof failed cryptographic SSHSIG verification against allowed_signers", false, nil)
 }
 
 // ComposeAssignments resolves multiple contributing protected assignments when
@@ -76,7 +180,7 @@ func ComposeAssignments(
 		return res, nil
 	}
 
-	// Detect omitted contributing assignments even when len(snap.Assignments) drops to 0 or 1.
+	// Detect duplicate, omitted, AND unexpected extra contributing assignments.
 	byChangeID, err := indexAssignmentsByChangeID(snap.Assignments)
 	if err != nil {
 		res.Status = oath.StatusPolicyViolation
@@ -110,6 +214,26 @@ func ComposeAssignments(
 				return res, nil
 			}
 		}
+		if len(byChangeID) != len(expectedSeen) {
+			extra := make([]string, 0, len(byChangeID)-len(expectedSeen))
+			for id := range byChangeID {
+				if !expectedSeen[id] {
+					extra = append(extra, id)
+				}
+			}
+			sort.Strings(extra)
+			res.Status = oath.StatusPolicyViolation
+			res.ReasonCode = oath.ReasonAuthoritativeConflict
+			for _, id := range extra {
+				res.OpenDecisions = append(res.OpenDecisions, oath.OpenDecision{
+					ID:         "assignment-unexpected:" + id,
+					Kind:       "prerequisite",
+					Summary:    fmt.Sprintf("unexpected extra contributing assignment %q not in expected_assignment_ids", id),
+					ReasonCode: oath.ReasonAuthoritativeConflict,
+				})
+			}
+			return res, nil
+		}
 	}
 
 	// Single-assignment or empty snapshot delegates to single-assignment Core resolver.
@@ -117,7 +241,24 @@ func ComposeAssignments(
 		return NewResolver(nil).ResolveHandoff(pol, snap, parentSpecDigest, candidateSpecDigest, detachedSpecDigest, now)
 	}
 
-	// Validate EVERY contributing assignment independently.
+	// Cryptographic verification is required in Mode B2, when RequirePersonalSig is set,
+	// or whenever AllowedSigners is provided.
+	requireCrypto := len(rule.AllowedSigners) > 0 || (pol != nil && (pol.Mode == oath.ModeEnforced || pol.RequirePersonalSig))
+	if requireCrypto && len(rule.AllowedSigners) == 0 {
+		res.Status = oath.StatusPolicyViolation
+		res.ReasonCode = oath.ReasonAssignmentInvalid
+		return res, nil
+	}
+
+	// Validate ALL contributing assignments BEFORE returning AssignmentPending so
+	// StatusPolicyViolation / StatusFailed / StatusStale / StatusInconclusive
+	// ALWAYS take precedence over StatusReviewRequired!
+	var (
+		firstFailed       *oath.HandoffResolution
+		firstStale        *oath.HandoffResolution
+		firstInconclusive *oath.HandoffResolution
+		pendingDecisions  []oath.OpenDecision
+	)
 	for _, rec := range snap.Assignments {
 		if pol != nil {
 			if pol.ProjectID != "" && rec.Key.ProjectID != pol.ProjectID {
@@ -132,65 +273,140 @@ func ComposeAssignments(
 			}
 		}
 		if rec.Key.Provider == "" || rec.Key.ChangeID == "" || rec.EventID == "" || rec.Actor == "" {
-			res.Status = oath.StatusInconclusive
+			if firstInconclusive == nil {
+				firstInconclusive = &oath.HandoffResolution{
+					Snapshot:           snap,
+					Status:             oath.StatusInconclusive,
+					ReasonCode:         oath.ReasonAssignmentInvalid,
+					ExpectedSpecDigest: parentSpecDigest,
+					ActualSpecDigest:   actualSpec,
+				}
+			}
+			continue
+		}
+		// Strictly validate scope before disjointness checks.
+		if _, ok := validateAndNormalizeScope(rec.Scope); !ok {
+			res.Status = oath.StatusPolicyViolation
 			res.ReasonCode = oath.ReasonAssignmentInvalid
 			return res, nil
 		}
 		switch rec.State {
 		case oath.AssignmentPending:
 			if rec.ParentSpecDigest != parentSpecDigest {
-				res.Status = oath.StatusStale
-				res.ReasonCode = oath.ReasonSpecAdvanced
-				res.NeedsSpecChange = true
-				return res, nil
+				if firstStale == nil {
+					firstStale = &oath.HandoffResolution{
+						Snapshot:           snap,
+						Status:             oath.StatusStale,
+						ReasonCode:         oath.ReasonSpecAdvanced,
+						ExpectedSpecDigest: parentSpecDigest,
+						ActualSpecDigest:   actualSpec,
+						NeedsSpecChange:    true,
+					}
+				}
+				continue
 			}
-			res.Status = oath.StatusReviewRequired
-			res.ReasonCode = oath.ReasonAssignmentPending
-			res.NeedsSpecChange = true
-			res.OpenDecisions = append(res.OpenDecisions, oath.OpenDecision{
+			pendingDecisions = append(pendingDecisions, oath.OpenDecision{
 				ID:         "assignment-pending:" + rec.Key.ChangeID,
 				Kind:       "meaning",
 				Summary:    fmt.Sprintf("contributing assignment %s (rev %d) is pending approval", rec.Key.ChangeID, rec.Revision),
 				Scope:      rec.Scope,
 				ReasonCode: oath.ReasonAssignmentPending,
 			})
-			return res, nil
+			continue
 		case oath.AssignmentApproved:
 		default:
-			res.Status = oath.StatusFailed
-			res.ReasonCode = oath.ReasonAssignmentInvalid
-			return res, nil
+			if firstFailed == nil {
+				firstFailed = &oath.HandoffResolution{
+					Snapshot:           snap,
+					Status:             oath.StatusFailed,
+					ReasonCode:         oath.ReasonAssignmentInvalid,
+					ExpectedSpecDigest: parentSpecDigest,
+					ActualSpecDigest:   actualSpec,
+				}
+			}
+			continue
 		}
 
 		if rec.Revoked {
-			res.Status = oath.StatusFailed
+			res.Status = oath.StatusPolicyViolation
 			res.ReasonCode = oath.ReasonAssignmentInvalid
 			return res, nil
 		}
 		if rec.ExpiresAt != nil && !now.Before(*rec.ExpiresAt) {
-			res.Status = oath.StatusFailed
-			res.ReasonCode = oath.ReasonWaiverExpired
-			return res, nil
+			if firstFailed == nil {
+				firstFailed = &oath.HandoffResolution{
+					Snapshot:           snap,
+					Status:             oath.StatusFailed,
+					ReasonCode:         oath.ReasonWaiverExpired,
+					ExpectedSpecDigest: parentSpecDigest,
+					ActualSpecDigest:   actualSpec,
+				}
+			}
+			continue
 		}
-		if !isAllowedHumanRole(rec.ActorRole) || rec.AuthorizationProof == "" {
-			res.Status = oath.StatusFailed
-			res.ReasonCode = oath.ReasonAssignmentInvalid
-			return res, nil
+		if !isAllowedHumanRole(rec.ActorRole) || strings.TrimSpace(rec.AuthorizationProof) == "" {
+			if firstFailed == nil {
+				firstFailed = &oath.HandoffResolution{
+					Snapshot:           snap,
+					Status:             oath.StatusFailed,
+					ReasonCode:         oath.ReasonAssignmentInvalid,
+					ExpectedSpecDigest: parentSpecDigest,
+					ActualSpecDigest:   actualSpec,
+				}
+			}
+			continue
+		}
+		if requireCrypto {
+			if err := VerifyAssignmentApprovalProof(rec, rule.AllowedSigners, now); err != nil {
+				res.Status = oath.StatusPolicyViolation
+				res.ReasonCode = oath.ReasonAssignmentInvalid
+				return res, nil
+			}
 		}
 		if rec.EffectiveSpecDigest == "" || rec.ProposalDigest == "" || rec.CanonicalDeltaDigest == "" || rec.RenderedRevisionHash == "" {
-			res.Status = oath.StatusInconclusive
-			res.ReasonCode = oath.ReasonAssignmentInvalid
-			return res, nil
+			if firstInconclusive == nil {
+				firstInconclusive = &oath.HandoffResolution{
+					Snapshot:           snap,
+					Status:             oath.StatusInconclusive,
+					ReasonCode:         oath.ReasonAssignmentInvalid,
+					ExpectedSpecDigest: parentSpecDigest,
+					ActualSpecDigest:   actualSpec,
+				}
+			}
+			continue
 		}
 		if rec.ParentSpecDigest != parentSpecDigest {
-			res.Status = oath.StatusStale
-			res.ReasonCode = oath.ReasonSpecAdvanced
-			res.NeedsSpecChange = true
-			return res, nil
+			if firstStale == nil {
+				firstStale = &oath.HandoffResolution{
+					Snapshot:           snap,
+					Status:             oath.StatusStale,
+					ReasonCode:         oath.ReasonSpecAdvanced,
+					ExpectedSpecDigest: parentSpecDigest,
+					ActualSpecDigest:   actualSpec,
+					NeedsSpecChange:    true,
+				}
+			}
+			continue
 		}
 	}
+	if firstFailed != nil {
+		return firstFailed, nil
+	}
+	if firstStale != nil {
+		return firstStale, nil
+	}
+	if firstInconclusive != nil {
+		return firstInconclusive, nil
+	}
+	if len(pendingDecisions) > 0 {
+		res.Status = oath.StatusReviewRequired
+		res.ReasonCode = oath.ReasonAssignmentPending
+		res.NeedsSpecChange = true
+		res.OpenDecisions = pendingDecisions
+		return res, nil
+	}
 
-	// Determine scope disjointness across all contributing assignments.
+	// Determine scope disjointness across all contributing assignments using strictly normalized scopes.
 	disjoint := allScopesPairwiseDisjoint(snap.Assignments)
 
 	var (
@@ -204,22 +420,20 @@ func ComposeAssignments(
 		sort.Slice(orderedRecords, func(i, j int) bool {
 			return orderedRecords[i].Key.ChangeID < orderedRecords[j].Key.ChangeID
 		})
+		// ALWAYS recompute combined expected spec (defaults to ComputeDefaultCombinedSpecDigest).
 		computed := computeExpectedCombinedSpecDigest(parentSpecDigest, orderedRecords, rule.ComputeCombinedSpecDigest)
-		if rule.AuthorizedDisjointSpecDigest != "" {
-			if rule.ComputeCombinedSpecDigest != nil && computed != rule.AuthorizedDisjointSpecDigest {
-				res.Status = oath.StatusPolicyViolation
-				res.ReasonCode = oath.ReasonSpecMismatch
-				res.ExpectedSpecDigest = rule.AuthorizedDisjointSpecDigest
-				res.NeedsSpecChange = true
-				return res, nil
-			}
-			expectedDigest = rule.AuthorizedDisjointSpecDigest
-		} else {
-			expectedDigest = computed
+		if rule.AuthorizedDisjointSpecDigest != "" && computed != rule.AuthorizedDisjointSpecDigest {
+			res.Status = oath.StatusPolicyViolation
+			res.ReasonCode = oath.ReasonSpecMismatch
+			res.ExpectedSpecDigest = rule.AuthorizedDisjointSpecDigest
+			res.NeedsSpecChange = true
+			return res, nil
 		}
+		expectedDigest = computed
 	} else {
 		// Overlapping scopes (or parallel disjoint mode disabled) require explicit
-		// authorized ordering AND explicit authorized combined delta digest.
+		// authorized ordering, explicit authorized combined delta digest, recomputation,
+		// AND authorization proof for the overlapping composition rule.
 		if len(rule.OrderedChangeIDs) == 0 || strings.TrimSpace(rule.AuthorizedCombinedSpecDigest) == "" {
 			res.Status = oath.StatusPolicyViolation
 			res.ReasonCode = oath.ReasonMultiAssignmentUnsupported
@@ -233,15 +447,27 @@ func ComposeAssignments(
 			res.NeedsSpecChange = true
 			return res, nil
 		}
-		if rule.ComputeCombinedSpecDigest != nil {
-			computed := rule.ComputeCombinedSpecDigest(parentSpecDigest, orderedRecords)
-			if computed != rule.AuthorizedCombinedSpecDigest {
-				res.Status = oath.StatusFailed
-				res.ReasonCode = oath.ReasonSpecMismatch
-				res.ExpectedSpecDigest = rule.AuthorizedCombinedSpecDigest
+		// ALWAYS recompute combined expected spec (defaults to ComputeDefaultCombinedSpecDigest).
+		computed := computeExpectedCombinedSpecDigest(parentSpecDigest, orderedRecords, rule.ComputeCombinedSpecDigest)
+		if computed != rule.AuthorizedCombinedSpecDigest {
+			res.Status = oath.StatusFailed
+			res.ReasonCode = oath.ReasonSpecMismatch
+			res.ExpectedSpecDigest = rule.AuthorizedCombinedSpecDigest
+			res.NeedsSpecChange = true
+			return res, nil
+		}
+		if requireCrypto {
+			if err := VerifyCompositionRuleProof(parentSpecDigest, rule, now); err != nil {
+				res.Status = oath.StatusPolicyViolation
+				res.ReasonCode = oath.ReasonAssignmentInvalid
 				res.NeedsSpecChange = true
 				return res, nil
 			}
+		} else if strings.TrimSpace(rule.RuleAuthorizationProof) == "" {
+			res.Status = oath.StatusPolicyViolation
+			res.ReasonCode = oath.ReasonAssignmentInvalid
+			res.NeedsSpecChange = true
+			return res, nil
 		}
 		expectedDigest = rule.AuthorizedCombinedSpecDigest
 	}
@@ -288,9 +514,10 @@ func ComputeDefaultCombinedSpecDigest(parentSpecDigest string, ordered []oath.As
 		Deltas:           make([]deltaItem, 0, len(ordered)),
 	}
 	for _, rec := range ordered {
+		normScope, _ := validateAndNormalizeScope(rec.Scope)
 		payload.Deltas = append(payload.Deltas, deltaItem{
 			ChangeID:             rec.Key.ChangeID,
-			Scope:                normalizeScope(rec.Scope),
+			Scope:                normScope,
 			CanonicalDeltaDigest: rec.CanonicalDeltaDigest,
 			EffectiveSpecDigest:  rec.EffectiveSpecDigest,
 		})
@@ -346,13 +573,13 @@ func orderAssignmentsExactly(byID map[string]oath.AssignmentRecord, orderedIDs [
 
 func allScopesPairwiseDisjoint(assignments []oath.AssignmentRecord) bool {
 	for i := 0; i < len(assignments); i++ {
-		sa := normalizeScope(assignments[i].Scope)
-		if sa == "" {
+		sa, okA := validateAndNormalizeScope(assignments[i].Scope)
+		if !okA {
 			return false
 		}
 		for j := i + 1; j < len(assignments); j++ {
-			sb := normalizeScope(assignments[j].Scope)
-			if sb == "" || scopesOverlap(sa, sb) {
+			sb, okB := validateAndNormalizeScope(assignments[j].Scope)
+			if !okB || scopesOverlap(sa, sb) {
 				return false
 			}
 		}
@@ -360,10 +587,26 @@ func allScopesPairwiseDisjoint(assignments []oath.AssignmentRecord) bool {
 	return true
 }
 
-func normalizeScope(s string) string {
-	s = strings.TrimSpace(strings.ReplaceAll(s, "\\", "/"))
-	s = strings.Trim(s, "/")
-	return strings.ToLower(s)
+func validateAndNormalizeScope(s string) (string, bool) {
+	if s == "" || !utf8.ValidString(s) {
+		return "", false
+	}
+	if strings.TrimSpace(s) != s {
+		return "", false
+	}
+	for _, r := range s {
+		if r < 0x20 || r == 0x7f {
+			return "", false
+		}
+		switch r {
+		case '*', '?', '[', ']', '{', '}', ',', '\\':
+			return "", false
+		}
+	}
+	if gitplumb.IsEscapingRelPath(s) {
+		return "", false
+	}
+	return gitplumb.CanonicalCollisionKey(s), true
 }
 
 func scopesOverlap(a, b string) bool {

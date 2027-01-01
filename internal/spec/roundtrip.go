@@ -77,15 +77,57 @@ type RoundtripQueries struct {
 	UsedTranslationLLM    bool   `json:"used_translation_llm"`
 }
 
-// forbiddenFormulaDirectives rejects SMT-LIB commands embedded inside raw formula terms.
-var forbiddenFormulaDirectives = []string{
-	"(check-sat",
-	"(exit",
-	"(reset",
-	"(set-option",
-	"(get-model",
-	"(echo",
-	"(set-logic",
+// forbiddenFormulaCommands rejects SMT-LIB command heads embedded inside terms/subexpressions.
+var forbiddenFormulaCommands = map[string]bool{
+	"check-sat":             true,
+	"check-sat-assuming":    true,
+	"exit":                  true,
+	"reset":                 true,
+	"reset-assertions":      true,
+	"set-option":            true,
+	"set-info":              true,
+	"set-logic":             true,
+	"get-model":             true,
+	"get-value":             true,
+	"get-assertions":        true,
+	"get-assignment":        true,
+	"get-proof":             true,
+	"get-unsat-assumptions": true,
+	"get-unsat-core":        true,
+	"get-info":              true,
+	"get-option":            true,
+	"echo":                  true,
+	"assert":                true,
+	"push":                  true,
+	"pop":                   true,
+	"include":               true,
+	"simplify":              true,
+	"eval":                  true,
+}
+
+var allowedSharedSigHeads = map[string]bool{
+	"declare-const":     true,
+	"declare-fun":       true,
+	"declare-sort":      true,
+	"declare-datatype":  true,
+	"declare-datatypes": true,
+}
+
+var allowedDomainHeads = map[string]bool{
+	"declare-const":     true,
+	"declare-fun":       true,
+	"declare-sort":      true,
+	"declare-datatype":  true,
+	"declare-datatypes": true,
+	"define-sort":       true,
+	"assert":            true,
+}
+
+type smtExpr struct {
+	isList bool
+	isStr  bool
+	atom   string
+	list   []smtExpr
 }
 
 // GenerateRoundtripQueries deterministically synthesizes SMT-LIB equivalence
@@ -136,7 +178,7 @@ func GenerateRoundtripQueries(in RoundtripInput) (*RoundtripQueries, error) {
 		}
 	}
 
-	// Validate formula bytes as clean, balanced UTF-8 SMT-LIB terms free of control directives.
+	// Validate formula bytes as single, well-formed UTF-8 SMT-LIB terms free of commands.
 	origStr, err := validateSMTTerm("original_formula_bytes", in.OriginalFormulaBytes)
 	if err != nil {
 		return nil, err
@@ -152,18 +194,27 @@ func GenerateRoundtripQueries(in RoundtripInput) (*RoundtripQueries, error) {
 			return nil, err
 		}
 	}
-	if !utf8.ValidString(in.SharedSignature) || !utf8.ValidString(in.Domain) {
-		return nil, oath.NewGateError(oath.StatusPolicyViolation, oath.ReasonInvalidSignatureOrSchema, "roundtrip signature and domain must be valid UTF-8", false, nil)
+	sigStr, err := validateSharedSignature(in.SharedSignature)
+	if err != nil {
+		return nil, err
 	}
-	if strings.Contains(strings.ToLower(in.SharedSignature), "(check-sat") || strings.Contains(strings.ToLower(in.Domain), "(check-sat") {
-		return nil, oath.NewGateError(oath.StatusPolicyViolation, oath.ReasonPolicyViolation, "shared_signature and domain must not embed (check-sat)", false, nil)
+	domStr, err := validateDomain(in.Domain)
+	if err != nil {
+		return nil, err
 	}
 
 	// Validate typed statement mapping and check coverage of required statements.
 	seenStmt := make(map[string]bool, len(in.StatementMappings))
+	leafID := strings.TrimSpace(in.LeafID)
 	for _, m := range in.StatementMappings {
 		if strings.TrimSpace(m.StatementID) == "" || strings.TrimSpace(m.NodeID) == "" || strings.TrimSpace(m.FormulaTerm) == "" {
 			return nil, oath.NewGateError(oath.StatusPolicyViolation, oath.ReasonInvalidSignatureOrSchema, "roundtrip statement mapping requires non-empty statement_id, node_id, and formula_term", false, nil)
+		}
+		if strings.TrimSpace(m.NodeID) != leafID {
+			return nil, oath.NewGateError(oath.StatusPolicyViolation, oath.ReasonPolicyViolation, fmt.Sprintf("roundtrip statement mapping %q node_id %q != leaf_id %q", m.StatementID, m.NodeID, leafID), false, nil)
+		}
+		if _, err := validateSMTTerm(fmt.Sprintf("statement_mappings[%s].formula_term", m.StatementID), []byte(m.FormulaTerm)); err != nil {
+			return nil, err
 		}
 		if !allowedStatementMappingKinds[m.Kind] {
 			return nil, oath.NewGateError(oath.StatusPolicyViolation, oath.ReasonInvalidSignatureOrSchema, fmt.Sprintf("roundtrip statement mapping %q has unknown kind %q", m.StatementID, m.Kind), false, nil)
@@ -187,9 +238,9 @@ func GenerateRoundtripQueries(in RoundtripInput) (*RoundtripQueries, error) {
 	eqBuf.WriteString("; leaf: ")
 	eqBuf.WriteString(sanitizeComment(in.LeafID))
 	eqBuf.WriteString("\n")
-	eqBuf.WriteString(strings.TrimSpace(in.SharedSignature))
+	eqBuf.WriteString(sigStr)
 	eqBuf.WriteString("\n")
-	eqBuf.WriteString(strings.TrimSpace(in.Domain))
+	eqBuf.WriteString(domStr)
 	eqBuf.WriteString("\n")
 	eqBuf.WriteString("(define-fun _oath_orig () Bool ")
 	eqBuf.WriteString(origStr)
@@ -209,9 +260,9 @@ func GenerateRoundtripQueries(in RoundtripInput) (*RoundtripQueries, error) {
 	satBuf.WriteString("; leaf: ")
 	satBuf.WriteString(sanitizeComment(in.LeafID))
 	satBuf.WriteString("\n")
-	satBuf.WriteString(strings.TrimSpace(in.SharedSignature))
+	satBuf.WriteString(sigStr)
 	satBuf.WriteString("\n")
-	satBuf.WriteString(strings.TrimSpace(in.Domain))
+	satBuf.WriteString(domStr)
 	satBuf.WriteString("\n")
 	satBuf.WriteString("(assert ")
 	satBuf.WriteString(premiseStr)
@@ -236,8 +287,8 @@ func GenerateRoundtripQueries(in RoundtripInput) (*RoundtripQueries, error) {
 	}{
 		Generator: RoundtripGeneratorVersion,
 		LeafID:    in.LeafID,
-		Signature: strings.TrimSpace(in.SharedSignature),
-		Domain:    strings.TrimSpace(in.Domain),
+		Signature: sigStr,
+		Domain:    domStr,
 		OrigSHA:   sha256Hex(in.OriginalFormulaBytes),
 		ReconSHA:  sha256Hex(in.ReconstructedFormulaBytes),
 		PremSHA:   sha256Hex([]byte(premiseStr)),
@@ -270,44 +321,331 @@ func validateSMTTerm(field string, raw []byte) (string, error) {
 		return "", oath.NewGateError(oath.StatusPolicyViolation, oath.ReasonInvalidSignatureOrSchema, fmt.Sprintf("%s must be valid UTF-8", field), false, nil)
 	}
 	s := strings.TrimSpace(string(raw))
-	if s == "" {
-		return "", oath.NewGateError(oath.StatusPolicyViolation, oath.ReasonInvalidSignatureOrSchema, fmt.Sprintf("%s must not be empty", field), false, nil)
+	if s == "" || strings.IndexByte(s, 0) >= 0 {
+		return "", oath.NewGateError(oath.StatusPolicyViolation, oath.ReasonInvalidSignatureOrSchema, fmt.Sprintf("%s must not be empty or contain NUL bytes", field), false, nil)
 	}
-	lower := strings.ToLower(s)
-	for _, dir := range forbiddenFormulaDirectives {
-		if strings.Contains(lower, dir) {
-			return "", oath.NewGateError(oath.StatusPolicyViolation, oath.ReasonPolicyViolation, fmt.Sprintf("%s contains forbidden SMT-LIB directive %q", field, dir), false, nil)
-		}
+	exprs, err := parseSMTLibExprs(field, s)
+	if err != nil {
+		return "", err
 	}
-	depth := 0
-	inString := false
-	for i := 0; i < len(s); i++ {
-		c := s[i]
-		if c == '"' {
-			if inString && i+1 < len(s) && s[i+1] == '"' {
-				i++
-				continue
-			}
-			inString = !inString
-			continue
-		}
-		if inString {
-			continue
-		}
-		switch c {
-		case '(':
-			depth++
-		case ')':
-			depth--
-			if depth < 0 {
-				return "", oath.NewGateError(oath.StatusPolicyViolation, oath.ReasonInvalidSignatureOrSchema, fmt.Sprintf("%s has unbalanced closing parenthesis", field), false, nil)
-			}
-		}
+	if len(exprs) != 1 {
+		return "", oath.NewGateError(oath.StatusPolicyViolation, oath.ReasonPolicyViolation, fmt.Sprintf("%s must be exactly one SMT-LIB S-expression term, got %d", field, len(exprs)), false, nil)
 	}
-	if inString || depth != 0 {
-		return "", oath.NewGateError(oath.StatusPolicyViolation, oath.ReasonInvalidSignatureOrSchema, fmt.Sprintf("%s has unbalanced SMT-LIB expression", field), false, nil)
+	if err := rejectCommandHeads(field, exprs[0]); err != nil {
+		return "", err
 	}
 	return s, nil
+}
+
+func validateSharedSignature(raw string) (string, error) {
+	if !utf8.ValidString(raw) {
+		return "", oath.NewGateError(oath.StatusPolicyViolation, oath.ReasonInvalidSignatureOrSchema, "shared_signature must be valid UTF-8", false, nil)
+	}
+	s := strings.TrimSpace(raw)
+	if s == "" || strings.IndexByte(s, 0) >= 0 {
+		return "", oath.NewGateError(oath.StatusPolicyViolation, oath.ReasonInvalidSignatureOrSchema, "shared_signature must not be empty or contain NUL bytes", false, nil)
+	}
+	exprs, err := parseSMTLibExprs("shared_signature", s)
+	if err != nil {
+		return "", err
+	}
+	if len(exprs) == 0 {
+		return "", oath.NewGateError(oath.StatusPolicyViolation, oath.ReasonInvalidSignatureOrSchema, "shared_signature must contain at least one declaration", false, nil)
+	}
+	for _, expr := range exprs {
+		if !expr.isList || len(expr.list) < 2 || expr.list[0].isList || expr.list[0].isStr {
+			return "", oath.NewGateError(oath.StatusPolicyViolation, oath.ReasonPolicyViolation, "shared_signature entries must be SMT-LIB declaration lists", false, nil)
+		}
+		head := canonicalSMTSymbol(expr.list[0].atom)
+		if !allowedSharedSigHeads[head] {
+			return "", oath.NewGateError(oath.StatusPolicyViolation, oath.ReasonPolicyViolation, fmt.Sprintf("shared_signature contains disallowed command %q", head), false, nil)
+		}
+		for _, arg := range expr.list[1:] {
+			if err := rejectCommandHeads("shared_signature", arg); err != nil {
+				return "", err
+			}
+		}
+	}
+	return s, nil
+}
+
+func validateDomain(raw string) (string, error) {
+	if !utf8.ValidString(raw) {
+		return "", oath.NewGateError(oath.StatusPolicyViolation, oath.ReasonInvalidSignatureOrSchema, "domain must be valid UTF-8", false, nil)
+	}
+	s := strings.TrimSpace(raw)
+	if s == "" || strings.IndexByte(s, 0) >= 0 {
+		return "", oath.NewGateError(oath.StatusPolicyViolation, oath.ReasonInvalidSignatureOrSchema, "domain must not be empty or contain NUL bytes", false, nil)
+	}
+	exprs, err := parseSMTLibExprs("domain", s)
+	if err != nil {
+		return "", err
+	}
+	if len(exprs) == 0 {
+		return "", oath.NewGateError(oath.StatusPolicyViolation, oath.ReasonInvalidSignatureOrSchema, "domain must contain at least one declaration, assertion, or logic identifier", false, nil)
+	}
+	// Permit a single bare SMT-LIB logic identifier symbol (e.g., "QF_LIA").
+	if len(exprs) == 1 && !exprs[0].isList && !exprs[0].isStr && isBareLogicIdent(exprs[0].atom) {
+		return s, nil
+	}
+	for _, expr := range exprs {
+		if !expr.isList || len(expr.list) < 2 || expr.list[0].isList || expr.list[0].isStr {
+			return "", oath.NewGateError(oath.StatusPolicyViolation, oath.ReasonPolicyViolation, "domain entries must be safe SMT-LIB declaration or assert commands", false, nil)
+		}
+		head := canonicalSMTSymbol(expr.list[0].atom)
+		if !allowedDomainHeads[head] {
+			return "", oath.NewGateError(oath.StatusPolicyViolation, oath.ReasonPolicyViolation, fmt.Sprintf("domain contains disallowed command %q", head), false, nil)
+		}
+		if head == "assert" {
+			if len(expr.list) != 2 {
+				return "", oath.NewGateError(oath.StatusPolicyViolation, oath.ReasonInvalidSignatureOrSchema, "domain (assert ...) must have exactly one body term", false, nil)
+			}
+			if isTrivialContradiction(expr.list[1]) {
+				return "", oath.NewGateError(oath.StatusPolicyViolation, oath.ReasonPolicyViolation, "domain must not assert a trivial contradiction", false, nil)
+			}
+		}
+		for _, arg := range expr.list[1:] {
+			if err := rejectCommandHeads("domain", arg); err != nil {
+				return "", err
+			}
+		}
+	}
+	return s, nil
+}
+
+func isBareLogicIdent(s string) bool {
+	if s == "" || strings.HasPrefix(s, "|") {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		isLetter := (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || c == '_'
+		isDigit := c >= '0' && c <= '9'
+		if i == 0 && !isLetter {
+			return false
+		}
+		if !isLetter && !isDigit {
+			return false
+		}
+	}
+	return true
+}
+
+func isBoolConst(e smtExpr, val string) bool {
+	return !e.isList && !e.isStr && canonicalSMTSymbol(e.atom) == val
+}
+
+func isTrivialContradiction(e smtExpr) bool {
+	if isBoolConst(e, "false") {
+		return true
+	}
+	if !e.isList || len(e.list) == 0 || e.list[0].isList || e.list[0].isStr {
+		return false
+	}
+	head := canonicalSMTSymbol(e.list[0].atom)
+	switch head {
+	case "not":
+		return len(e.list) == 2 && isBoolConst(e.list[1], "true")
+	case "and":
+		for _, arg := range e.list[1:] {
+			if isTrivialContradiction(arg) {
+				return true
+			}
+		}
+	case "=":
+		if len(e.list) == 3 {
+			return (isBoolConst(e.list[1], "true") && isBoolConst(e.list[2], "false")) ||
+				(isBoolConst(e.list[1], "false") && isBoolConst(e.list[2], "true"))
+		}
+	case "distinct":
+		if len(e.list) == 3 {
+			return (isBoolConst(e.list[1], "true") && isBoolConst(e.list[2], "true")) ||
+				(isBoolConst(e.list[1], "false") && isBoolConst(e.list[2], "false"))
+		}
+	case "=>":
+		return len(e.list) == 3 && isBoolConst(e.list[1], "true") && isTrivialContradiction(e.list[2])
+	}
+	return false
+}
+
+func canonicalSMTSymbol(atom string) string {
+	s := atom
+	if len(s) >= 2 && s[0] == '|' && s[len(s)-1] == '|' {
+		s = s[1 : len(s)-1]
+	}
+	return strings.ToLower(s)
+}
+
+func isForbiddenCommandHead(head string) bool {
+	if forbiddenFormulaCommands[head] {
+		return true
+	}
+	return strings.HasPrefix(head, "declare-") || strings.HasPrefix(head, "define-")
+}
+
+func rejectCommandHeads(field string, e smtExpr) error {
+	if !e.isList {
+		return nil
+	}
+	if len(e.list) > 0 && !e.list[0].isList && !e.list[0].isStr {
+		head := canonicalSMTSymbol(e.list[0].atom)
+		if isForbiddenCommandHead(head) {
+			return oath.NewGateError(oath.StatusPolicyViolation, oath.ReasonPolicyViolation, fmt.Sprintf("%s contains forbidden SMT-LIB command %q", field, head), false, nil)
+		}
+	}
+	for _, child := range e.list {
+		if err := rejectCommandHeads(field, child); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+type smtTokenKind int
+
+const (
+	tokLParen smtTokenKind = iota
+	tokRParen
+	tokAtom
+	tokString
+)
+
+type smtToken struct {
+	kind smtTokenKind
+	text string
+}
+
+func lexSMTLib(field, s string) ([]smtToken, error) {
+	var tokens []smtToken
+	n := len(s)
+	for i := 0; i < n; {
+		c := s[i]
+		// Whitespace
+		if c == ' ' || c == '\t' || c == '\r' || c == '\n' {
+			i++
+			continue
+		}
+		// SMT-LIB line comment
+		if c == ';' {
+			for i < n && s[i] != '\n' {
+				i++
+			}
+			continue
+		}
+		// Delimiters
+		if c == '(' {
+			tokens = append(tokens, smtToken{kind: tokLParen, text: "("})
+			i++
+			continue
+		}
+		if c == ')' {
+			tokens = append(tokens, smtToken{kind: tokRParen, text: ")"})
+			i++
+			continue
+		}
+		// String literal with "" escape
+		if c == '"' {
+			start := i
+			i++
+			closed := false
+			for i < n {
+				if s[i] == '"' {
+					if i+1 < n && s[i+1] == '"' {
+						i += 2
+						continue
+					}
+					i++
+					closed = true
+					break
+				}
+				i++
+			}
+			if !closed {
+				return nil, oath.NewGateError(oath.StatusPolicyViolation, oath.ReasonInvalidSignatureOrSchema, fmt.Sprintf("%s has unclosed SMT-LIB string literal", field), false, nil)
+			}
+			tokens = append(tokens, smtToken{kind: tokString, text: s[start:i]})
+			continue
+		}
+		// Quoted symbol |...|
+		if c == '|' {
+			start := i
+			i++
+			closed := false
+			for i < n {
+				if s[i] == '\\' {
+					return nil, oath.NewGateError(oath.StatusPolicyViolation, oath.ReasonInvalidSignatureOrSchema, fmt.Sprintf("%s contains illegal backslash in quoted SMT-LIB symbol", field), false, nil)
+				}
+				if s[i] == '|' {
+					i++
+					closed = true
+					break
+				}
+				i++
+			}
+			if !closed {
+				return nil, oath.NewGateError(oath.StatusPolicyViolation, oath.ReasonInvalidSignatureOrSchema, fmt.Sprintf("%s has unclosed quoted SMT-LIB symbol", field), false, nil)
+			}
+			tokens = append(tokens, smtToken{kind: tokAtom, text: s[start:i]})
+			continue
+		}
+		// Simple symbol, numeral, keyword, hex/bin literal
+		start := i
+		for i < n {
+			ch := s[i]
+			if ch == ' ' || ch == '\t' || ch == '\r' || ch == '\n' || ch == '(' || ch == ')' || ch == ';' || ch == '"' || ch == '|' {
+				break
+			}
+			i++
+		}
+		tokens = append(tokens, smtToken{kind: tokAtom, text: s[start:i]})
+	}
+	return tokens, nil
+}
+
+func parseSMTLibExprs(field, s string) ([]smtExpr, error) {
+	tokens, err := lexSMTLib(field, s)
+	if err != nil {
+		return nil, err
+	}
+	pos := 0
+	var parseOne func() (smtExpr, error)
+	parseOne = func() (smtExpr, error) {
+		tok := tokens[pos]
+		pos++
+		switch tok.kind {
+		case tokLParen:
+			var list []smtExpr
+			for {
+				if pos >= len(tokens) {
+					return smtExpr{}, oath.NewGateError(oath.StatusPolicyViolation, oath.ReasonInvalidSignatureOrSchema, fmt.Sprintf("%s has unclosed '(' in SMT-LIB expression", field), false, nil)
+				}
+				if tokens[pos].kind == tokRParen {
+					pos++
+					return smtExpr{isList: true, list: list}, nil
+				}
+				elem, err := parseOne()
+				if err != nil {
+					return smtExpr{}, err
+				}
+				list = append(list, elem)
+			}
+		case tokRParen:
+			return smtExpr{}, oath.NewGateError(oath.StatusPolicyViolation, oath.ReasonInvalidSignatureOrSchema, fmt.Sprintf("%s has unbalanced closing parenthesis", field), false, nil)
+		case tokString:
+			return smtExpr{isStr: true, atom: tok.text}, nil
+		default:
+			return smtExpr{atom: tok.text}, nil
+		}
+	}
+	var out []smtExpr
+	for pos < len(tokens) {
+		expr, err := parseOne()
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, expr)
+	}
+	return out, nil
 }
 
 func sanitizeComment(s string) string {

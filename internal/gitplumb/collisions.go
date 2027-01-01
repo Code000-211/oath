@@ -9,6 +9,71 @@ import (
 
 const maxSymlinkHops = 40
 
+// IsEscapingRelPath reports whether rawPath is empty, absolute, contains NUL,
+// contains invalid UTF-8, Windows drive letters or backslashes, or has "." / ".." / empty segments.
+func IsEscapingRelPath(rawPath string) bool {
+	return isEscapingRelPath(rawPath)
+}
+
+// IsEscapingSymlinkTarget reports whether a symlink target at relPath escapes root.
+func IsEscapingSymlinkTarget(relPath, target string) bool {
+	return isEscapingSymlinkTarget(relPath, target)
+}
+
+// ValidateSymlinkTree performs tree-wide component-by-component iterative symlink
+// resolution across all symlinks in a tree or archive (max 40 hops, cycle detection,
+// escaping-root rejection).
+func ValidateSymlinkTree(symlinks map[string]string) (badPath, badTarget, detail string, ok bool) {
+	return validateSymlinkTree(symlinks)
+}
+
+// CanonicalCollisionKey normalizes a path for cross-platform case-folding,
+// Windows trailing dot/space equivalence, and Unicode NFC/NFD collision detection.
+func CanonicalCollisionKey(rawPath string) string {
+	return canonicalCollisionKey(rawPath)
+}
+
+// IsValidGitRefName checks ref against git-check-ref-format rules (at least two
+// slash-separated components, no control chars, no "..", no "@{", no ".lock" suffix,
+// no leading/trailing "." or "/", no "//", no spaces/~^:?*[\).
+func IsValidGitRefName(ref string) bool {
+	if ref == "" || !utf8.ValidString(ref) {
+		return false
+	}
+	if strings.HasPrefix(ref, "/") || strings.HasSuffix(ref, "/") || strings.HasSuffix(ref, ".") {
+		return false
+	}
+	if strings.Contains(ref, "//") || strings.Contains(ref, "..") || strings.Contains(ref, "@{") || ref == "@" {
+		return false
+	}
+	for i := 0; i < len(ref); i++ {
+		c := ref[i]
+		if c <= 0x20 || c == 0x7f {
+			return false
+		}
+		switch c {
+		case '~', '^', ':', '?', '*', '[', '\\':
+			return false
+		}
+	}
+	parts := strings.Split(ref, "/")
+	if len(parts) < 2 {
+		return false
+	}
+	for _, seg := range parts {
+		if seg == "" || seg == "." || seg == ".." {
+			return false
+		}
+		if strings.HasPrefix(seg, ".") || strings.HasSuffix(seg, ".") {
+			return false
+		}
+		if strings.HasSuffix(strings.ToLower(seg), ".lock") {
+			return false
+		}
+	}
+	return true
+}
+
 // isEscapingRelPath reports whether rawPath is empty, absolute, contains NUL,
 // contains invalid UTF-8, Windows drive letters or backslashes, or has "." / ".." / empty segments.
 func isEscapingRelPath(rawPath string) bool {

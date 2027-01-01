@@ -14,12 +14,21 @@ import (
 // Resolver evaluates protected assignment snapshots against candidate specs
 // following R37, R38, R40, R41, and R42.
 type Resolver struct {
-	store *Store
+	store           *Store
+	compositionRule *CompositionRule
 }
 
 // NewResolver constructs a Resolver optionally backed by a Store.
 func NewResolver(store *Store) *Resolver {
 	return &Resolver{store: store}
+}
+
+// WithCompositionRule attaches a CompositionRule used when pol.AllowMultiAssignment
+// is true and multiple contributing assignments are present (R40).
+func (r *Resolver) WithCompositionRule(rule CompositionRule) *Resolver {
+	cp := rule
+	r.compositionRule = &cp
+	return r
 }
 
 // Store returns the backing Store, or nil if stateless.
@@ -84,16 +93,12 @@ func (r *Resolver) ResolveHandoff(
 		return res, nil
 	}
 
-	// Multi-assignment rejection in Core (R40).
+	// Multi-assignment rejection in Core (R40), or delegate to ComposeAssignments
+	// when opted in via pol.AllowMultiAssignment and a CompositionRule is supplied.
 	if len(snap.Assignments) > 1 {
-		if pol == nil || !pol.AllowMultiAssignment {
-			res.Status = oath.StatusInconclusive
-			res.ReasonCode = oath.ReasonMultiAssignmentUnsupported
-			res.ExpectedSpecDigest = parentSpecDigest
-			return res, nil
+		if pol != nil && pol.AllowMultiAssignment && r != nil && r.compositionRule != nil {
+			return ComposeAssignments(pol, snap, parentSpecDigest, candidateSpecDigest, detachedSpecDigest, *r.compositionRule, now)
 		}
-		// Even when policy enables multi-assignment, Core does not yet implement
-		// authorized joint delta composition; reject conflicting or unsupported combos.
 		res.Status = oath.StatusInconclusive
 		res.ReasonCode = oath.ReasonMultiAssignmentUnsupported
 		res.ExpectedSpecDigest = parentSpecDigest

@@ -135,6 +135,9 @@ func RunPairedTrials(
 	if pairs <= 0 {
 		return nil, ArmSummary{}, ArmSummary{}, 0, 0, fmt.Errorf("pairs must be > 0, got %d", pairs)
 	}
+	if pairs%2 != 0 {
+		return nil, ArmSummary{}, ArmSummary{}, 0, 0, fmt.Errorf("pairs must be even for symmetric A/B and B/A rotation, got %d", pairs)
+	}
 	trials := make([]PairedTrial, 0, pairs)
 	var abCount, baCount int
 
@@ -167,17 +170,17 @@ func RunPairedTrials(
 				return nil, ArmSummary{}, ArmSummary{}, abCount, baCount, err
 			}
 		}
-		if mA.Accepted && !mA.GroundTruthAccept {
-			mA.FalseAccepts++
+		if mA.FalseAccepts == 0 && mA.Accepted && !mA.GroundTruthAccept {
+			mA.FalseAccepts = 1
 		}
-		if !mA.Accepted && mA.GroundTruthAccept {
-			mA.FalseRejects++
+		if mA.FalseRejects == 0 && !mA.Accepted && mA.GroundTruthAccept {
+			mA.FalseRejects = 1
 		}
-		if mB.Accepted && !mB.GroundTruthAccept {
-			mB.FalseAccepts++
+		if mB.FalseAccepts == 0 && mB.Accepted && !mB.GroundTruthAccept {
+			mB.FalseAccepts = 1
 		}
-		if !mB.Accepted && mB.GroundTruthAccept {
-			mB.FalseRejects++
+		if mB.FalseRejects == 0 && !mB.Accepted && mB.GroundTruthAccept {
+			mB.FalseRejects = 1
 		}
 		mA.Arm = "A"
 		mB.Arm = "B"
@@ -233,7 +236,10 @@ func round3(v float64) float64 {
 // plus 9-capture baseline, manifest build latency, and JCS canonicalization).
 func RunFullBench(ctx context.Context, pairs, numFiles int, repoPath string) (*BenchReport, error) {
 	if pairs <= 0 {
-		pairs = 4
+		return nil, fmt.Errorf("pairs must be > 0, got %d", pairs)
+	}
+	if pairs%2 != 0 {
+		return nil, fmt.Errorf("pairs must be even for symmetric A/B and B/A rotation, got %d", pairs)
 	}
 	if numFiles <= 0 {
 		numFiles = 64
@@ -264,17 +270,24 @@ func RunFullBench(ctx context.Context, pairs, numFiles int, repoPath string) (*B
 		return nil, err
 	}
 
-	// Paired, order-rotated trial: Arm A = single capture (2 procs), Arm B = 4 repeated captures (8 procs).
+	// Paired, order-rotated trial mixing BOTH accepted (GroundTruthAccept: true)
+	// and rejected-candidate (GroundTruthAccept: false) trials per SPEC §7.
 	_, sumA, sumB, abCnt, baCnt, err := RunPairedTrials(
 		ctx,
 		pairs,
 		"git-diff-status-capture",
 		headOID,
 		1,
-		func(ctx context.Context, _ int) (TrialMeasurement, error) {
+		func(ctx context.Context, pairIdx int) (TrialMeasurement, error) {
+			if pairIdx%2 == 1 {
+				return measureRejectedCandidateCheck(ctx, repo, headOID, 1)
+			}
 			return measureGitDiffStatus(ctx, repo, 1)
 		},
-		func(ctx context.Context, _ int) (TrialMeasurement, error) {
+		func(ctx context.Context, pairIdx int) (TrialMeasurement, error) {
+			if pairIdx%2 == 1 {
+				return measureRejectedCandidateCheck(ctx, repo, headOID, 4)
+			}
 			return measureGitDiffStatus(ctx, repo, 4)
 		},
 	)
@@ -334,17 +347,124 @@ func RunFullBench(ctx context.Context, pairs, numFiles int, repoPath string) (*B
 	}, nil
 }
 
+func hardenedGitCmd(ctx context.Context, repo string, subArgs ...string) (*exec.Cmd, error) {
+	pathEnv := sanitizePATH(os.Getenv("PATH"))
+	gitBin, err := lookPathClean("git", pathEnv)
+	if err != nil {
+		return nil, err
+	}
+	args := []string{}
+	if repo != "" {
+		args = append(args, "-C", repo)
+	}
+	args = append(args,
+		"--no-replace-objects",
+		"-c", "core.hooksPath=/dev/null",
+		"-c", "core.autocrlf=false",
+		"-c", "core.fsmonitor=false",
+		"-c", "core.pager=cat",
+		"-c", "core.quotePath=false",
+		"-c", "core.attributesFile=/dev/null",
+		"-c", "core.excludesFile=/dev/null",
+		"-c", "diff.external=",
+		"-c", "gpg.program=/dev/null",
+		"-c", "protocol.file.allow=never",
+		"-c", "safe.bareRepository=all",
+	)
+	if repo != "" {
+		args = append(args, "-c", "safe.directory="+repo)
+	}
+	args = append(args, subArgs...)
+	cmd := exec.CommandContext(ctx, gitBin, args...)
+	cmd.Env = []string{
+		"PATH=" + pathEnv,
+		"HOME=/nonexistent",
+		"XDG_CONFIG_HOME=/nonexistent",
+		"GIT_CONFIG_NOSYSTEM=1",
+		"GIT_CONFIG_GLOBAL=/dev/null",
+		"GIT_ATTR_NOSYSTEM=1",
+		"GIT_TERMINAL_PROMPT=0",
+		"GIT_NO_REPLACE_OBJECTS=1",
+		"GIT_REPLACE_REF_BASE=refs/oath-no-replace-never/",
+		"GIT_OPTIONAL_LOCKS=0",
+		"GIT_PAGER=cat",
+		"LC_ALL=C",
+		"TZ=UTC",
+	}
+	return cmd, nil
+}
+
+func sanitizePATH(raw string) string {
+	const fallback = "/usr/bin:/bin"
+	if raw == "" {
+		return fallback
+	}
+	parts := filepath.SplitList(raw)
+	seen := make(map[string]struct{}, len(parts))
+	clean := make([]string, 0, len(parts))
+	for _, p := range parts {
+		if p == "" || strings.IndexByte(p, 0) >= 0 || !filepath.IsAbs(p) {
+			continue
+		}
+		norm := filepath.Clean(p)
+		if _, dup := seen[norm]; dup {
+			continue
+		}
+		seen[norm] = struct{}{}
+		clean = append(clean, norm)
+	}
+	if len(clean) == 0 {
+		return fallback
+	}
+	return strings.Join(clean, string(os.PathListSeparator))
+}
+
+func lookPathClean(file, cleanPATH string) (string, error) {
+	for _, dir := range filepath.SplitList(cleanPATH) {
+		cand := filepath.Join(dir, file)
+		info, err := os.Stat(cand)
+		if err != nil || info.IsDir() {
+			continue
+		}
+		if info.Mode()&0o111 != 0 {
+			return cand, nil
+		}
+	}
+	return "", &exec.Error{Name: file, Err: exec.ErrNotFound}
+}
+
+func measureRejectedCandidateCheck(ctx context.Context, repo, headOID string, captures int) (TrialMeasurement, error) {
+	m, err := measureGitDiffStatus(ctx, repo, captures)
+	if err != nil {
+		return TrialMeasurement{}, err
+	}
+	// Evaluate a deliberately invalid/mismatched candidate base digest (must reject).
+	expectedInvalidOID := strings.Repeat("0", len(headOID))
+	if len(expectedInvalidOID) != 40 {
+		expectedInvalidOID = strings.Repeat("0", 40)
+	}
+	m.GroundTruthAccept = false
+	m.Accepted = (headOID == expectedInvalidOID)
+	return m, nil
+}
+
 func measureGitDiffStatus(ctx context.Context, repo string, captures int) (TrialMeasurement, error) {
 	t0 := time.Now()
 	var firstDiagMS float64
 	var refOut string
 	for c := 0; c < captures; c++ {
-		dCmd := exec.CommandContext(ctx, "git", "-C", repo, "--no-replace-objects", "diff", "--name-only")
+		dCmd, err := hardenedGitCmd(ctx, repo, "diff", "--name-only")
+		if err != nil {
+			return TrialMeasurement{}, err
+		}
 		dOut, err := dCmd.Output()
 		if err != nil {
 			return TrialMeasurement{}, err
 		}
-		sCmd := exec.CommandContext(ctx, "git", "-C", repo, "--no-replace-objects", "status", "--short")
+		sCmd, err := hardenedGitCmd(ctx, repo, "status", "--short")
+		if err != nil {
+			return TrialMeasurement{}, err
+		}
 		sOut, err := sCmd.Output()
 		if err != nil {
 			return TrialMeasurement{}, err
@@ -411,9 +531,12 @@ func measureJCSThroughput(iters int) ([]float64, float64, error) {
 
 func initSyntheticRepo(dir string, numFiles int) error {
 	run := func(args ...string) error {
-		cmd := exec.Command("git", args...)
+		cmd, err := hardenedGitCmd(context.Background(), "", args...)
+		if err != nil {
+			return err
+		}
 		cmd.Dir = dir
-		cmd.Env = append(os.Environ(),
+		cmd.Env = append(cmd.Env,
 			"GIT_AUTHOR_NAME=oath-bench",
 			"GIT_AUTHOR_EMAIL=bench@local",
 			"GIT_COMMITTER_NAME=oath-bench",

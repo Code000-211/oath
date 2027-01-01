@@ -3,6 +3,9 @@ package main
 import (
 	"context"
 	"math"
+	"os"
+	"os/exec"
+	"path/filepath"
 	"testing"
 )
 
@@ -107,5 +110,66 @@ func TestRunFullBenchRealGit(t *testing.T) {
 	}
 	if rep.MicroBench.JCSOpsPerSec <= 0 || rep.MicroBench.ManifestP50MS < 0 {
 		t.Fatalf("unexpected microbench stats: %+v", rep.MicroBench)
+	}
+}
+
+func TestP110AndP205BenchHardeningRegressions(t *testing.T) {
+	ctx := context.Background()
+
+	// 1. Reject pairs <= 0 and odd pairs in RunPairedTrials and RunFullBench.
+	for _, bad := range []int{-5, 0, 1, 3, 5} {
+		if _, _, _, _, _, err := RunPairedTrials(ctx, bad, "t", "r", 1,
+			func(_ context.Context, _ int) (TrialMeasurement, error) { return TrialMeasurement{}, nil },
+			func(_ context.Context, _ int) (TrialMeasurement, error) { return TrialMeasurement{}, nil },
+		); err == nil {
+			t.Fatalf("expected RunPairedTrials to reject pairs=%d", bad)
+		}
+		if _, err := RunFullBench(ctx, bad, 4, ""); err == nil {
+			t.Fatalf("expected RunFullBench to reject pairs=%d", bad)
+		}
+	}
+
+	// 2. FalseAccepts MUST NOT be double-counted when callback already populated it.
+	_, faSum, _, _, _, err := RunPairedTrials(
+		ctx, 2, "t", "r", 1,
+		func(_ context.Context, _ int) (TrialMeasurement, error) {
+			return TrialMeasurement{Accepted: true, GroundTruthAccept: false, FalseAccepts: 1}, nil
+		},
+		func(_ context.Context, _ int) (TrialMeasurement, error) {
+			return TrialMeasurement{Accepted: false, GroundTruthAccept: true, FalseRejects: 1}, nil
+		},
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if faSum.FalseAccepts != 2 {
+		t.Fatalf("expected FalseAccepts=2 (no double-count), got %d", faSum.FalseAccepts)
+	}
+
+	// 3. Hardened git execution MUST NOT execute repo-local core.fsmonitor / diff.external.
+	repo := t.TempDir()
+	if err := initSyntheticRepo(repo, 4); err != nil {
+		t.Fatal(err)
+	}
+	marker := filepath.Join(t.TempDir(), "pwned")
+	// Configure malicious local hooks/fsmonitor/diff driver.
+	for _, args := range [][]string{
+		{"config", "core.fsmonitor", "touch " + marker},
+		{"config", "diff.external", "touch " + marker},
+	} {
+		cmd := exec.Command("git", args...)
+		cmd.Dir = repo
+		if out, err := cmd.CombinedOutput(); err != nil {
+			t.Fatalf("git %v: %v %s", args, err, string(out))
+		}
+	}
+	if err := os.WriteFile(filepath.Join(repo, "pkg_00", "file_0000.txt"), []byte("modified\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := measureGitDiffStatus(ctx, repo, 1); err != nil {
+		t.Fatalf("measureGitDiffStatus failed on repo with malicious config: %v", err)
+	}
+	if _, err := os.Stat(marker); err == nil {
+		t.Fatalf("SECURITY: hardened git executed repo-local core.fsmonitor/diff.external!")
 	}
 }

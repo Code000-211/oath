@@ -255,3 +255,106 @@ func TestParseReportDuplicatesStrictJSONAndZeroCases(t *testing.T) {
 		t.Fatalf("expected truncation rejection, got truncated=%v err=%v", res.Truncated, err)
 	}
 }
+
+// Regression tests for P0-15 and P1-08.
+func TestValidateInvocationP015Hardening(t *testing.T) {
+	baseCfg := func() PytestConfig {
+		return PytestConfig{
+			IndependentAcceptance:  true,
+			AllowedPlugins:         []string{"json-report"},
+			ProtectedConfigPath:    "/protected/pytest.ini",
+			RequireProtectedConfig: true,
+			ProtectedImportPaths:   []string{"/protected/tests"},
+			Env:                    map[string]string{"PYTEST_DISABLE_PLUGIN_AUTOLOAD": "1"},
+			CandidateFiles:         []string{"src/app.py"},
+		}
+	}
+	baseArgs := []string{"--noconftest", "-o", `addopts=""`, "-c", "/protected/pytest.ini"}
+
+	// (a) Non-addopts -o / --override-ini keys forbidden.
+	for name, args := range map[string][]string{
+		"o_pythonpath":           {"--noconftest", "-o", `addopts=""`, "-o", "pythonpath=/evil", "-c", "/protected/pytest.ini"},
+		"o_python_files":         {"--noconftest", "-o", `addopts=""`, "-o", "python_files=none.py", "-c", "/protected/pytest.ini"},
+		"o_norecursedirs":        {"--noconftest", "-o", `addopts=""`, "-o", "norecursedirs=*", "-c", "/protected/pytest.ini"},
+		"override_ini_pypath":    {"--noconftest", "-o", `addopts=""`, "--override-ini=pythonpath=/evil", "-c", "/protected/pytest.ini"},
+		"combined_qp":            {"--noconftest", "-o", `addopts=""`, "-qp", "evil_plugin", "-c", "/protected/pytest.ini"},
+		"combined_vc":            {"--noconftest", "-o", `addopts=""`, "-vc", "/evil/pytest.ini", "-c", "/protected/pytest.ini"},
+		"combined_qo":            {"--noconftest", "-o", `addopts=""`, "-qo", `addopts="-k none"`, "-c", "/protected/pytest.ini"},
+		"filter_k":               append(append([]string(nil), baseArgs...), "-k", "only_one"),
+		"filter_m":               append(append([]string(nil), baseArgs...), "-m", "smoke"),
+		"deselect":               append(append([]string(nil), baseArgs...), "--deselect", "tests/t.py::a"),
+		"ignore":                 append(append([]string(nil), baseArgs...), "--ignore", "tests/"),
+		"ignore_glob":            append(append([]string(nil), baseArgs...), "--ignore-glob=*.py"),
+		"short_x":                append(append([]string(nil), baseArgs...), "-x"),
+		"exitfirst":              append(append([]string(nil), baseArgs...), "--exitfirst"),
+		"maxfail":                append(append([]string(nil), baseArgs...), "--maxfail=1"),
+		"last_failed":            append(append([]string(nil), baseArgs...), "--lf"),
+		"failed_first":           append(append([]string(nil), baseArgs...), "--ff"),
+		"collect_only":           append(append([]string(nil), baseArgs...), "--collect-only"),
+		"confcutdir":             append(append([]string(nil), baseArgs...), "--confcutdir=/tmp"),
+		"import_mode":            append(append([]string(nil), baseArgs...), "--import-mode=importlib"),
+	} {
+		if err := ValidateInvocation(args, baseCfg()); err == nil {
+			t.Fatalf("%s: expected rejection, got nil", name)
+		}
+	}
+
+	// (c) Omitted or non-"1" PYTEST_DISABLE_PLUGIN_AUTOLOAD and blocked env vars.
+	noAutoloadCfg := baseCfg()
+	noAutoloadCfg.Env = map[string]string{}
+	if err := ValidateInvocation(baseArgs, noAutoloadCfg); err == nil {
+		t.Fatal("expected omitted PYTEST_DISABLE_PLUGIN_AUTOLOAD rejected")
+	}
+	for _, k := range []string{"PYTHONUSERBASE", "PYTHONHOME", "VIRTUAL_ENV", "LD_PRELOAD", "RUSTFLAGS"} {
+		badEnvCfg := baseCfg()
+		badEnvCfg.Env = map[string]string{"PYTEST_DISABLE_PLUGIN_AUTOLOAD": "1", k: "/evil"}
+		if err := ValidateInvocation(baseArgs, badEnvCfg); err == nil {
+			t.Fatalf("expected env var %s rejected", k)
+		}
+	}
+
+	// (e) Backslash-normalized shims and auto-discovered config files when -c omitted.
+	for _, shim := range []string{`tests\conftest.py`, `pkg\sitecustomize.py`, `sub\evil.pth`} {
+		badCfg := baseCfg()
+		badCfg.CandidateFiles = []string{shim}
+		if err := ValidateInvocation(baseArgs, badCfg); err == nil {
+			t.Fatalf("expected backslash shim %q rejected", shim)
+		}
+	}
+	for _, cfgFile := range []string{"pytest.ini", "sub/pyproject.toml", `dir\setup.cfg`, "tox.ini"} {
+		noCCfg := PytestConfig{
+			IndependentAcceptance:  true,
+			RequireProtectedConfig: false,
+			Env:                    map[string]string{"PYTEST_DISABLE_PLUGIN_AUTOLOAD": "1"},
+			CandidateFiles:         []string{cfgFile},
+		}
+		if err := ValidateInvocation([]string{"--noconftest", "-o", `addopts=""`}, noCCfg); err == nil {
+			t.Fatalf("expected auto-discovered config %q rejected when -c omitted", cfgFile)
+		}
+	}
+}
+
+func TestParseReportP108Hardening(t *testing.T) {
+	// Non-zero exitcode while all tests pass -> fail closed.
+	nonzeroPass := `{"exitcode":2,"summary":{"passed":1,"total":1,"collected":1},"tests":[{"nodeid":"t::a","outcome":"passed","setup":{"outcome":"passed"},"call":{"outcome":"passed"},"teardown":{"outcome":"passed"}}]}`
+	if res, err := ParseReport(strings.NewReader(nonzeroPass), ParseOptions{}); err == nil || res.StreamValid {
+		t.Fatalf("expected non-zero exitcode with all-pass tests rejected, got valid=%v err=%v", res.StreamValid, err)
+	}
+
+	// Partial collection: collected=10, len(tests)=1 -> fail closed.
+	partial := `{"exitcode":0,"summary":{"passed":1,"total":1,"collected":10},"tests":[{"nodeid":"t::a","outcome":"passed","setup":{"outcome":"passed"},"call":{"outcome":"passed"},"teardown":{"outcome":"passed"}}]}`
+	if res, err := ParseReport(strings.NewReader(partial), ParseOptions{}); err == nil || res.StreamValid {
+		t.Fatalf("expected partial collection mismatch rejected, got valid=%v err=%v", res.StreamValid, err)
+	}
+
+	// Setup passed, call missing, top outcome passed -> CaseIncomplete (never CasePass).
+	noCall := `{"exitcode":0,"tests":[{"nodeid":"t::nocall","outcome":"passed","setup":{"outcome":"passed"}}]}`
+	res, err := ParseReport(strings.NewReader(noCall), ParseOptions{})
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	got := caseByID(t, res, "t::nocall")
+	if got.Status != oath.CaseIncomplete {
+		t.Fatalf("expected setup-only passed test classified as CaseIncomplete, got %s", got.Status)
+	}
+}

@@ -2,6 +2,7 @@ package swarmwriter
 
 import (
 	"context"
+	"crypto/ed25519"
 	"encoding/json"
 	"errors"
 	"os"
@@ -71,7 +72,35 @@ func initSwarmRepo(t *testing.T) (repo string, baseOID, sliceA, sliceB, candOID,
 	return repo, baseOID, sliceA, sliceB, candOID, candTree
 }
 
-func makeEligibleReceiptJSON(t *testing.T, targetRef, baseOID, candOID, candTree string, now time.Time) ([]byte, string) {
+type testPublisher struct {
+	priv   ed25519.PrivateKey
+	signer oath.SignerIdentity
+}
+
+func makeTestPublisher(t *testing.T, principal, role string, revoked bool) testPublisher {
+	t.Helper()
+	_, priv, pubSSH, err := receipt.GenerateEd25519Keypair()
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, keyID, err := receipt.ParseOpenSSHPublicKey(pubSSH)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return testPublisher{
+		priv: priv,
+		signer: oath.SignerIdentity{
+			Principal:  principal,
+			KeyID:      keyID,
+			PublicKey:  pubSSH,
+			Role:       role,
+			Namespaces: []string{oath.SSHSIGNamespaceAdmission},
+			Revoked:    revoked,
+		},
+	}
+}
+
+func makeEligibleReceiptEnv(t *testing.T, pub testPublisher, targetRef, baseOID, candOID, candTree string, now time.Time, expiresAt *time.Time, epoch oath.Counter, waivers []string) (*oath.DSSEEnvelope, []byte, string) {
 	t.Helper()
 	inv := oath.Inventory{
 		SchemaVersion: "oath.inventory/v1",
@@ -79,11 +108,11 @@ func makeEligibleReceiptJSON(t *testing.T, targetRef, baseOID, candOID, candTree
 		Platform:      "linux/amd64",
 		Cases: []oath.InventoryCase{
 			{
-				ID:       "pkg::TestOne",
-				Suite:    "pkg",
-				Leaf:     "TestOne",
-				Purpose:  "unit",
-				Profile:  "core",
+				ID:           "pkg::TestOne",
+				Suite:        "pkg",
+				Leaf:         "TestOne",
+				Purpose:      "unit",
+				Profile:      "core",
 				PlatformRule: oath.PlatformRule{RequiredPlatforms: []string{"linux/amd64"}},
 				Commitment: oath.AssuranceDimensions{
 					MinIsolationTier:   oath.Tier1,
@@ -111,8 +140,8 @@ func makeEligibleReceiptJSON(t *testing.T, targetRef, baseOID, candOID, candTree
 		ProposedPolicyDigest: strings.Repeat("c", 64),
 		ExpectedSpecDigest:   strings.Repeat("d", 64),
 		ActualSpecDigest:     strings.Repeat("d", 64),
-		TrustEpoch:           1,
-		RequiredSigners:      []string{"verifier-1"},
+		TrustEpoch:           epoch,
+		RequiredSigners:      []string{pub.signer.Principal},
 		AssignmentSnapshot: oath.AssignmentSnapshot{
 			SnapshotID:          "snap-1",
 			AuthoritativeLookup: true,
@@ -138,6 +167,8 @@ func makeEligibleReceiptJSON(t *testing.T, targetRef, baseOID, candOID, candTree
 		SealedGroupIDs:      []string{"grp-1"},
 		SealedRunIDs:        []string{"run-1"},
 		ImplEvidenceDigests: []string{strings.Repeat("e", 64)},
+		WaiverRefs:          waivers,
+		ExpiresAt:           expiresAt,
 		Status:              oath.StatusEligible,
 		IssuedAt:            now,
 	}
@@ -153,7 +184,17 @@ func makeEligibleReceiptJSON(t *testing.T, targetRef, baseOID, candOID, candTree
 	if err != nil {
 		t.Fatal(err)
 	}
-	return canon, digest
+	stmt := &oath.InTotoStatement{
+		Type:          oath.InTotoStatementTypeV1,
+		Subject:       []oath.InTotoSubject{{Name: rec.ProjectID, Digest: map[string]string{"sha256": digest}}},
+		PredicateType: oath.PredicateTypeAdmission,
+		Predicate:     canon,
+	}
+	env, err := receipt.SignStatement(stmt, oath.SSHSIGNamespaceAdmission, pub.signer.KeyID, pub.priv)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return env, canon, digest
 }
 
 func runGitTest(t *testing.T, dir string, args ...string) string {
@@ -170,8 +211,15 @@ func runGitTest(t *testing.T, dir string, args ...string) string {
 func TestModeCLifecyclePauseResumeGCLateSliceIdempotencyAndPinRelease(t *testing.T) {
 	ctx := context.Background()
 	repo, baseOID, sliceA, sliceB, candOID, candTree := initSwarmRepo(t)
+	pub := makeTestPublisher(t, "pub-alice", "publisher", false)
 	tmp := t.TempDir()
-	coord, err := NewCoordinator(repo, filepath.Join(tmp, "swarm-state.json"), filepath.Join(tmp, "witness-store.json"))
+	coord, err := NewCoordinatorWithConfig(CoordinatorConfig{
+		RepoRoot:         repo,
+		StatePath:        filepath.Join(tmp, "swarm-state.json"),
+		WitnessPath:      filepath.Join(tmp, "witness-store.json"),
+		AllowedSigners:   []oath.SignerIdentity{pub.signer},
+		ActiveTrustEpoch: 1,
+	})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -245,14 +293,14 @@ func TestModeCLifecyclePauseResumeGCLateSliceIdempotencyAndPinRelease(t *testing
 	}
 
 	// Finalize with wrong collect_id fails.
-	receiptRaw, receiptDigest := makeEligibleReceiptJSON(t, "refs/heads/main", baseOID, candOID, candTree, now)
+	receiptEnv, _, receiptDigest := makeEligibleReceiptEnv(t, pub, "refs/heads/main", baseOID, candOID, candTree, now, &expiry, 1, nil)
 	if _, err := coord.Finalize(ctx, FinalizeRequest{
 		SwarmID:               "swarm-1",
 		TargetRef:             "refs/heads/main",
 		ExpectedGen:           1,
 		ExpectedEpoch:         1,
 		CollectID:             "wrong-collect-id",
-		ReceiptRaw:            receiptRaw,
+		ReceiptEnvelope:       receiptEnv,
 		ExpectedReceiptDigest: receiptDigest,
 		PinExpiresAt:          &expiry,
 		Now:                   now,
@@ -267,7 +315,7 @@ func TestModeCLifecyclePauseResumeGCLateSliceIdempotencyAndPinRelease(t *testing
 		ExpectedGen:           1,
 		ExpectedEpoch:         1,
 		CollectID:             collectID,
-		ReceiptRaw:            receiptRaw,
+		ReceiptEnvelope:       receiptEnv,
 		ExpectedReceiptDigest: receiptDigest,
 		PinExpiresAt:          &expiry,
 		Now:                   now,
@@ -318,10 +366,17 @@ func TestModeCLifecyclePauseResumeGCLateSliceIdempotencyAndPinRelease(t *testing
 func TestAbortRacingFinalizeAndWitnessIsolationAndRecovery(t *testing.T) {
 	ctx := context.Background()
 	repo, baseOID, sliceA, _, candOID, candTree := initSwarmRepo(t)
+	pub := makeTestPublisher(t, "pub-bob", "publisher", false)
 	tmp := t.TempDir()
 	statePath := filepath.Join(tmp, "swarm-state.json")
 	witnessPath := filepath.Join(tmp, "witness-store.json")
-	coord, err := NewCoordinator(repo, statePath, witnessPath)
+	coord, err := NewCoordinatorWithConfig(CoordinatorConfig{
+		RepoRoot:         repo,
+		StatePath:        statePath,
+		WitnessPath:      witnessPath,
+		AllowedSigners:   []oath.SignerIdentity{pub.signer},
+		ActiveTrustEpoch: 1,
+	})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -373,7 +428,8 @@ func TestAbortRacingFinalizeAndWitnessIsolationAndRecovery(t *testing.T) {
 		t.Fatal(err)
 	}
 	now := time.Now().UTC()
-	receiptRaw, receiptDigest := makeEligibleReceiptJSON(t, "refs/heads/main", baseOID, candOID, candTree, now)
+	exp := now.Add(time.Hour)
+	receiptEnv, _, receiptDigest := makeEligibleReceiptEnv(t, pub, "refs/heads/main", baseOID, candOID, candTree, now, &exp, 1, nil)
 
 	var wg sync.WaitGroup
 	var abortErr, finErr error
@@ -390,7 +446,7 @@ func TestAbortRacingFinalizeAndWitnessIsolationAndRecovery(t *testing.T) {
 			ExpectedGen:           1,
 			ExpectedEpoch:         1,
 			CollectID:             collectID,
-			ReceiptRaw:            receiptRaw,
+			ReceiptEnvelope:       receiptEnv,
 			ExpectedReceiptDigest: receiptDigest,
 			Now:                   now,
 		})
@@ -417,7 +473,13 @@ func TestAbortRacingFinalizeAndWitnessIsolationAndRecovery(t *testing.T) {
 	// 3. Crash recovery: simulate interrupted finalize where ref landed while derived state stayed collecting.
 	repo2, base2, _, _, cand2, tree2 := initSwarmRepo(t)
 	tmp2 := t.TempDir()
-	coord2, err := NewCoordinator(repo2, filepath.Join(tmp2, "state.json"), filepath.Join(tmp2, "wit.json"))
+	coord2, err := NewCoordinatorWithConfig(CoordinatorConfig{
+		RepoRoot:         repo2,
+		StatePath:        filepath.Join(tmp2, "state.json"),
+		WitnessPath:      filepath.Join(tmp2, "wit.json"),
+		AllowedSigners:   []oath.SignerIdentity{pub.signer},
+		ActiveTrustEpoch: 1,
+	})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -428,7 +490,7 @@ func TestAbortRacingFinalizeAndWitnessIsolationAndRecovery(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	raw2, dig2 := makeEligibleReceiptJSON(t, "refs/heads/main", base2, cand2, tree2, now)
+	_, raw2, dig2 := makeEligibleReceiptEnv(t, pub, "refs/heads/main", base2, cand2, tree2, now, &exp, 1, nil)
 	var parsed2 oath.AdmissionReceipt
 	if err := receipt.DecodeStrictJSON(raw2, &parsed2); err != nil {
 		t.Fatal(err)
@@ -488,5 +550,340 @@ func TestAbortRacingFinalizeAndWitnessIsolationAndRecovery(t *testing.T) {
 	_, err = coord2.PrepareCollect(ctx, "swarm-gen", 1, 1)
 	if !errors.As(err, &ge) || ge.Status != oath.StatusStale {
 		t.Fatalf("expected StatusStale GateError, got %v", err)
+	}
+}
+
+func TestP006P007P108SecurityRegressions(t *testing.T) {
+	ctx := context.Background()
+	repo, baseOID, sliceA, sliceB, candOID, candTree := initSwarmRepo(t)
+	pub := makeTestPublisher(t, "pub-sec", "publisher", false)
+	badRole := makeTestPublisher(t, "bot-agent", "agent", false)
+	revokedPub := makeTestPublisher(t, "pub-rev", "publisher", true)
+	tmp := t.TempDir()
+
+	// --- P1-08: symlink witness/state collision & lockfile collision rejected ---
+	statePath := filepath.Join(tmp, "state.json")
+	if err := os.WriteFile(statePath, []byte("{}"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	symWitness := filepath.Join(tmp, "witness-link.json")
+	if err := os.Symlink(statePath, symWitness); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := NewCoordinator(repo, statePath, symWitness); err == nil {
+		t.Fatalf("expected symlinked witnessPath pointing to statePath to be rejected")
+	}
+
+	// Symlinked directory alias for witnessPath.
+	dirA := filepath.Join(tmp, "dir-a")
+	if err := os.MkdirAll(dirA, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	dirAlias := filepath.Join(tmp, "dir-alias")
+	if err := os.Symlink(dirA, dirAlias); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := NewCoordinator(repo, filepath.Join(dirA, "s.json"), filepath.Join(dirAlias, "s.json")); err == nil {
+		t.Fatalf("expected symlink-aliased directory witnessPath==statePath to be rejected")
+	}
+
+	// Valid coordinator for remaining tests.
+	coord, err := NewCoordinatorWithConfig(CoordinatorConfig{
+		RepoRoot:         repo,
+		StatePath:        filepath.Join(tmp, "real-state.json"),
+		WitnessPath:      filepath.Join(tmp, "real-witness.json"),
+		AllowedSigners:   []oath.SignerIdentity{pub.signer, badRole.signer, revokedPub.signer},
+		ActiveTrustEpoch: 2,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// --- P1-08: non-commit blob/tree OID rejected in CreateSwarm and SubmitSlice ---
+	blobOID := runGitTest(t, repo, "rev-parse", baseOID+":base.txt")
+	treeOID := runGitTest(t, repo, "rev-parse", baseOID+"^{tree}")
+	if _, err := coord.CreateSwarm(ctx, "sw-blob", blobOID, "alice"); err == nil {
+		t.Fatalf("expected CreateSwarm to reject blob OID")
+	}
+	if _, err := coord.CreateSwarm(ctx, "sw-tree", treeOID, "alice"); err == nil {
+		t.Fatalf("expected CreateSwarm to reject tree OID")
+	}
+	if _, err := coord.CreateSwarm(ctx, "sw-sec", baseOID, "alice"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := coord.SubmitSlice(ctx, "sw-sec", "p-blob", blobOID, 1, 1); err == nil {
+		t.Fatalf("expected SubmitSlice to reject blob OID")
+	}
+	if _, err := coord.SubmitSlice(ctx, "sw-sec", "p-tree", treeOID, 1, 1); err == nil {
+		t.Fatalf("expected SubmitSlice to reject tree OID")
+	}
+
+	// --- P1-08: hidden witness record redacts top-level CaseID, SpecRef, non-allowlisted ErrorEnum ---
+	if err := coord.RecordWitness(WitnessRecord{
+		WitnessID:  "wit-hidden",
+		CaseID:     "secret::HeldOutTest42",
+		SpecRef:    "heldout/spec-secret.md#L99",
+		ErrorEnum:  "SECRET_INTERNAL_STACKTRACE",
+		Verdict:    "fail",
+		OriginTier: oath.Tier3,
+		Hidden:     true,
+		Finding: &oath.DiagnosticFinding{
+			ReasonCode:     "SECRET_LEAK",
+			CaseID:         "secret::HeldOutTest42",
+			Path:           "heldout/secret.go",
+			Counterexample: "secret-counterexample",
+		},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	wits, err := coord.ListWitnesses()
+	if err != nil || len(wits) != 1 {
+		t.Fatalf("expected 1 witness, got %d err=%v", len(wits), err)
+	}
+	hw := wits[0]
+	if hw.CaseID != "" || hw.SpecRef != "" {
+		t.Fatalf("hidden witness leaked metadata: case_id=%q spec_ref=%q", hw.CaseID, hw.SpecRef)
+	}
+	if !oath.AllowlistedReasonCodes[hw.ErrorEnum] {
+		t.Fatalf("hidden witness ErrorEnum %q is not allowlisted", hw.ErrorEnum)
+	}
+
+	// Oversized WitnessStore (>16 MiB) rejected.
+	hugeWit := filepath.Join(tmp, "huge-witness.json")
+	hf, err := os.Create(hugeWit)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := hf.Truncate(maxWitnessStoreBytes + 1024); err != nil {
+		_ = hf.Close()
+		t.Fatal(err)
+	}
+	_ = hf.Close()
+	wsHuge, err := NewWitnessStore(hugeWit)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := wsHuge.List(); err == nil {
+		t.Fatalf("expected WitnessStore.List to reject oversized file")
+	}
+
+	// --- P0-06: Finalize security invariants ---
+	cid, err := coord.PrepareCollect(ctx, "sw-sec", 1, 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	now := time.Date(2027, 2, 1, 12, 0, 0, 0, time.UTC)
+	exp := now.Add(time.Hour)
+	past := now.Add(-time.Minute)
+
+	validEnv, _, validDig := makeEligibleReceiptEnv(t, pub, "refs/heads/main", baseOID, candOID, candTree, now, &exp, 2, []string{"waiver-once"})
+
+	// (a) Non-refs/heads/* and invalid ref names rejected.
+	if _, err := coord.Finalize(ctx, FinalizeRequest{
+		SwarmID: "sw-sec", TargetRef: "refs/oath/forged", ExpectedGen: 1, ExpectedEpoch: 1,
+		CollectID: cid, ReceiptEnvelope: validEnv, ExpectedReceiptDigest: validDig, Now: now,
+	}); err == nil {
+		t.Fatalf("expected non-refs/heads targetRef rejected")
+	}
+	if _, err := coord.Finalize(ctx, FinalizeRequest{
+		SwarmID: "sw-sec", TargetRef: "refs/heads/foo..bar", ExpectedGen: 1, ExpectedEpoch: 1,
+		CollectID: cid, ReceiptEnvelope: validEnv, ExpectedReceiptDigest: validDig, Now: now,
+	}); err == nil {
+		t.Fatalf("expected invalid git ref name rejected")
+	}
+
+	// (b) Missing envelope, bad role signer, revoked signer rejected.
+	if _, err := coord.Finalize(ctx, FinalizeRequest{
+		SwarmID: "sw-sec", TargetRef: "refs/heads/main", ExpectedGen: 1, ExpectedEpoch: 1,
+		CollectID: cid, ReceiptEnvelope: nil, Now: now,
+	}); err == nil {
+		t.Fatalf("expected nil ReceiptEnvelope rejected")
+	}
+	badRoleEnv, _, _ := makeEligibleReceiptEnv(t, badRole, "refs/heads/main", baseOID, candOID, candTree, now, &exp, 2, nil)
+	if _, err := coord.Finalize(ctx, FinalizeRequest{
+		SwarmID: "sw-sec", TargetRef: "refs/heads/main", ExpectedGen: 1, ExpectedEpoch: 1,
+		CollectID: cid, ReceiptEnvelope: badRoleEnv, Now: now,
+	}); err == nil {
+		t.Fatalf("expected unauthorized role signer rejected")
+	}
+	revEnv, _, _ := makeEligibleReceiptEnv(t, revokedPub, "refs/heads/main", baseOID, candOID, candTree, now, &exp, 2, nil)
+	if _, err := coord.Finalize(ctx, FinalizeRequest{
+		SwarmID: "sw-sec", TargetRef: "refs/heads/main", ExpectedGen: 1, ExpectedEpoch: 1,
+		CollectID: cid, ReceiptEnvelope: revEnv, Now: now,
+	}); err == nil {
+		t.Fatalf("expected revoked signer rejected")
+	}
+
+	// (c) Nil ExpiresAt, expired ExpiresAt, wrong TrustEpoch rejected.
+	nilExpEnv, _, _ := makeEligibleReceiptEnv(t, pub, "refs/heads/main", baseOID, candOID, candTree, now, nil, 2, nil)
+	if _, err := coord.Finalize(ctx, FinalizeRequest{
+		SwarmID: "sw-sec", TargetRef: "refs/heads/main", ExpectedGen: 1, ExpectedEpoch: 1,
+		CollectID: cid, ReceiptEnvelope: nilExpEnv, Now: now,
+	}); err == nil {
+		t.Fatalf("expected nil ExpiresAt rejected")
+	}
+	pastEnv, _, _ := makeEligibleReceiptEnv(t, pub, "refs/heads/main", baseOID, candOID, candTree, now, &past, 2, nil)
+	if _, err := coord.Finalize(ctx, FinalizeRequest{
+		SwarmID: "sw-sec", TargetRef: "refs/heads/main", ExpectedGen: 1, ExpectedEpoch: 1,
+		CollectID: cid, ReceiptEnvelope: pastEnv, Now: now,
+	}); err == nil {
+		t.Fatalf("expected expired receipt rejected")
+	}
+	wrongEpochEnv, _, _ := makeEligibleReceiptEnv(t, pub, "refs/heads/main", baseOID, candOID, candTree, now, &exp, 1, nil)
+	if _, err := coord.Finalize(ctx, FinalizeRequest{
+		SwarmID: "sw-sec", TargetRef: "refs/heads/main", ExpectedGen: 1, ExpectedEpoch: 1,
+		CollectID: cid, ReceiptEnvelope: wrongEpochEnv, Now: now,
+	}); err == nil {
+		t.Fatalf("expected wrong trust_epoch rejected")
+	}
+
+	// (d) Orphan commit (0 parents) and merge commit (2 parents) rejected!
+	orphanCmd := exec.Command("git", "commit-tree", candTree, "-m", "orphan")
+	orphanCmd.Dir = repo
+	orphanCmd.Env = append(os.Environ(), "GIT_AUTHOR_NAME=t", "GIT_AUTHOR_EMAIL=t@t", "GIT_COMMITTER_NAME=t", "GIT_COMMITTER_EMAIL=t@t")
+	orphanRaw, err := orphanCmd.Output()
+	if err != nil {
+		t.Fatal(err)
+	}
+	orphanOID := strings.TrimSpace(string(orphanRaw))
+	orphanEnv, _, _ := makeEligibleReceiptEnv(t, pub, "refs/heads/main", baseOID, orphanOID, candTree, now, &exp, 2, nil)
+	if _, err := coord.Finalize(ctx, FinalizeRequest{
+		SwarmID: "sw-sec", TargetRef: "refs/heads/main", ExpectedGen: 1, ExpectedEpoch: 1,
+		CollectID: cid, ReceiptEnvelope: orphanEnv, Now: now,
+	}); err == nil {
+		t.Fatalf("expected orphan commit (0 parents) rejected")
+	}
+
+	mergeCmd := exec.Command("git", "commit-tree", candTree, "-p", sliceA, "-p", sliceB, "-m", "merge")
+	mergeCmd.Dir = repo
+	mergeCmd.Env = append(os.Environ(), "GIT_AUTHOR_NAME=t", "GIT_AUTHOR_EMAIL=t@t", "GIT_COMMITTER_NAME=t", "GIT_COMMITTER_EMAIL=t@t")
+	mergeRaw, err := mergeCmd.Output()
+	if err != nil {
+		t.Fatal(err)
+	}
+	mergeOID := strings.TrimSpace(string(mergeRaw))
+	mergeEnv, _, _ := makeEligibleReceiptEnv(t, pub, "refs/heads/main", baseOID, mergeOID, candTree, now, &exp, 2, nil)
+	if _, err := coord.Finalize(ctx, FinalizeRequest{
+		SwarmID: "sw-sec", TargetRef: "refs/heads/main", ExpectedGen: 1, ExpectedEpoch: 1,
+		CollectID: cid, ReceiptEnvelope: mergeEnv, Now: now,
+	}); err == nil {
+		t.Fatalf("expected merge commit (2 parents) rejected")
+	}
+
+	// Valid Finalize consumes waiver "waiver-once" and creates write-once binding.
+	if _, err := coord.Finalize(ctx, FinalizeRequest{
+		SwarmID: "sw-sec", TargetRef: "refs/heads/main", ExpectedGen: 1, ExpectedEpoch: 1,
+		CollectID: cid, ReceiptEnvelope: validEnv, ExpectedReceiptDigest: validDig, Now: now,
+	}); err != nil {
+		t.Fatalf("expected valid Finalize to succeed: %v", err)
+	}
+
+	// (e) Write-once binding conflict: same (project, ref, B, C) with DIFFERENT receipt digest rejected!
+	if _, err := coord.CreateSwarm(ctx, "sw-dup", baseOID, "alice"); err != nil {
+		t.Fatal(err)
+	}
+	cidDup, err := coord.PrepareCollect(ctx, "sw-dup", 1, 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	exp2 := exp.Add(time.Minute)
+	diffEnv, _, _ := makeEligibleReceiptEnv(t, pub, "refs/heads/main", baseOID, candOID, candTree, now, &exp2, 2, nil)
+	var dupGE *oath.GateError
+	if _, err := coord.Finalize(ctx, FinalizeRequest{
+		SwarmID: "sw-dup", TargetRef: "refs/heads/main", ExpectedGen: 1, ExpectedEpoch: 1,
+		CollectID: cidDup, ReceiptEnvelope: diffEnv, Now: now,
+	}); !errors.As(err, &dupGE) || dupGE.ReasonCode != oath.ReasonReceiptAlreadyBound {
+		t.Fatalf("expected ReasonReceiptAlreadyBound conflict, got %v", err)
+	}
+
+	// (f) One-use waiver replay rejected on a new transition!
+	if _, err := coord.CreateSwarm(ctx, "sw-waiver", baseOID, "alice"); err != nil {
+		t.Fatal(err)
+	}
+	cidW, err := coord.PrepareCollect(ctx, "sw-waiver", 1, 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	sliceATree := runGitTest(t, repo, "rev-parse", sliceA+"^{tree}")
+	replayWaiverEnv, _, _ := makeEligibleReceiptEnv(t, pub, "refs/heads/main", baseOID, sliceA, sliceATree, now, &exp, 2, []string{"waiver-once"})
+	var wGE *oath.GateError
+	if _, err := coord.Finalize(ctx, FinalizeRequest{
+		SwarmID: "sw-waiver", TargetRef: "refs/heads/main", ExpectedGen: 1, ExpectedEpoch: 1,
+		CollectID: cidW, ReceiptEnvelope: replayWaiverEnv, Now: now,
+	}); !errors.As(err, &wGE) || wGE.ReasonCode != oath.ReasonWaiverAlreadyConsumed {
+		t.Fatalf("expected ReasonWaiverAlreadyConsumed on replayed waiver, got %v", err)
+	}
+
+	// --- P0-07: Finalize retry after crash post-ref-update MUST reconcile (NEVER delete record!) ---
+	repo3, base3, _, _, cand3, tree3 := initSwarmRepo(t)
+	tmp3 := t.TempDir()
+	coord3, err := NewCoordinatorWithConfig(CoordinatorConfig{
+		RepoRoot:         repo3,
+		StatePath:        filepath.Join(tmp3, "state.json"),
+		WitnessPath:      filepath.Join(tmp3, "wit.json"),
+		AllowedSigners:   []oath.SignerIdentity{pub.signer},
+		ActiveTrustEpoch: 2,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := coord3.CreateSwarm(ctx, "sw-p007", base3, "owner"); err != nil {
+		t.Fatal(err)
+	}
+	cid3, err := coord3.PrepareCollect(ctx, "sw-p007", 1, 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	env3, raw3, dig3 := makeEligibleReceiptEnv(t, pub, "refs/heads/main", base3, cand3, tree3, now, &exp, 2, []string{"w-crash"})
+	var parsed3 oath.AdmissionReceipt
+	if err := receipt.DecodeStrictJSON(raw3, &parsed3); err != nil {
+		t.Fatal(err)
+	}
+	coord3.pubMu.Lock()
+	st3, err := coord3.loadStateUnlocked()
+	if err != nil {
+		coord3.pubMu.Unlock()
+		t.Fatal(err)
+	}
+	st3.NextSeq++
+	st3.PublishedByKey[cid3] = PublishedAdmissionRecord{
+		TransitionSeq:   st3.NextSeq,
+		SwarmID:         "sw-p007",
+		TargetRef:       "refs/heads/main",
+		BaseCommit:      base3,
+		CandidateCommit: cand3,
+		CandidateTree:   tree3,
+		RepoGeneration:  1,
+		SwarmEpoch:      1,
+		CollectID:       cid3,
+		ReceiptDigest:   dig3,
+		Receipt:         parsed3,
+		State:           "pending_ref_update",
+		PublishedAt:     now,
+	}
+	if err := coord3.saveStateUnlocked(st3); err != nil {
+		coord3.pubMu.Unlock()
+		t.Fatal(err)
+	}
+	coord3.pubMu.Unlock()
+	runGitTest(t, repo3, "update-ref", "refs/heads/main", cand3, base3)
+
+	// Retry Finalize directly (NOT RecoverDerivedState): MUST succeed and keep record!
+	reconciled, err := coord3.Finalize(ctx, FinalizeRequest{
+		SwarmID: "sw-p007", TargetRef: "refs/heads/main", ExpectedGen: 1, ExpectedEpoch: 1,
+		CollectID: cid3, ReceiptEnvelope: env3, ExpectedReceiptDigest: dig3, Now: now,
+	})
+	if err != nil {
+		t.Fatalf("P0-07 Finalize retry after post-ref-update crash failed: %v", err)
+	}
+	if reconciled.State != "published" {
+		t.Fatalf("expected reconciled state 'published', got %q", reconciled.State)
+	}
+	if stored, ok, err := coord3.GetPublishedByCollectID(cid3); err != nil || !ok || stored.State != "published" {
+		t.Fatalf("durable collect_id record lost or unpublished: ok=%v err=%v rec=%+v", ok, err, stored)
+	}
+	sw3, _, _ := coord3.GetSwarm("sw-p007")
+	if sw3.Status != SwarmFinalized || sw3.PublishedCollectID != cid3 {
+		t.Fatalf("expected finalized swarm after retry, got %+v", sw3)
 	}
 }

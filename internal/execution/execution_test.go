@@ -2,7 +2,10 @@ package execution
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"fmt"
+	"path/filepath"
 	"slices"
 	"sync"
 	"sync/atomic"
@@ -11,6 +14,11 @@ import (
 	"github.com/Code000-211/oath/internal/runner"
 	"github.com/Code000-211/oath/pkg/oath"
 )
+
+func execSHA256(s string) string {
+	sum := sha256.Sum256([]byte(s))
+	return hex.EncodeToString(sum[:])
+}
 
 func TestMultiGroupExecutorTenGroupsOneInfraFault(t *testing.T) {
 	groups := make([]IndependentGroup, 10)
@@ -106,7 +114,6 @@ func TestMultiGroupExecutorTenGroupsOneInfraFault(t *testing.T) {
 		}
 	}
 
-	// Verify attempt 1 record was preserved & superseded and NEVER stitched into attempt 2.
 	g7 := report.Groups["group-07"]
 	if g7.AttemptCount != 2 || len(g7.Attempts) != 2 {
 		t.Fatalf("expected 2 preserved attempts for group-07, got %d", g7.AttemptCount)
@@ -127,7 +134,72 @@ func TestMultiGroupExecutorTenGroupsOneInfraFault(t *testing.T) {
 	}
 }
 
-func TestMultiGroupExecutorNeverRetriesDomainFailure(t *testing.T) {
+func TestMultiGroupExecutorDuplicateObservesRecordedWithoutReexecution(t *testing.T) {
+	persistPath := filepath.Join(t.TempDir(), "sched.json")
+	groups := []IndependentGroup{
+		{ID: "g1", Profile: "go", Purpose: "ci", EffectiveInputDigest: execSHA256("g1"), SubjectIDs: []string{"a"}},
+	}
+
+	exec1, err := NewMultiGroupExecutor(MultiGroupConfig{
+		ProjectID:          "proj-oath",
+		MaxWorkers:         1,
+		GlobalWorkerBudget: 5,
+		PersistPath:        persistPath,
+	})
+	if err != nil {
+		t.Fatalf("NewMultiGroupExecutor 1: %v", err)
+	}
+	var calls1 atomic.Int64
+	rep1, err := exec1.Run(context.Background(), groups, func(ctx context.Context, g IndependentGroup, runID string, attempt int) (*oath.RunResult, error) {
+		calls1.Add(1)
+		return &oath.RunResult{
+			RunID:          runID,
+			DomainVerdict:  oath.VerdictPass,
+			ExecutionError: oath.NullExecutionError(),
+			ObservedCases:  []oath.ObservedCase{{ID: "TestOnce", Status: oath.CasePass, TerminalCount: 1}},
+		}, nil
+	})
+	if err != nil || rep1.Status != oath.StatusEligible || calls1.Load() != 1 {
+		t.Fatalf("first run failed: rep=%+v err=%v calls=%d", rep1, err, calls1.Load())
+	}
+
+	// Second executor against the SAME PersistPath MUST observe the recorded outcome
+	// without invoking fn a second time (P1-03).
+	exec2, err := NewMultiGroupExecutor(MultiGroupConfig{
+		ProjectID:          "proj-oath",
+		MaxWorkers:         1,
+		GlobalWorkerBudget: 5,
+		PersistPath:        persistPath,
+	})
+	if err != nil {
+		t.Fatalf("NewMultiGroupExecutor 2: %v", err)
+	}
+	var calls2 atomic.Int64
+	rep2, err := exec2.Run(context.Background(), groups, func(ctx context.Context, g IndependentGroup, runID string, attempt int) (*oath.RunResult, error) {
+		calls2.Add(1)
+		return &oath.RunResult{
+			RunID:          runID,
+			DomainVerdict:  oath.VerdictFail,
+			ExecutionError: oath.NullExecutionError(),
+		}, nil
+	})
+	if err != nil {
+		t.Fatalf("second run err: %v", err)
+	}
+	if calls2.Load() != 0 {
+		t.Fatalf("duplicate request MUST NOT re-execute fn; got %d calls", calls2.Load())
+	}
+	if rep2.Status != oath.StatusEligible || rep2.Groups["g1"].DomainVerdict != oath.VerdictPass {
+		t.Fatalf("expected recorded passing outcome observed, got %+v", rep2.Groups["g1"])
+	}
+}
+
+func TestMultiGroupExecutorGlobalWorkerBudgetAndNeverRetriesDomainFailure(t *testing.T) {
+	// Negative GlobalWorkerBudget rejected (P2-03).
+	if _, err := NewMultiGroupExecutor(MultiGroupConfig{ProjectID: "p", GlobalWorkerBudget: -1}); err == nil {
+		t.Fatal("expected negative GlobalWorkerBudget to be rejected")
+	}
+
 	groups := []IndependentGroup{
 		{ID: "g-pass", Profile: "go", Purpose: "ci", EffectiveInputDigest: "d-pass", SubjectIDs: []string{"a"}},
 		{ID: "g-fail", Profile: "go", Purpose: "ci", EffectiveInputDigest: "d-fail", SubjectIDs: []string{"b"}},
@@ -137,6 +209,7 @@ func TestMultiGroupExecutorNeverRetriesDomainFailure(t *testing.T) {
 		ProjectID:            "proj-oath",
 		MaxWorkers:           3,
 		MaxTotalInfraRetries: 5,
+		GlobalWorkerBudget:   10,
 	})
 	if err != nil {
 		t.Fatalf("NewMultiGroupExecutor: %v", err)
@@ -183,9 +256,13 @@ func TestMultiGroupExecutorNeverRetriesDomainFailure(t *testing.T) {
 	}
 }
 
-func TestSelectiveReuseDeciderWideningAndTransitiveDeps(t *testing.T) {
+func TestSelectiveReuseDeciderWideningEdgesAndSharedDeps(t *testing.T) {
 	decider := NewSelectiveReuseDecider()
 	pol := &oath.Policy{AllowSelectiveReuse: true}
+
+	proofAC := execSHA256("proof-ac")
+	proofBC := execSHA256("proof-bc")
+	proofAB := execSHA256("proof-ab")
 
 	oldDeps := DependencyGraph{
 		"subj-A": {"lib-common"},
@@ -212,8 +289,8 @@ func TestSelectiveReuseDeciderWideningAndTransitiveDeps(t *testing.T) {
 		NewDeps:         newDeps,
 		ChangedSubjects: []string{"subj-A"},
 		ProvenIndependentPairs: []IndependentPair{
-			{GroupA: "A", GroupB: "C", ProofDigest: "proof-ac"},
-			{GroupA: "B", GroupB: "C", ProofDigest: "proof-bc"},
+			{GroupA: "A", GroupB: "C", ProofDigest: proofAC},
+			{GroupA: "B", GroupB: "C", ProofDigest: proofBC},
 			// Note: (A, B) has empty ProofDigest -> NOT proven!
 			{GroupA: "A", GroupB: "B", ProofDigest: ""},
 		},
@@ -229,6 +306,70 @@ func TestSelectiveReuseDeciderWideningAndTransitiveDeps(t *testing.T) {
 		t.Fatalf("expected proven-independent unchanged group C to be reusable, got %+v", plan.Decisions["C"])
 	}
 
+	// Non-64-hex ProofDigest MUST be rejected (P1-04).
+	planBadProof, err := decider.Decide(SelectiveReuseInput{
+		Policy:          pol,
+		OldDeps:         oldDeps,
+		NewDeps:         newDeps,
+		ChangedSubjects: []string{"subj-A"},
+		ProvenIndependentPairs: []IndependentPair{
+			{GroupA: "A", GroupB: "C", ProofDigest: "not-a-hex-digest"},
+		},
+		Groups: groups,
+	})
+	if err != nil || !planBadProof.Decisions["C"].MustRecheck {
+		t.Fatalf("expected non-64-hex ProofDigest to be ignored (forcing recheck of C), got %+v err=%v", planBadProof, err)
+	}
+
+	// NUL byte in group ID MUST be rejected (P2-03).
+	if _, err := decider.Decide(SelectiveReuseInput{
+		Policy: pol,
+		Groups: []ReuseGroup{{ID: "bad\x00id", Subjects: []string{"s"}}},
+	}); err == nil {
+		t.Fatal("expected NUL byte in group ID to be rejected")
+	}
+
+	// Diamond/mutual edge mutation with IDENTICAL reachable node set MUST trigger recheck (P1-04)!
+	diamondOld := DependencyGraph{
+		"S": {"X", "Y"},
+		"X": {"Y"},
+	}
+	diamondNew := DependencyGraph{
+		"S": {"X", "Y"},
+		"Y": {"X"},
+	}
+	planEdge, err := decider.Decide(SelectiveReuseInput{
+		Policy:  pol,
+		OldDeps: diamondOld,
+		NewDeps: diamondNew,
+		Groups:  []ReuseGroup{{ID: "D", Subjects: []string{"S"}}},
+	})
+	if err != nil || !planEdge.Decisions["D"].MustRecheck {
+		t.Fatalf("expected diamond edge reversal to force recheck even with identical node set, got %+v err=%v", planEdge, err)
+	}
+
+	// IndependentPair between two groups sharing a transitive dependency MUST NOT be honored (P1-04)!
+	sharedDeps := DependencyGraph{
+		"s1": {"shared-lib"},
+		"s2": {"shared-lib"},
+	}
+	planShared, err := decider.Decide(SelectiveReuseInput{
+		Policy:          pol,
+		OldDeps:         sharedDeps,
+		NewDeps:         sharedDeps,
+		ChangedSubjects: []string{"s1"},
+		ProvenIndependentPairs: []IndependentPair{
+			{GroupA: "G1", GroupB: "G2", ProofDigest: execSHA256("fake-proof-shared")},
+		},
+		Groups: []ReuseGroup{
+			{ID: "G1", Subjects: []string{"s1"}},
+			{ID: "G2", Subjects: []string{"s2"}},
+		},
+	})
+	if err != nil || !planShared.Decisions["G2"].MustRecheck {
+		t.Fatalf("expected shared transitive dep to override claimed IndependentPair, got %+v err=%v", planShared, err)
+	}
+
 	// R05: Transitive dependency edge change on C invalidates C even when subj-C itself is unchanged.
 	mutatedDeps := DependencyGraph{
 		"subj-A": {"lib-common"},
@@ -241,9 +382,9 @@ func TestSelectiveReuseDeciderWideningAndTransitiveDeps(t *testing.T) {
 		OldDeps: oldDeps,
 		NewDeps: mutatedDeps,
 		ProvenIndependentPairs: []IndependentPair{
-			{GroupA: "A", GroupB: "C", ProofDigest: "proof-ac"},
-			{GroupA: "B", GroupB: "C", ProofDigest: "proof-bc"},
-			{GroupA: "A", GroupB: "B", ProofDigest: "proof-ab"},
+			{GroupA: "A", GroupB: "C", ProofDigest: proofAC},
+			{GroupA: "B", GroupB: "C", ProofDigest: proofBC},
+			{GroupA: "A", GroupB: "B", ProofDigest: proofAB},
 		},
 		Groups: groups,
 	})

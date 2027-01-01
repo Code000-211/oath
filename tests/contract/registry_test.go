@@ -1,7 +1,6 @@
 package contract_test
 
 import (
-	"encoding/json"
 	"flag"
 	"fmt"
 	"os"
@@ -10,6 +9,8 @@ import (
 	"strings"
 	"sync"
 	"testing"
+
+	"github.com/Code000-211/oath/internal/receipt"
 )
 
 type scenarioCatalog struct {
@@ -53,7 +54,7 @@ func loadTracker() (*scenarioTracker, error) {
 			return
 		}
 		var cat scenarioCatalog
-		if err := json.Unmarshal(raw, &cat); err != nil {
+		if err := receipt.DecodeStrictJSON(raw, &cat); err != nil {
 			globalTrackerErr = fmt.Errorf("decode %s: %w", path, err)
 			return
 		}
@@ -86,16 +87,14 @@ func RecordScenario(t *testing.T, id string, subObservation string) {
 		t.Fatalf("scenario %s recorded empty sub-observation", id)
 	}
 
-	tr.mu.Lock()
-	tr.observations[id] = append(tr.observations[id], subObservation)
-	tr.mu.Unlock()
-
 	t.Cleanup(func() {
-		if t.Failed() {
-			tr.mu.Lock()
+		tr.mu.Lock()
+		defer tr.mu.Unlock()
+		if t.Failed() || t.Skipped() {
 			tr.failed[id] = true
-			tr.mu.Unlock()
+			return
 		}
+		tr.observations[id] = append(tr.observations[id], subObservation)
 	})
 }
 

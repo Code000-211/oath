@@ -19,6 +19,7 @@ package lean
 import (
 	"crypto/sha256"
 	"encoding/hex"
+	"encoding/json"
 	"fmt"
 	"sort"
 	"strconv"
@@ -275,14 +276,21 @@ type SemVer struct {
 }
 
 // ParseLeanVersion parses Lean version strings such as "4.37.0", "v4.37.0", or
-// "leanprover/lean4:v4.37.0". Pre-release suffixes are rejected for pinned builds.
+// "leanprover/lean4:v4.37.0". Pre-release suffixes and arbitrary colon prefixes
+// are rejected for pinned builds.
 func ParseLeanVersion(raw string) (SemVer, error) {
 	s := strings.TrimSpace(raw)
 	if s == "" {
 		return SemVer{}, fmt.Errorf("empty Lean version")
 	}
-	if idx := strings.LastIndexByte(s, ':'); idx >= 0 {
-		s = s[idx+1:]
+	if strings.ContainsRune(s, ':') {
+		if !strings.HasPrefix(s, "leanprover/lean4:") {
+			return SemVer{}, fmt.Errorf("malformed Lean version %q: only \"leanprover/lean4:\" prefix is permitted", raw)
+		}
+		s = strings.TrimPrefix(s, "leanprover/lean4:")
+		if strings.ContainsRune(s, ':') {
+			return SemVer{}, fmt.Errorf("malformed Lean version %q: unexpected extra ':'", raw)
+		}
 	}
 	s = strings.TrimPrefix(s, "v")
 	parts := strings.Split(s, ".")
@@ -496,7 +504,11 @@ func AuditTheoremClosures(graph DeclGraph, targets []string, policy LeanPolicy) 
 
 	permittedAttrs := make(map[string]bool, len(policy.PermittedAttributes))
 	for _, a := range policy.PermittedAttributes {
-		if norm := normalizeAttr(a); norm != "" {
+		parsed, err := parseAttrList(a)
+		if err != nil {
+			return nil, oath.NewGateError(oath.StatusPolicyViolation, oath.ReasonInvalidSignatureOrSchema, fmt.Sprintf("invalid permitted attribute %q: %v", a, err), false, err)
+		}
+		for _, norm := range parsed {
 			permittedAttrs[norm] = true
 		}
 	}
@@ -505,6 +517,36 @@ func AuditTheoremClosures(graph DeclGraph, targets []string, policy LeanPolicy) 
 		if norm := strings.ToLower(strings.TrimSpace(t)); norm != "" {
 			permittedTactics[norm] = true
 		}
+	}
+
+	// Collect mandatory closure roots: caller-supplied target theorems plus ALL
+	// signed spec declarations (node.IsSpecDecl == true) sorted deterministically (R28).
+	seenRoots := make(map[string]bool, len(targets))
+	roots := make([]string, 0, len(targets))
+	for _, rawTarget := range targets {
+		target := strings.TrimSpace(rawTarget)
+		if target == "" {
+			roots = append(roots, rawTarget)
+			continue
+		}
+		if !seenRoots[target] {
+			seenRoots[target] = true
+			roots = append(roots, target)
+		}
+	}
+	var specDeclRoots []string
+	for name, node := range graph.Decls {
+		if node.IsSpecDecl {
+			normName := strings.TrimSpace(name)
+			if normName != "" && !seenRoots[normName] {
+				specDeclRoots = append(specDeclRoots, normName)
+			}
+		}
+	}
+	sort.Strings(specDeclRoots)
+	for _, sr := range specDeclRoots {
+		seenRoots[sr] = true
+		roots = append(roots, sr)
 	}
 
 	minVer := policy.MinToolchainVersion
@@ -518,7 +560,7 @@ func AuditTheoremClosures(graph DeclGraph, targets []string, policy LeanPolicy) 
 			detail = verErr.Error()
 		}
 		findings = append(findings, ClosureFinding{
-			Target:   targets[0],
+			Target:   roots[0],
 			DeclName: "",
 			Kind:     "version_unsupported",
 			Detail:   detail,
@@ -528,13 +570,13 @@ func AuditTheoremClosures(graph DeclGraph, targets []string, policy LeanPolicy) 
 	// Deterministic sorted copy of permitted axioms.
 	sortedPermitted := mapKeysSorted(permittedAxioms)
 
-	closureByTarget := make(map[string][]string, len(targets))
+	closureByTarget := make(map[string][]string, len(roots))
 	unionClosure := make(map[string]bool)
 	observedAxioms := make(map[string]bool)
 	observedAttrs := make(map[string]bool)
 	observedAssumptions := make(map[string]bool)
 
-	for _, rawTarget := range targets {
+	for _, rawTarget := range roots {
 		target := strings.TrimSpace(rawTarget)
 		if target == "" {
 			findings = append(findings, ClosureFinding{
@@ -624,25 +666,34 @@ func AuditTheoremClosures(graph DeclGraph, targets []string, policy LeanPolicy) 
 				auditAxiom(target, cur, ax, permittedAxioms, permittedTactics, observedAssumptions, &findings)
 			}
 
-			// 2. Compiler attributes (@[extern], @[implemented_by], @[csimp], etc.).
+			// 2. Compiler attributes (@[extern], @[implemented_by], @[csimp], compound/scoped lists, etc.).
 			for _, rawAttr := range node.Attributes {
-				norm := normalizeAttr(rawAttr)
-				if norm == "" {
-					continue
-				}
-				observedAttrs[norm] = true
-				if restrictedAttributes[norm] && !permittedAttrs[norm] {
+				attrs, attrErr := parseAttrList(rawAttr)
+				if attrErr != nil {
 					findings = append(findings, ClosureFinding{
 						Target:   target,
 						DeclName: cur,
-						Kind:     "forbidden_attribute",
-						Detail:   fmt.Sprintf("restricted attribute @[%s] on %q inside target closure", norm, cur),
+						Kind:     "malformed_attribute",
+						Detail:   fmt.Sprintf("malformed attribute %q on %q inside target closure: %v", rawAttr, cur, attrErr),
 					})
+					continue
+				}
+				for _, norm := range attrs {
+					observedAttrs[norm] = true
+					if restrictedAttributes[norm] && !permittedAttrs[norm] {
+						findings = append(findings, ClosureFinding{
+							Target:   target,
+							DeclName: cur,
+							Kind:     "forbidden_attribute",
+							Detail:   fmt.Sprintf("restricted attribute @[%s] on %q inside target closure", norm, cur),
+						})
+					}
 				}
 			}
 
 			// 3. Language/compiler constructs: unsafe, partial, opaque.
-			if (node.IsUnsafe || strings.EqualFold(node.Kind, "unsafe")) && !policy.AllowUnsafeInClosure {
+			trimmedKind := strings.TrimSpace(node.Kind)
+			if (node.IsUnsafe || strings.EqualFold(trimmedKind, "unsafe")) && !policy.AllowUnsafeInClosure {
 				observedAssumptions["unsafe"] = true
 				findings = append(findings, ClosureFinding{
 					Target:   target,
@@ -651,7 +702,7 @@ func AuditTheoremClosures(graph DeclGraph, targets []string, policy LeanPolicy) 
 					Detail:   fmt.Sprintf("unsafe declaration %q inside target closure", cur),
 				})
 			}
-			if (node.IsPartial || strings.EqualFold(node.Kind, "partial")) && !policy.AllowPartialInClosure {
+			if (node.IsPartial || strings.EqualFold(trimmedKind, "partial")) && !policy.AllowPartialInClosure {
 				observedAssumptions["partial"] = true
 				findings = append(findings, ClosureFinding{
 					Target:   target,
@@ -660,7 +711,7 @@ func AuditTheoremClosures(graph DeclGraph, targets []string, policy LeanPolicy) 
 					Detail:   fmt.Sprintf("partial declaration %q inside target closure", cur),
 				})
 			}
-			if (node.IsOpaque || strings.EqualFold(node.Kind, "opaque")) && !policy.AllowOpaqueInClosure {
+			if (node.IsOpaque || strings.EqualFold(trimmedKind, "opaque")) && !policy.AllowOpaqueInClosure {
 				observedAssumptions["opaque"] = true
 				findings = append(findings, ClosureFinding{
 					Target:   target,
@@ -670,7 +721,7 @@ func AuditTheoremClosures(graph DeclGraph, targets []string, policy LeanPolicy) 
 				})
 			}
 
-			// 4. Tactic assumptions (native_decide, bv_decide, etc.).
+			// 4. Tactic assumptions (native_decide, bv_decide, sorry, admit, etc.).
 			if node.UsesNativeDecide {
 				observedAssumptions["native_decide"] = true
 				if !permittedTactics["native_decide"] {
@@ -695,6 +746,24 @@ func AuditTheoremClosures(graph DeclGraph, targets []string, policy LeanPolicy) 
 			}
 			for _, tac := range node.TacticsUsed {
 				normTac := strings.ToLower(strings.TrimSpace(tac))
+				if normTac == "sorry" {
+					observedAssumptions["sorry"] = true
+					findings = append(findings, ClosureFinding{
+						Target:   target,
+						DeclName: cur,
+						Kind:     "sorry_ax",
+						Detail:   fmt.Sprintf("declaration %q inside target closure uses sorry tactic", cur),
+					})
+				}
+				if normTac == "admit" {
+					observedAssumptions["admit"] = true
+					findings = append(findings, ClosureFinding{
+						Target:   target,
+						DeclName: cur,
+						Kind:     "admit_tactic",
+						Detail:   fmt.Sprintf("declaration %q inside target closure uses admit tactic", cur),
+					})
+				}
 				if normTac == "native_decide" && !node.UsesNativeDecide {
 					observedAssumptions["native_decide"] = true
 					if !permittedTactics["native_decide"] {
@@ -763,8 +832,10 @@ func AuditTheoremClosures(graph DeclGraph, targets []string, policy LeanPolicy) 
 		}
 		var normAttrs []string
 		for _, a := range node.Attributes {
-			if n := normalizeAttr(a); n != "" {
-				normAttrs = append(normAttrs, n)
+			if parsed, err := parseAttrList(a); err == nil {
+				normAttrs = append(normAttrs, parsed...)
+			} else if t := strings.TrimSpace(a); t != "" {
+				normAttrs = append(normAttrs, t)
 			}
 		}
 		sort.Strings(normAttrs)
@@ -824,14 +895,20 @@ func Audit(spec AuditSpec) (*AuditReport, error) {
 	if !isLowerHex64(spec.SpecDigest) || !isLowerHex64(spec.ChallengeDigest) {
 		errs = append(errs, "spec_digest and challenge_digest must be valid 64-hex sha256 digests")
 	}
-	if spec.ProofEnvDigest != "" && !isLowerHex64(spec.ProofEnvDigest) {
+	if !isLowerHex64(spec.ProofEnvDigest) {
 		errs = append(errs, "proof_env_digest must be a valid 64-hex sha256 digest")
 	}
-	if len(spec.ProofEnvBytes) > 0 && spec.ProofEnvDigest != "" {
+	if len(spec.ProofEnvBytes) > 0 && isLowerHex64(spec.ProofEnvDigest) {
 		sum := sha256.Sum256(spec.ProofEnvBytes)
 		if actual := hex.EncodeToString(sum[:]); actual != spec.ProofEnvDigest {
 			errs = append(errs, fmt.Sprintf("proof_env_bytes sha256 %s does not match proof_env_digest %s", actual, spec.ProofEnvDigest))
 		}
+	}
+	if spec.ActualIsolationTier < oath.Tier2 || !spec.ActualIsolationProps.VerifiedTier2() {
+		errs = append(errs, "actual_isolation_tier must be >= Tier2 with verified Tier2 isolation properties")
+	}
+	if strings.TrimSpace(spec.Salt) == "" || strings.TrimSpace(spec.ObservableInputsDigest) == "" {
+		errs = append(errs, "salt and observable_inputs_digest are required")
 	}
 
 	// 2. Toolchain version pin & agreement with extracted graph.
@@ -1017,6 +1094,30 @@ func Audit(spec AuditSpec) (*AuditReport, error) {
 		},
 	}
 
+	// Self-validate emitted VerifierOutcome before claiming passed/replayed (P1-09).
+	if allPassed {
+		rawOutcome, marshalErr := json.Marshal(report.Outcome)
+		if marshalErr != nil {
+			allPassed = false
+			reasonCode = oath.ReasonInvalidSignatureOrSchema
+			errs = append(errs, fmt.Sprintf("marshal verifier outcome: %v", marshalErr))
+		} else if _, valErr := receipt.ValidateVerifierOutcome(rawOutcome, spec.Salt, spec.ObservableInputsDigest); valErr != nil {
+			allPassed = false
+			reasonCode = oath.ReasonInvalidSignatureOrSchema
+			if ge, ok := valErr.(*oath.GateError); ok && ge.ReasonCode != "" {
+				reasonCode = ge.ReasonCode
+			}
+			errs = append(errs, fmt.Sprintf("emitted verifier outcome failed validation: %v", valErr))
+		}
+		if !allPassed {
+			report.Passed = false
+			report.ReasonCode = reasonCode
+			report.Errors = errs
+			report.Outcome.ReplayStatus = "unreplayed"
+			report.Outcome.DomainVerdict = oath.VerdictFail
+		}
+	}
+
 	if !allPassed {
 		return report, oath.NewGateError(statusForReason(reasonCode), reasonCode, strings.Join(errs, "; "), false, nil)
 	}
@@ -1082,18 +1183,146 @@ func isExecutableDriver(name string, node DeclNode) bool {
 	return false
 }
 
-func normalizeAttr(raw string) string {
+// parseAttrList parses a Lean 4 attribute declaration such as "@[inline, extern \"c_evil\"]",
+// "@[scoped implemented_by foo]", or bare "csimp". It strips leading Lean visibility
+// modifiers (local, scoped, global), extracts EVERY attribute head token in lowercase,
+// and fails closed on malformed or unparseable syntax.
+func parseAttrList(raw string) ([]string, error) {
 	s := strings.TrimSpace(raw)
-	s = strings.TrimPrefix(s, "@[")
-	s = strings.TrimSuffix(s, "]")
-	s = strings.TrimSpace(s)
 	if s == "" {
-		return ""
+		return nil, nil
 	}
-	if idx := strings.IndexAny(s, " \t\r\n"); idx >= 0 {
-		s = s[:idx]
+	if strings.HasPrefix(s, "@[") {
+		if !strings.HasSuffix(s, "]") {
+			return nil, fmt.Errorf("unterminated attribute list")
+		}
+		s = strings.TrimSpace(s[2 : len(s)-1])
+		if s == "" {
+			return nil, fmt.Errorf("empty attribute list")
+		}
+	} else {
+		if strings.HasPrefix(s, "@") {
+			return nil, fmt.Errorf("malformed attribute prefix")
+		}
+		if strings.Contains(s, "@[") || strings.ContainsAny(s, "[]") {
+			return nil, fmt.Errorf("unexpected bracket syntax in attribute")
+		}
 	}
-	return strings.ToLower(strings.TrimSpace(s))
+
+	segments, err := splitAttrTopLevelCommas(s)
+	if err != nil {
+		return nil, err
+	}
+
+	attrs := make([]string, 0, len(segments))
+	for _, seg := range segments {
+		seg = strings.TrimSpace(seg)
+		if seg == "" {
+			return nil, fmt.Errorf("empty entry in attribute list")
+		}
+		// Strip leading Lean visibility modifiers: local, scoped, global.
+		for {
+			idx := strings.IndexAny(seg, " \t\r\n")
+			if idx < 0 {
+				break
+			}
+			first := strings.ToLower(seg[:idx])
+			if first != "local" && first != "scoped" && first != "global" {
+				break
+			}
+			seg = strings.TrimSpace(seg[idx+1:])
+			if seg == "" {
+				return nil, fmt.Errorf("visibility modifier %q without attribute name", first)
+			}
+		}
+		// Check bare visibility modifier with no attribute name.
+		if low := strings.ToLower(seg); low == "local" || low == "scoped" || low == "global" {
+			return nil, fmt.Errorf("visibility modifier %q without attribute name", low)
+		}
+		// Extract attribute head token.
+		end := len(seg)
+		for i := 0; i < len(seg); i++ {
+			c := seg[i]
+			if c == ' ' || c == '\t' || c == '\r' || c == '\n' || c == '(' || c == ')' || c == '[' || c == ']' || c == '"' || c == '=' || c == ',' {
+				end = i
+				break
+			}
+		}
+		head := strings.ToLower(strings.TrimSpace(seg[:end]))
+		if head == "" {
+			return nil, fmt.Errorf("missing attribute name in %q", seg)
+		}
+		for i := 0; i < len(head); i++ {
+			c := head[i]
+			valid := (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '_' || c == '.' || c == '\'' || c == '-'
+			if !valid {
+				return nil, fmt.Errorf("invalid character %q in attribute name %q", c, head)
+			}
+		}
+		attrs = append(attrs, head)
+	}
+	return attrs, nil
+}
+
+func splitAttrTopLevelCommas(s string) ([]string, error) {
+	var parts []string
+	start := 0
+	parenDepth := 0
+	bracketDepth := 0
+	inString := false
+	escaped := false
+
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if inString {
+			if escaped {
+				escaped = false
+				continue
+			}
+			if c == '\\' {
+				escaped = true
+				continue
+			}
+			if c == '"' {
+				inString = false
+			}
+			continue
+		}
+		switch c {
+		case '"':
+			inString = true
+		case '(':
+			parenDepth++
+		case ')':
+			parenDepth--
+			if parenDepth < 0 {
+				return nil, fmt.Errorf("unbalanced ')' in attribute list")
+			}
+		case '[':
+			bracketDepth++
+		case ']':
+			bracketDepth--
+			if bracketDepth < 0 {
+				return nil, fmt.Errorf("unbalanced ']' in attribute list")
+			}
+		case ',':
+			if parenDepth == 0 && bracketDepth == 0 {
+				parts = append(parts, s[start:i])
+				start = i + 1
+			}
+		}
+	}
+	if inString {
+		return nil, fmt.Errorf("unterminated string literal in attribute list")
+	}
+	if parenDepth != 0 {
+		return nil, fmt.Errorf("unbalanced '(' in attribute list")
+	}
+	if bracketDepth != 0 {
+		return nil, fmt.Errorf("unbalanced '[' in attribute list")
+	}
+	parts = append(parts, s[start:])
+	return parts, nil
 }
 
 func computeSpecManifestDigest(spec AuditSpec) (string, error) {

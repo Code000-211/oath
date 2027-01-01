@@ -20,6 +20,7 @@ var AllowedPredicateTypes = map[string]bool{
 	oath.PredicateTypeAdmission:       true,
 	oath.PredicateTypeWaiver:          true,
 	oath.PredicateTypeSpecChange:      true,
+	oath.PredicateTypeProvenance:      true,
 }
 
 // PredicateTypeNamespaces binds each allowed predicateType to its required SSHSIG namespace (P1-18).
@@ -29,6 +30,7 @@ var PredicateTypeNamespaces = map[string]string{
 	oath.PredicateTypeAdmission:       oath.SSHSIGNamespaceAdmission,
 	oath.PredicateTypeWaiver:          oath.SSHSIGNamespaceWaiver,
 	oath.PredicateTypeSpecChange:      oath.SSHSIGNamespaceSpec,
+	oath.PredicateTypeProvenance:      oath.SSHSIGNamespaceProvenance,
 }
 
 // DSSEPAE computes the DSSE v1 Pre-Authentication Encoding:

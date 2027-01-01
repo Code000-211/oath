@@ -60,10 +60,10 @@ func ComputeRegressionSetDigest(cases []RegressionCaseEntry) (string, error) {
 	return receipt.SHA256Canonical(sorted)
 }
 
-// ComputeBoundViewDigest computes an authoritative ViewDigest binding
-// (baseView.BaseCommit, baseView.LedgerCommit, revision, setDigest) so advancing
-// the external regression-set revision invalidates pending decisions even when B
-// is unchanged (R10, R42).
+// ComputeBoundViewDigest computes the canonical authoritative ViewDigest binding
+// (baseView.Mode, baseView.BaseCommit, baseView.LedgerCommit, revision, setDigest)
+// so advancing the external regression-set revision invalidates pending decisions
+// even when B is unchanged (R10, R42).
 func ComputeBoundViewDigest(baseView oath.AuthoritativeView, revision string, setDigest string) (string, error) {
 	tuple := struct {
 		Mode                  string `json:"mode"`
@@ -81,14 +81,24 @@ func ComputeBoundViewDigest(baseView oath.AuthoritativeView, revision string, se
 	return receipt.SHA256Canonical(tuple)
 }
 
+// ComputeAuthoritativeViewDigest is the canonical view-digest helper delegating
+// to ComputeBoundViewDigest using view's own RegressionSetRevision and
+// RegressionSetDigest fields.
+func ComputeAuthoritativeViewDigest(view oath.AuthoritativeView) (string, error) {
+	return ComputeBoundViewDigest(view, view.RegressionSetRevision, view.RegressionSetDigest)
+}
+
 // VerifyAndBindRegressionPointer cryptographically verifies an external signed
-// regression-set pointer, enforces that every entry has independent confirmation
-// evidence, and returns a fresh AuthoritativeView binding the new revision and
-// set digest (R10, R42).
+// regression-set pointer against expectedProjectID and expectedTargetRef,
+// enforces independent confirmation evidence and monotonic revision (rejecting
+// rollback, non-numeric prior revisions, and same-revision equivocation), and
+// returns a fresh AuthoritativeView binding the new revision and set digest (R10, R42).
 func VerifyAndBindRegressionPointer(
 	env *oath.DSSEEnvelope,
 	allowed []oath.SignerIdentity,
 	baseView oath.AuthoritativeView,
+	expectedProjectID string,
+	expectedTargetRef string,
 	now time.Time,
 ) (*BoundRegressionSet, error) {
 	if now.IsZero() {
@@ -97,6 +107,10 @@ func VerifyAndBindRegressionPointer(
 	if strings.TrimSpace(baseView.BaseCommit) == "" || strings.TrimSpace(baseView.Mode) == "" {
 		return nil, oath.NewGateError(oath.StatusPolicyViolation, oath.ReasonInvalidSignatureOrSchema,
 			"base authoritative view must specify mode and base_commit", false, nil)
+	}
+	if strings.TrimSpace(expectedProjectID) == "" || strings.TrimSpace(expectedTargetRef) == "" {
+		return nil, oath.NewGateError(oath.StatusPolicyViolation, oath.ReasonPolicyViolation,
+			"expected project_id and target_ref are required for regression pointer verification", false, nil)
 	}
 	if env == nil {
 		return nil, oath.NewGateError(oath.StatusPolicyViolation, oath.ReasonInvalidSignatureOrSchema,
@@ -127,6 +141,16 @@ func VerifyAndBindRegressionPointer(
 		return nil, err
 	}
 
+	// Block cross-project and cross-branch regression-set replay (P0-05).
+	if ptr.ProjectID != expectedProjectID {
+		return nil, oath.NewGateError(oath.StatusPolicyViolation, oath.ReasonPolicyViolation,
+			fmt.Sprintf("regression pointer project_id %q does not match expected %q", ptr.ProjectID, expectedProjectID), false, nil)
+	}
+	if ptr.TargetRef != expectedTargetRef {
+		return nil, oath.NewGateError(oath.StatusPolicyViolation, oath.ReasonPolicyViolation,
+			fmt.Sprintf("regression pointer target_ref %q does not match expected %q", ptr.TargetRef, expectedTargetRef), false, nil)
+	}
+
 	// Recompute canonical set digest and confirm exact binding to both ptr.SetDigest and in-toto subject.
 	computedDigest, err := ComputeRegressionSetDigest(ptr.Cases)
 	if err != nil {
@@ -148,24 +172,34 @@ func VerifyAndBindRegressionPointer(
 			"in-toto statement subject sha256 does not bind regression set_digest", false, nil)
 	}
 
-	// Prevent silent rollback against an already-bound numeric revision in baseView.
-	if prev := strings.TrimSpace(baseView.RegressionSetRevision); prev != "" {
-		if prevNum, err := strconv.ParseUint(prev, 10, 64); err == nil {
-			if uint64(ptr.Revision) < prevNum {
-				return nil, oath.NewGateError(oath.StatusStale, oath.ReasonSpecAdvanced,
-					fmt.Sprintf("regression set revision %d regresses below bound revision %d", ptr.Revision, prevNum), false, nil)
-			}
-		}
-	}
-
 	revStr := strconv.FormatUint(uint64(ptr.Revision), 10)
 	viewDigest, err := ComputeBoundViewDigest(baseView, revStr, computedDigest)
 	if err != nil {
 		return nil, err
 	}
 
+	// Fail closed on non-numeric prior revision, rollback, and same-revision equivocation.
+	if prev := strings.TrimSpace(baseView.RegressionSetRevision); prev != "" {
+		prevNum, err := strconv.ParseUint(prev, 10, 64)
+		if err != nil {
+			return nil, oath.NewGateError(oath.StatusPolicyViolation, oath.ReasonInvalidSignatureOrSchema,
+				fmt.Sprintf("bound regression set revision %q is not a valid unsigned integer", prev), false, err)
+		}
+		if uint64(ptr.Revision) < prevNum {
+			return nil, oath.NewGateError(oath.StatusStale, oath.ReasonSpecAdvanced,
+				fmt.Sprintf("regression set revision %d regresses below bound revision %d", ptr.Revision, prevNum), false, nil)
+		}
+		if uint64(ptr.Revision) == prevNum {
+			if viewDigest != baseView.ViewDigest || (baseView.RegressionSetDigest != "" && baseView.RegressionSetDigest != computedDigest) {
+				return nil, oath.NewGateError(oath.StatusPolicyViolation, oath.ReasonAuthoritativeConflict,
+					fmt.Sprintf("equivocating regression set pointer at revision %d (view_digest mismatch)", ptr.Revision), false, nil)
+			}
+		}
+	}
+
 	nextView := baseView
 	nextView.RegressionSetRevision = revStr
+	nextView.RegressionSetDigest = computedDigest
 	nextView.ViewDigest = viewDigest
 
 	return &BoundRegressionSet{
@@ -173,6 +207,22 @@ func VerifyAndBindRegressionPointer(
 		Signer:  signers[0],
 		View:    nextView,
 	}, nil
+}
+
+// VerifyAndBindRegressionPointerForPolicy verifies and binds a regression pointer
+// using ProjectID and TargetRef from pol.
+func VerifyAndBindRegressionPointerForPolicy(
+	env *oath.DSSEEnvelope,
+	allowed []oath.SignerIdentity,
+	baseView oath.AuthoritativeView,
+	pol *oath.Policy,
+	now time.Time,
+) (*BoundRegressionSet, error) {
+	if pol == nil {
+		return nil, oath.NewGateError(oath.StatusPolicyViolation, oath.ReasonPolicyViolation,
+			"policy is required for regression pointer verification", false, nil)
+	}
+	return VerifyAndBindRegressionPointer(env, allowed, baseView, pol.ProjectID, pol.TargetRef, now)
 }
 
 func validateRegressionPointer(ptr *RegressionSetPointer, now time.Time) error {
@@ -195,6 +245,14 @@ func validateRegressionPointer(ptr *RegressionSetPointer, now time.Time) error {
 	if ptr.PublishedAt.IsZero() {
 		return oath.NewGateError(oath.StatusPolicyViolation, oath.ReasonInvalidSignatureOrSchema,
 			"regression pointer published_at must be set", false, nil)
+	}
+	if now.Before(ptr.PublishedAt) {
+		return oath.NewGateError(oath.StatusPolicyViolation, oath.ReasonInvalidSignatureOrSchema,
+			"regression pointer published_at is in the future", false, nil)
+	}
+	if ptr.ExpiresAt != nil && !ptr.ExpiresAt.After(ptr.PublishedAt) {
+		return oath.NewGateError(oath.StatusPolicyViolation, oath.ReasonInvalidSignatureOrSchema,
+			"regression pointer expires_at must be after published_at", false, nil)
 	}
 	if ptr.ExpiresAt != nil && !now.Before(*ptr.ExpiresAt) {
 		return oath.NewGateError(oath.StatusPolicyViolation, oath.ReasonWaiverExpired,

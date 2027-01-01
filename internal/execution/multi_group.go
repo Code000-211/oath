@@ -13,6 +13,10 @@ import (
 	"github.com/Code000-211/oath/pkg/oath"
 )
 
+// defaultGlobalWorkerBudget provides a finite non-zero default when callers
+// omit MultiGroupConfig.GlobalWorkerBudget.
+const defaultGlobalWorkerBudget = 1024
+
 // IndependentGroup declares one independent execution group for R34.
 type IndependentGroup struct {
 	ID                   string
@@ -57,6 +61,7 @@ type MultiGroupConfig struct {
 	MaxWorkers           int
 	MaxTotalInfraRetries int
 	MaxRetriesPerGroup   int
+	GlobalWorkerBudget   int
 	PersistPath          string
 }
 
@@ -99,26 +104,29 @@ func NewMultiGroupExecutor(cfg MultiGroupConfig) (*MultiGroupExecutor, error) {
 	if cfg.MaxRetriesPerGroup < 0 {
 		cfg.MaxRetriesPerGroup = 0
 	}
+	if cfg.GlobalWorkerBudget < 0 {
+		return nil, oath.NewGateError(oath.StatusPolicyViolation, oath.ReasonInvalidSignatureOrSchema,
+			"global_worker_budget must not be negative", false, nil)
+	}
+	if cfg.GlobalWorkerBudget == 0 {
+		cfg.GlobalWorkerBudget = defaultGlobalWorkerBudget
+	}
 
 	var (
 		sched *runner.GroupScheduler
 		err   error
 	)
-	// Enforce concurrency via our semaphore; set GroupScheduler's invocation cap to 0
-	// (unlimited count) because total invocations = len(groups) + retries, while
-	// MaxTotalInfraRetries is enforced globally inside this executor and per-group
-	// retries inside GroupScheduler.
 	perGroup := cfg.MaxRetriesPerGroup
 	if perGroup == 0 {
 		perGroup = cfg.MaxTotalInfraRetries
 	}
 	if cfg.PersistPath != "" {
-		sched, err = runner.NewPersistentGroupScheduler(cfg.PersistPath, perGroup, 0)
+		sched, err = runner.NewPersistentGroupScheduler(cfg.PersistPath, perGroup, cfg.GlobalWorkerBudget)
 		if err != nil {
 			return nil, err
 		}
 	} else {
-		sched = runner.NewGroupScheduler(perGroup, 0)
+		sched = runner.NewGroupScheduler(perGroup, cfg.GlobalWorkerBudget)
 	}
 	return &MultiGroupExecutor{
 		cfg:       cfg,
@@ -131,6 +139,8 @@ func NewMultiGroupExecutor(cfg MultiGroupConfig) (*MultiGroupExecutor, error) {
 // attempt is closed and preserved, and ONLY that group is repeated in full
 // (never stitching partial results across attempts) within cfg.MaxTotalInfraRetries.
 // Genuine domain failures are NEVER retried and remain binding.
+// Duplicate requests (e.g., against a persistent scheduler) observe the recorded
+// authoritative outcome WITHOUT re-executing fn.
 func (e *MultiGroupExecutor) Run(ctx context.Context, groups []IndependentGroup, fn GroupRunnerFunc) (*MultiGroupReport, error) {
 	if len(groups) == 0 {
 		return nil, oath.NewGateError(oath.StatusInconclusive, oath.ReasonZeroTestSuite,
@@ -155,12 +165,12 @@ func (e *MultiGroupExecutor) Run(ctx context.Context, groups []IndependentGroup,
 
 	sem := make(chan struct{}, e.cfg.MaxWorkers)
 	var (
-		mu             sync.Mutex
-		globalRetries  atomic.Int64
-		totalAttempts  atomic.Int64
-		outcomes       = make(map[string]*GroupExecOutcome, len(groups))
-		wg             sync.WaitGroup
-		perGroupMax    = e.cfg.MaxRetriesPerGroup
+		mu            sync.Mutex
+		globalRetries atomic.Int64
+		totalAttempts atomic.Int64
+		outcomes      = make(map[string]*GroupExecOutcome, len(groups))
+		wg            sync.WaitGroup
+		perGroupMax   = e.cfg.MaxRetriesPerGroup
 	)
 	if perGroupMax == 0 {
 		perGroupMax = e.cfg.MaxTotalInfraRetries
@@ -256,7 +266,8 @@ func (e *MultiGroupExecutor) runOneGroup(
 
 	attemptNum := 1
 	runID := fmt.Sprintf("%s-a%d", g.ID, attemptNum)
-	if _, _, err := e.scheduler.Plan(key, runID, "multi-group-executor"); err != nil {
+	plannedRunID, dup, err := e.scheduler.Plan(key, runID, "multi-group-executor")
+	if err != nil {
 		out.Status = oath.StatusFailed
 		out.ReasonCode = oath.ReasonRequiredCaseFailed
 		out.ExecutionError = oath.SomeExecutionError(err.Error())
@@ -265,6 +276,10 @@ func (e *MultiGroupExecutor) runOneGroup(
 			out.ReasonCode = ge.ReasonCode
 		}
 		return out
+	}
+	// Duplicate request: observe the registered/authoritative outcome WITHOUT re-executing fn.
+	if dup {
+		return e.observeExistingOutcome(key, g.ID, plannedRunID)
 	}
 
 	retriesUsed := 0
@@ -300,14 +315,29 @@ func (e *MultiGroupExecutor) runOneGroup(
 		}
 		res.RunID = runID
 
-		_ = e.scheduler.CompleteAttempt(key, runID, res)
+		if compErr := e.scheduler.CompleteAttempt(key, runID, res); compErr != nil {
+			out.Status = oath.StatusInconclusive
+			out.ReasonCode = oath.ReasonAuthoritativeConflict
+			out.DomainVerdict = oath.VerdictUnknown
+			out.ObservedCases = nil
+			out.ExecutionError = oath.SomeExecutionError(compErr.Error())
+			if ge, ok := compErr.(*oath.GateError); ok {
+				out.Status = ge.Status
+				out.ReasonCode = ge.ReasonCode
+			}
+			return out
+		}
 
 		snap, _ := e.scheduler.Snapshot(key)
 		state := runner.AttemptInconclusive
+		authRes := res
 		if snap != nil {
 			for _, a := range snap.Attempts {
 				if a.RunID == runID {
 					state = a.State
+					if a.Result != nil {
+						authRes = a.Result
+					}
 					break
 				}
 			}
@@ -317,20 +347,20 @@ func (e *MultiGroupExecutor) runOneGroup(
 			RunID:            runID,
 			AttemptNumber:    attemptNum,
 			State:            state,
-			InfraFault:       res.InfraFault,
-			InfraFaultReason: res.InfraFaultReason,
-			DomainVerdict:    res.DomainVerdict,
-			ObservedCases:    cloneObservedCases(res.ObservedCases),
-			ExecutionError:   res.ExecutionError,
+			InfraFault:       authRes.InfraFault,
+			InfraFaultReason: authRes.InfraFaultReason,
+			DomainVerdict:    authRes.DomainVerdict,
+			ObservedCases:    cloneObservedCases(authRes.ObservedCases),
+			ExecutionError:   authRes.ExecutionError,
 		}
 		out.Attempts = append(out.Attempts, rec)
 		out.AttemptCount = len(out.Attempts)
 		last := out.Attempts[len(out.Attempts)-1]
 		out.FinalAttempt = &last
-		out.DomainVerdict = res.DomainVerdict
+		out.DomainVerdict = authRes.DomainVerdict
 		// NEVER stitch partial results across attempts: ObservedCases always comes strictly from FinalAttempt.
-		out.ObservedCases = cloneObservedCases(res.ObservedCases)
-		out.ExecutionError = res.ExecutionError
+		out.ObservedCases = cloneObservedCases(authRes.ObservedCases)
+		out.ExecutionError = authRes.ExecutionError
 
 		switch state {
 		case runner.AttemptSucceeded:
@@ -374,6 +404,83 @@ func (e *MultiGroupExecutor) runOneGroup(
 			return out
 		}
 	}
+}
+
+func (e *MultiGroupExecutor) observeExistingOutcome(key runner.GroupKey, groupID, plannedRunID string) *GroupExecOutcome {
+	out := &GroupExecOutcome{
+		GroupID:        groupID,
+		Status:         oath.StatusInconclusive,
+		ReasonCode:     oath.ReasonIncompleteExecution,
+		DomainVerdict:  oath.VerdictUnknown,
+		ExecutionError: oath.SomeExecutionError("duplicate_observed"),
+	}
+	snap, ok := e.scheduler.Snapshot(key)
+	if !ok || snap == nil {
+		return out
+	}
+
+	var target *runner.ExecutionAttempt
+	for _, a := range snap.Attempts {
+		rec := AttemptRecord{
+			RunID:         a.RunID,
+			AttemptNumber: a.AttemptNumber,
+			State:         a.State,
+		}
+		if a.Result != nil {
+			rec.InfraFault = a.Result.InfraFault
+			rec.InfraFaultReason = a.Result.InfraFaultReason
+			rec.DomainVerdict = a.Result.DomainVerdict
+			rec.ObservedCases = cloneObservedCases(a.Result.ObservedCases)
+			rec.ExecutionError = a.Result.ExecutionError
+		}
+		out.Attempts = append(out.Attempts, rec)
+		if a.RunID == plannedRunID {
+			target = a
+		}
+	}
+	if target == nil && snap.ActiveRunID != "" {
+		for _, a := range snap.Attempts {
+			if a.RunID == snap.ActiveRunID {
+				target = a
+				break
+			}
+		}
+	}
+	out.AttemptCount = len(out.Attempts)
+	if out.AttemptCount > 1 {
+		out.Retried = true
+	}
+	if target == nil {
+		return out
+	}
+	for i := range out.Attempts {
+		if out.Attempts[i].RunID == target.RunID {
+			last := out.Attempts[i]
+			out.FinalAttempt = &last
+			out.DomainVerdict = last.DomainVerdict
+			out.ObservedCases = cloneObservedCases(last.ObservedCases)
+			out.ExecutionError = last.ExecutionError
+			break
+		}
+	}
+	switch target.State {
+	case runner.AttemptSucceeded:
+		out.Status = oath.StatusEligible
+		out.ReasonCode = oath.ReasonOK
+	case runner.AttemptDomainFailed:
+		out.Status = oath.StatusFailed
+		out.ReasonCode = oath.ReasonRequiredCaseFailed
+	case runner.AttemptInfraFailed:
+		out.Status = oath.StatusInconclusive
+		out.ReasonCode = oath.ReasonInfraFault
+	case runner.AttemptFrozenConflict:
+		out.Status = oath.StatusInconclusive
+		out.ReasonCode = oath.ReasonAuthoritativeConflict
+	default:
+		out.Status = oath.StatusInconclusive
+		out.ReasonCode = oath.ReasonIncompleteExecution
+	}
+	return out
 }
 
 func reserveGlobalRetry(counter *atomic.Int64, limit int64) bool {

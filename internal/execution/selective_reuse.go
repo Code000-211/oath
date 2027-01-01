@@ -19,7 +19,8 @@ type ReuseGroup struct {
 }
 
 // IndependentPair records a proven independence relation between GroupA and GroupB.
-// An empty ProofDigest is NEVER treated as proven independence (fail-closed).
+// ProofDigest must be a valid 64-hex SHA-256 digest and the two groups must not
+// share any subject or transitive dependency (fail-closed).
 type IndependentPair struct {
 	GroupA      string
 	GroupB      string
@@ -57,7 +58,8 @@ type SelectiveReusePlan struct {
 }
 
 // SelectiveReuseDecider conservatively widens re-execution whenever dependencies
-// change or independence from an affected group is uncertain or unproven (R35).
+// change (including internal edge mutations) or independence from an affected
+// group is uncertain, unproven, or contradicted by shared nodes (R35).
 type SelectiveReuseDecider struct{}
 
 // NewSelectiveReuseDecider constructs a stateless SelectiveReuseDecider.
@@ -80,6 +82,10 @@ func (d *SelectiveReuseDecider) Decide(in SelectiveReuseInput) (*SelectiveReuseP
 			return nil, oath.NewGateError(oath.StatusPolicyViolation, oath.ReasonInvalidSignatureOrSchema,
 				"reuse group ID must not be empty", false, nil)
 		}
+		if strings.IndexByte(g.ID, 0) >= 0 {
+			return nil, oath.NewGateError(oath.StatusPolicyViolation, oath.ReasonInvalidSignatureOrSchema,
+				"reuse group ID must not contain NUL byte", false, nil)
+		}
 		if seen[g.ID] {
 			return nil, oath.NewGateError(oath.StatusPolicyViolation, oath.ReasonDuplicateTerminalEvent,
 				fmt.Sprintf("duplicate reuse group ID %q", g.ID), false, nil)
@@ -94,8 +100,8 @@ func (d *SelectiveReuseDecider) Decide(in SelectiveReuseInput) (*SelectiveReuseP
 	// If selective reuse is not enabled by policy, fail closed and recheck every group.
 	if in.Policy == nil || !in.Policy.AllowSelectiveReuse {
 		for _, g := range in.Groups {
-			oldClosure := computeTransitiveDeps(g, in.OldDeps)
-			newClosure := computeTransitiveDeps(g, in.NewDeps)
+			oldClosure, _ := computeTransitiveClosure(g, in.OldDeps)
+			newClosure, _ := computeTransitiveClosure(g, in.NewDeps)
 			plan.Decisions[g.ID] = GroupReuseDecision{
 				GroupID:           g.ID,
 				MustRecheck:       true,
@@ -122,11 +128,13 @@ func (d *SelectiveReuseDecider) Decide(in SelectiveReuseInput) (*SelectiveReuseP
 		}
 	}
 
-	// Step 1: determine directly affected groups using full transitive closures on BOTH graphs.
+	// Step 1: determine directly affected groups using full transitive closures
+	// AND full induced reachable edge sets on BOTH graphs (catches diamond/mutual edge mutations).
 	recheck := make(map[string]bool, len(in.Groups))
 	reasons := make(map[string][]string, len(in.Groups))
 	oldClosures := make(map[string][]string, len(in.Groups))
 	newClosures := make(map[string][]string, len(in.Groups))
+	footprints := make(map[string]map[string]bool, len(in.Groups))
 
 	addReason := func(gid, r string) {
 		for _, existing := range reasons[gid] {
@@ -138,10 +146,22 @@ func (d *SelectiveReuseDecider) Decide(in SelectiveReuseInput) (*SelectiveReuseP
 	}
 
 	for _, g := range in.Groups {
-		oldC := computeTransitiveDeps(g, in.OldDeps)
-		newC := computeTransitiveDeps(g, in.NewDeps)
+		oldC, oldEdges := computeTransitiveClosure(g, in.OldDeps)
+		newC, newEdges := computeTransitiveClosure(g, in.NewDeps)
 		oldClosures[g.ID] = oldC
 		newClosures[g.ID] = newC
+
+		fp := make(map[string]bool, len(g.Subjects)+len(oldC)+len(newC))
+		for _, s := range g.Subjects {
+			fp[s] = true
+		}
+		for _, dep := range oldC {
+			fp[dep] = true
+		}
+		for _, dep := range newC {
+			fp[dep] = true
+		}
+		footprints[g.ID] = fp
 
 		if len(g.Subjects) == 0 {
 			recheck[g.ID] = true
@@ -154,7 +174,7 @@ func (d *SelectiveReuseDecider) Decide(in SelectiveReuseInput) (*SelectiveReuseP
 				addReason(g.ID, "changed_subject:"+s)
 			}
 		}
-		if !stringSlicesEqual(oldC, newC) {
+		if !stringSlicesEqual(oldC, newC) || !stringSlicesEqual(oldEdges, newEdges) {
 			recheck[g.ID] = true
 			addReason(g.ID, "dependency_graph_changed")
 		}
@@ -173,13 +193,24 @@ func (d *SelectiveReuseDecider) Decide(in SelectiveReuseInput) (*SelectiveReuseP
 		}
 	}
 
-	// Step 2: index symmetric PROVEN independent pairs (require non-empty ProofDigest).
+	// Step 2: index symmetric PROVEN independent pairs.
+	// Reject NUL bytes, self-pairs, unknown groups, invalid/non-64-hex ProofDigest,
+	// and ANY pair whose footprints (Subjects ∪ OldTransitiveDeps ∪ NewTransitiveDeps) intersect!
 	proven := make(map[string]bool, len(in.ProvenIndependentPairs))
 	for _, p := range in.ProvenIndependentPairs {
 		if strings.TrimSpace(p.GroupA) == "" || strings.TrimSpace(p.GroupB) == "" || p.GroupA == p.GroupB {
 			continue
 		}
-		if strings.TrimSpace(p.ProofDigest) == "" {
+		if strings.IndexByte(p.GroupA, 0) >= 0 || strings.IndexByte(p.GroupB, 0) >= 0 {
+			continue
+		}
+		if !seen[p.GroupA] || !seen[p.GroupB] {
+			continue
+		}
+		if !isLowerHex64Digest(p.ProofDigest) {
+			continue
+		}
+		if setsIntersect(footprints[p.GroupA], footprints[p.GroupB]) {
 			continue
 		}
 		proven[pairKey(p.GroupA, p.GroupB)] = true
@@ -235,27 +266,33 @@ func (d *SelectiveReuseDecider) Decide(in SelectiveReuseInput) (*SelectiveReuseP
 	return plan, nil
 }
 
-func computeTransitiveDeps(g ReuseGroup, graph DependencyGraph) []string {
+// computeTransitiveClosure returns both the sorted transitive dependency node set
+// and the sorted induced reachable directed edge set ("u->v") over all reachable
+// nodes starting from g.Subjects ∪ g.DirectDeps.
+func computeTransitiveClosure(g ReuseGroup, graph DependencyGraph) ([]string, []string) {
 	visited := make(map[string]bool)
 	queue := make([]string, 0, len(g.Subjects)+len(g.DirectDeps))
 	for _, s := range g.Subjects {
-		queue = append(queue, s)
-	}
-	for _, dep := range g.DirectDeps {
-		if !visited[dep] {
-			visited[dep] = true
-			queue = append(queue, dep)
+		if !visited[s] {
+			visited[s] = true
+			queue = append(queue, s)
 		}
 	}
 	deps := make(map[string]bool)
 	for _, dep := range g.DirectDeps {
 		deps[dep] = true
+		if !visited[dep] {
+			visited[dep] = true
+			queue = append(queue, dep)
+		}
 	}
+	edgeSet := make(map[string]bool)
 
 	for len(queue) > 0 {
 		cur := queue[0]
 		queue = queue[1:]
 		for _, next := range graph[cur] {
+			edgeSet[fmt.Sprintf("%d:%s->%s", len(cur), cur, next)] = true
 			deps[next] = true
 			if !visited[next] {
 				visited[next] = true
@@ -263,12 +300,31 @@ func computeTransitiveDeps(g ReuseGroup, graph DependencyGraph) []string {
 			}
 		}
 	}
-	out := make([]string, 0, len(deps))
+
+	depOut := make([]string, 0, len(deps))
 	for dep := range deps {
-		out = append(out, dep)
+		depOut = append(depOut, dep)
 	}
-	sort.Strings(out)
-	return out
+	sort.Strings(depOut)
+
+	edgeOut := make([]string, 0, len(edgeSet))
+	for e := range edgeSet {
+		edgeOut = append(edgeOut, e)
+	}
+	sort.Strings(edgeOut)
+	return depOut, edgeOut
+}
+
+func setsIntersect(a, b map[string]bool) bool {
+	if len(a) > len(b) {
+		a, b = b, a
+	}
+	for k := range a {
+		if b[k] {
+			return true
+		}
+	}
+	return false
 }
 
 func pairKey(a, b string) string {
@@ -284,6 +340,19 @@ func stringSlicesEqual(a, b []string) bool {
 	}
 	for i := range a {
 		if a[i] != b[i] {
+			return false
+		}
+	}
+	return true
+}
+
+func isLowerHex64Digest(s string) bool {
+	if len(s) != 64 {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if !((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f')) {
 			return false
 		}
 	}

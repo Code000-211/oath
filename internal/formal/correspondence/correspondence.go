@@ -10,11 +10,17 @@ package correspondence
 
 import (
 	"fmt"
+	"path"
 	"sort"
 	"strings"
 
 	"github.com/Code000-211/oath/pkg/oath"
 )
+
+// DefaultAllowedWorkflowPaths lists the default approved protected release workflow paths (R30).
+var DefaultAllowedWorkflowPaths = []string{
+	".github/workflows/release.yml",
+}
 
 // AllowedFixtureKinds defines the strict allowlist of correspondence fixture kinds.
 var AllowedFixtureKinds = map[string]bool{
@@ -40,6 +46,7 @@ type ModelTheoremRef struct {
 	BuildTags     []string          `json:"build_tags,omitempty"`
 	ConfigFlags   map[string]string `json:"config_flags,omitempty"`
 	OutcomeDigest string            `json:"outcome_digest"`
+	FixtureIDs    []string          `json:"fixture_ids,omitempty"`
 }
 
 // ReleaseAttestation binds a shipped release binary (e.g. from release.yml)
@@ -61,6 +68,7 @@ type CorrespondenceRequest struct {
 	ModelTheorems             []ModelTheoremRef   `json:"model_theorems"`
 	Fixtures                  []FixtureResult     `json:"fixtures"`
 	RequiredFixtureIDs        []string            `json:"required_fixture_ids,omitempty"`
+	AllowedWorkflowPaths      []string            `json:"allowed_workflow_paths,omitempty"`
 	ImplementationBuildTags   []string            `json:"implementation_build_tags,omitempty"`
 	ImplementationConfigFlags map[string]string   `json:"implementation_config_flags,omitempty"`
 	Release                   *ReleaseAttestation `json:"release,omitempty"`
@@ -113,6 +121,7 @@ func VerifyCorrespondence(req CorrespondenceRequest) (*CorrespondenceResult, err
 	implFlags := normalizeFlags(req.ImplementationConfigFlags)
 
 	// 1. Validate model theorems (strictly model-scoped) and check flag/tag parity.
+	hasFailedTheorem := false
 	for _, thm := range req.ModelTheorems {
 		if strings.TrimSpace(thm.TheoremID) == "" {
 			res.Errors = append(res.Errors, "model theorem missing theorem_id")
@@ -122,6 +131,7 @@ func VerifyCorrespondence(req CorrespondenceRequest) (*CorrespondenceResult, err
 			res.Errors = append(res.Errors, fmt.Sprintf("theorem %q scope %q rejected (must be strictly \"model\")", thm.TheoremID, thm.Scope))
 		}
 		if !thm.Passed {
+			hasFailedTheorem = true
 			res.Errors = append(res.Errors, fmt.Sprintf("model theorem %q did not pass", thm.TheoremID))
 		}
 		if !isLowerHex64(thm.OutcomeDigest) {
@@ -180,6 +190,7 @@ func VerifyCorrespondence(req CorrespondenceRequest) (*CorrespondenceResult, err
 	for _, reqID := range req.RequiredFixtureIDs {
 		reqID = strings.TrimSpace(reqID)
 		if reqID == "" {
+			res.Errors = append(res.Errors, "empty entry in required_fixture_ids")
 			continue
 		}
 		fx, ok := seenFixtures[reqID]
@@ -191,9 +202,66 @@ func VerifyCorrespondence(req CorrespondenceRequest) (*CorrespondenceResult, err
 		}
 	}
 
-	// 3. Validate release binary attestation (release.yml: tag commit, embedded GITHUB_SHA, build tags).
+	// Enforce explicit theorem-to-fixture bindings (P1-12):
+	//   - When multiple theorems are present, every theorem must declare explicit FixtureIDs.
+	//   - When a single theorem has no explicit FixtureIDs, RequiredFixtureIDs must be non-empty.
+	allHaveExplicitBindings := true
+	for _, thm := range req.ModelTheorems {
+		if len(thm.FixtureIDs) == 0 {
+			allHaveExplicitBindings = false
+			if len(req.ModelTheorems) > 1 {
+				msg := fmt.Sprintf("theorem %q missing explicit fixture_ids binding (required when multiple theorems are verified)", thm.TheoremID)
+				res.MissingFixtures = append(res.MissingFixtures, thm.TheoremID+":<unbound>")
+				res.Errors = append(res.Errors, msg)
+			}
+			continue
+		}
+		for _, fxID := range thm.FixtureIDs {
+			fxID = strings.TrimSpace(fxID)
+			if fxID == "" {
+				res.Errors = append(res.Errors, fmt.Sprintf("theorem %q has empty fixture_id binding", thm.TheoremID))
+				continue
+			}
+			fx, ok := seenFixtures[fxID]
+			if !ok || !fx.Executed {
+				if !containsString(res.MissingFixtures, fxID) {
+					res.MissingFixtures = append(res.MissingFixtures, fxID)
+				}
+				res.Errors = append(res.Errors, fmt.Sprintf("theorem %q bound fixture %q missing or not executed", thm.TheoremID, fxID))
+			} else if !fx.Passed {
+				if !containsString(res.FailedFixtures, fxID) {
+					res.FailedFixtures = append(res.FailedFixtures, fxID)
+				}
+			}
+		}
+	}
+	if !allHaveExplicitBindings && len(req.ModelTheorems) == 1 {
+		hasNonEmptyReq := false
+		for _, r := range req.RequiredFixtureIDs {
+			if strings.TrimSpace(r) != "" {
+				hasNonEmptyReq = true
+				break
+			}
+		}
+		if !hasNonEmptyReq {
+			msg := "missing required_fixture_ids or explicit theorem fixture_ids binding"
+			res.MissingFixtures = append(res.MissingFixtures, "<unbound_required_fixtures>")
+			res.Errors = append(res.Errors, msg)
+		}
+	}
+
+	// 3. Validate release binary attestation (release.yml: tag commit, embedded GITHUB_SHA, build tags, workflow path).
 	if req.Release != nil && releaseHasContent(req.Release) {
 		rel := req.Release
+		allowedWorkflows := normalizeTags(req.AllowedWorkflowPaths)
+		if len(allowedWorkflows) == 0 {
+			allowedWorkflows = DefaultAllowedWorkflowPaths
+		}
+		if err := validateWorkflowPath(rel.WorkflowPath, allowedWorkflows); err != nil {
+			msg := err.Error()
+			res.ReleaseMismatches = append(res.ReleaseMismatches, msg)
+			res.Errors = append(res.Errors, msg)
+		}
 		if strings.TrimSpace(rel.TagName) == "" {
 			msg := "release attestation missing tag_name"
 			res.ReleaseMismatches = append(res.ReleaseMismatches, msg)
@@ -229,7 +297,7 @@ func VerifyCorrespondence(req CorrespondenceRequest) (*CorrespondenceResult, err
 		status := oath.StatusPolicyViolation
 		reason := oath.ReasonPolicyViolation
 		switch {
-		case len(res.FailedFixtures) > 0:
+		case len(res.FailedFixtures) > 0 || hasFailedTheorem:
 			status = oath.StatusFailed
 			reason = oath.ReasonRequiredCaseFailed
 		case len(res.MissingFixtures) > 0:
@@ -249,6 +317,22 @@ func VerifyCorrespondence(req CorrespondenceRequest) (*CorrespondenceResult, err
 	res.ApprovedForImplementation = true
 	res.ReasonCode = oath.ReasonOK
 	return res, nil
+}
+
+func validateWorkflowPath(raw string, allowed []string) error {
+	wf := strings.TrimSpace(raw)
+	if wf == "" {
+		return fmt.Errorf("release attestation missing workflow_path (expected one of %v)", allowed)
+	}
+	if strings.Contains(wf, `\`) || strings.HasPrefix(wf, "/") || strings.Contains(wf, "..") || path.Clean(wf) != wf {
+		return fmt.Errorf("release workflow_path %q is not a clean relative path", raw)
+	}
+	for _, okPath := range allowed {
+		if wf == okPath {
+			return nil
+		}
+	}
+	return fmt.Errorf("release workflow_path %q is not in approved protected workflow allowlist %v", wf, allowed)
 }
 
 func releaseHasContent(rel *ReleaseAttestation) bool {

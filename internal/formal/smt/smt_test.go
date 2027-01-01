@@ -73,10 +73,12 @@ func TestVerifyUNSAT_AletheCarcara(t *testing.T) {
 		t.Fatalf("expected trust step rejection, got res=%+v err=%v", res, err)
 	}
 
-	// Allow trust steps only when explicitly permitted.
+	// Even when AllowTrustSteps is explicitly permitted, trust steps MUST NEVER earn "replayed" (R29).
 	withTrust.AllowTrustSteps = true
-	if res, err := VerifyUNSAT(withTrust); err != nil || res.ReplayStatus != "replayed" {
-		t.Fatalf("expected explicitly permitted trust step pass, got res=%+v err=%v", res, err)
+	if res, err := VerifyUNSAT(withTrust); err != nil || res.ReplayStatus == "replayed" {
+		t.Fatalf("trust steps must NEVER earn replayed status, got res=%+v err=%v", res, err)
+	} else if res.ReplayStatus != "unreplayed" {
+		t.Fatalf("expected unreplayed when trust steps permitted, got %q", res.ReplayStatus)
 	}
 }
 
@@ -342,5 +344,136 @@ func TestVerifyBounded(t *testing.T) {
 	rej.ProofRejected = true
 	if err := VerifyBounded(rej, oath.Counter(16)); err == nil {
 		t.Fatal("expected ProofRejected rejection")
+	}
+
+	// P1-10: zero minRequiredBound, zero ActualBound, zero UnwindBound, and ActualBound > UnwindBound.
+	if err := VerifyBounded(base, oath.Counter(0)); err == nil {
+		t.Fatal("expected zero minRequiredBound rejection")
+	}
+	zeroActual := base
+	zeroActual.ActualBound = 0
+	if err := VerifyBounded(zeroActual, oath.Counter(0)); err == nil {
+		t.Fatal("expected zero ActualBound rejection")
+	}
+	zeroUnwind := base
+	zeroUnwind.UnwindBound = 0
+	if err := VerifyBounded(zeroUnwind, oath.Counter(16)); err == nil {
+		t.Fatal("expected zero UnwindBound rejection")
+	}
+	exceedsUnwind := base
+	exceedsUnwind.ActualBound = oath.Counter(32)
+	exceedsUnwind.UnwindBound = oath.Counter(16)
+	if err := VerifyBounded(exceedsUnwind, oath.Counter(16)); err == nil {
+		t.Fatal("expected ActualBound > UnwindBound rejection")
+	}
+}
+
+func TestVerifyUNSAT_P0_21_Hardening(t *testing.T) {
+	// Bare boolean QualifiedIndependentProofPath MUST NEVER promote Z3/Verus/Bitwuzla to replayed.
+	for _, solver := range []string{SolverZ3, SolverVerus, SolverBitwuzla} {
+		ev := baseUNSAT(solver, ProofFormatAlethe, CheckerCarcara, "valid")
+		ev.QualifiedIndependentProofPath = true
+		if res, err := VerifyUNSAT(ev); err == nil || res.ReplayStatus == "replayed" {
+			t.Fatalf("expected unauthenticated QualifiedIndependentProofPath rejected for %s, got res=%+v err=%v", solver, res, err)
+		}
+	}
+
+	// Unreplayed solver MUST fail closed if a checker was invoked and failed.
+	for _, tc := range []struct {
+		name   string
+		mutate func(*UNSATProofEvidence)
+	}{
+		{"nonzero_exit", func(ev *UNSATProofEvidence) { ev.CheckerExitCode = 2 }},
+		{"hole_count", func(ev *UNSATProofEvidence) { ev.HoleCount = 1 }},
+		{"trust_step", func(ev *UNSATProofEvidence) { ev.TrustStepCount = 1 }},
+		{"carcara_invalid", func(ev *UNSATProofEvidence) { ev.Checker = CheckerCarcara; ev.CheckerOutput = "invalid" }},
+		{"ethos_incomplete", func(ev *UNSATProofEvidence) { ev.Checker = CheckerEthos; ev.CheckerOutput = "incomplete" }},
+		{"output_without_checker", func(ev *UNSATProofEvidence) { ev.Checker = ""; ev.CheckerOutput = "invalid" }},
+	} {
+		t.Run("unreplayed_"+tc.name, func(t *testing.T) {
+			ev := baseUNSAT(SolverZ3, ProofFormatNone, "", "")
+			ev.ProofBytes, ev.ProofDigest, ev.CheckerDigest = nil, "", ""
+			tc.mutate(&ev)
+			if res, err := VerifyUNSAT(ev); err == nil || res.ReplayStatus == "replayed" {
+				t.Fatalf("expected unreplayed %s failure, got res=%+v err=%v", tc.name, res, err)
+			}
+		})
+	}
+
+	// Tightened Ethos and Carcara output checks.
+	for _, badEthos := range []string{"warning\ncorrect", "trust\ncorrect", "ok\ncorrect", "correct\nextra"} {
+		ev := baseUNSAT(SolverCVC5, ProofFormatCPC, CheckerEthos, badEthos)
+		if res, err := VerifyUNSAT(ev); err == nil || res.ReplayStatus == "replayed" {
+			t.Fatalf("expected ethos output %q rejected, got res=%+v err=%v", badEthos, res, err)
+		}
+	}
+	for _, badCarcara := range []string{"trust\nvalid", "warning\nvalid", "sorry\nvalid", "assume\nvalid", "partial\nvalid", "holey\nvalid"} {
+		ev := baseUNSAT(SolverCVC5, ProofFormatAlethe, CheckerCarcara, badCarcara)
+		if res, err := VerifyUNSAT(ev); err == nil || res.ReplayStatus == "replayed" {
+			t.Fatalf("expected carcara output %q rejected, got res=%+v err=%v", badCarcara, res, err)
+		}
+	}
+}
+
+func TestEvaluateSATModel_P0_22_Soundness(t *testing.T) {
+	// Division by zero ONLY ignored on untaken ite branch.
+	if res, err := EvaluateSATModel("(= (ite true 5 (div 1 0)) 5)", nil, nil, "sat"); err != nil || res.ReplayStatus != "replayed" {
+		t.Fatalf("expected untaken div-by-zero allowed, got res=%+v err=%v", res, err)
+	}
+	// Type error, unsupported operator, arity error, and unbound var on untaken ite branch MUST fail.
+	for _, expr := range []string{
+		"(ite true true (+ true false))",
+		"(ite true true (forall ((x Int)) (= x x)))",
+		"(= (ite true 1 (+ 1)) 1)",
+		"(= (ite true 1 missing_var) 1)",
+	} {
+		if res, err := EvaluateSATModel(expr, nil, nil, "sat"); err == nil || res.ReplayStatus == "replayed" {
+			t.Fatalf("expected untaken ite error %q rejected, got res=%+v err=%v", expr, res, err)
+		}
+	}
+
+	// Quoted symbol canonicalization |x| vs x.
+	if res, err := EvaluateSATModel("(let ((|x| 5)) (= x 5))", map[string]Value{"x": IntVal(1)}, nil, "sat"); err != nil || res.ReplayStatus != "replayed" {
+		t.Fatalf("expected |x| shadowing x in let to succeed, got res=%+v err=%v", res, err)
+	}
+	if res, err := EvaluateSATModel("(let ((x 5)) (= |x| 5))", map[string]Value{"|x|": IntVal(1)}, nil, "sat"); err != nil || res.ReplayStatus != "replayed" {
+		t.Fatalf("expected x shadowing |x| in let to succeed, got res=%+v err=%v", res, err)
+	}
+	if _, err := EvaluateSATModel("(= x 1)", map[string]Value{"x": IntVal(1), "|x|": IntVal(2)}, nil, "sat"); err == nil {
+		t.Fatal("expected conflicting x and |x| model entries rejected")
+	}
+	if _, err := EvaluateSATModel("(let ((x 1) (|x| 2)) (= x 1))", nil, nil, "sat"); err == nil {
+		t.Fatal("expected duplicate canonical let binding rejected")
+	}
+
+	// Reserved keywords and numerals cannot be bound in let.
+	for _, expr := range []string{
+		"(let ((true false)) true)",
+		"(let ((false true)) false)",
+		"(let ((+ 1)) true)",
+		"(let ((1 2)) (= 1 2))",
+	} {
+		if _, err := EvaluateSATModel(expr, nil, nil, "sat"); err == nil {
+			t.Fatalf("expected reserved let binding %q rejected", expr)
+		}
+	}
+}
+
+func TestEvaluateSATModel_P2_04_ArityAndStrings(t *testing.T) {
+	if _, err := EvaluateSATModel("(and true)", nil, nil, "sat"); err == nil {
+		t.Fatal("expected unary (and true) rejected per SMT-LIB 2.7")
+	}
+	if _, err := EvaluateSATModel("(or false)", nil, nil, "sat"); err == nil {
+		t.Fatal("expected unary (or false) rejected per SMT-LIB 2.7")
+	}
+	toks, err := tokenizeSMTLib(`(= "(not p)" "a""b")`)
+	if err != nil {
+		t.Fatalf("tokenizeSMTLib failed on string literals: %v", err)
+	}
+	if len(toks) != 5 { // (, =, "(not p)", "a""b", )
+		t.Fatalf("unexpected token list: %v", toks)
+	}
+	if _, err := tokenizeSMTLib(`(= "unterminated`); err == nil {
+		t.Fatal("expected unterminated string literal rejected")
 	}
 }

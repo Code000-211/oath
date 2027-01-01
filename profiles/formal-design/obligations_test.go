@@ -74,15 +74,32 @@ func sampleFullGraph() *spec.ContractGraph {
 	}
 }
 
+func verifiedTier2Props() oath.IsolationProperties {
+	return oath.IsolationProperties{
+		EphemeralSandbox:       true,
+		ReadOnlyInputs:         true,
+		PrivateWritableOutputs: true,
+		CleanHomeTmp:           true,
+		NetworkDenied:          true,
+		ResourceLimitsEnforced: true,
+		ExternalSupervisor:     true,
+	}
+}
+
 func makeDesignOutcome(ob DerivedObligation) *oath.VerifierOutcome {
 	return &oath.VerifierOutcome{
-		SchemaVersion: oath.SchemaVersionVerifierOutcome,
-		SubjectKind:   oath.SubjectKindDesign,
-		Salt:          "salt-v1",
-		Purpose:       ob.ProtectedQueryType,
-		EvidenceKind:  ob.CheckKind,
-		DomainVerdict: oath.VerdictPass,
-		ExecutionError: oath.NullExecutionError(),
+		SchemaVersion:        oath.SchemaVersionVerifierOutcome,
+		SubjectKind:          oath.SubjectKindDesign,
+		Salt:                 "salt-v1",
+		Purpose:              ob.ProtectedQueryType,
+		EvidenceKind:         ob.CheckKind,
+		ActualIsolationTier:  oath.Tier2,
+		ActualIsolationProps: verifiedTier2Props(),
+		IndependentObserver:  true,
+		Complete:             true,
+		ReplayStatus:         "replayed",
+		DomainVerdict:        oath.VerdictPass,
+		ExecutionError:       oath.NullExecutionError(),
 		Design: &oath.DesignOutcomePayload{
 			StatementID:    ob.StatementID,
 			TargetDigest:   ob.TargetDigest,
@@ -93,15 +110,24 @@ func makeDesignOutcome(ob DerivedObligation) *oath.VerifierOutcome {
 }
 
 func makeImplOutcome(checkKind, commit, platform string, cases []oath.ObservedCase) *oath.VerifierOutcome {
+	for i := range cases {
+		if cases[i].TerminalCount == 0 {
+			cases[i].TerminalCount = 1
+		}
+	}
 	return &oath.VerifierOutcome{
-		SchemaVersion:  oath.SchemaVersionVerifierOutcome,
-		SubjectKind:    oath.SubjectKindImplementation,
-		Salt:           "salt-v1",
-		Purpose:        checkKind,
-		EvidenceKind:   checkKind,
-		Platform:       platform,
-		DomainVerdict:  oath.VerdictPass,
-		ExecutionError: oath.NullExecutionError(),
+		SchemaVersion:        oath.SchemaVersionVerifierOutcome,
+		SubjectKind:          oath.SubjectKindImplementation,
+		Salt:                 "salt-v1",
+		Purpose:              checkKind,
+		EvidenceKind:         checkKind,
+		Platform:             platform,
+		ActualIsolationTier:  oath.Tier2,
+		ActualIsolationProps: verifiedTier2Props(),
+		IndependentObserver:  true,
+		Complete:             true,
+		DomainVerdict:        oath.VerdictPass,
+		ExecutionError:       oath.NullExecutionError(),
 		Implementation: &oath.ImplOutcomePayload{
 			ProducingCommit: commit,
 			ObservedCases:   cases,
@@ -244,5 +270,181 @@ func TestNodeTypeChangeCannotDowngrade(t *testing.T) {
 	}
 	if !strings.Contains(ge.Message, "leaf-1") {
 		t.Fatalf("expected leaf-1 in message: %v", ge.Message)
+	}
+
+	// P1-14: Incomparable swap interface_contract -> composite_goal drops blackbox_tests -> REJECTED!
+	newG2 := sampleFullGraph()
+	newG2.Revision = "r3"
+	newG2.Nodes[3].Type = spec.NodeCompositeGoal // iface-1 -> composite_goal
+	if _, err := DeriveObligationsWithPrior(oldG, newG2); err == nil {
+		t.Fatalf("interface_contract -> composite_goal must be rejected")
+	}
+
+	// P1-14: Incomparable swap ui_behavior -> composite_goal drops ui_behavior -> REJECTED!
+	newG3 := sampleFullGraph()
+	newG3.Revision = "r4"
+	newG3.Nodes[4].Type = spec.NodeCompositeGoal // ui-1 -> composite_goal
+	if _, err := DeriveObligationsWithPrior(oldG, newG3); err == nil {
+		t.Fatalf("ui_behavior -> composite_goal must be rejected")
+	}
+}
+
+func TestFormalDesignAuditRegressions_P0_27_P1_14(t *testing.T) {
+	g := sampleFullGraph()
+	obs, err := DeriveObligations(g)
+	if err != nil {
+		t.Fatalf("DeriveObligations failed: %v", err)
+	}
+	var designOuts []*oath.VerifierOutcome
+	for _, ob := range obs {
+		if ob.SubjectKind == oath.SubjectKindDesign {
+			designOuts = append(designOuts, makeDesignOutcome(ob))
+		}
+	}
+	validImpl := func() []*oath.VerifierOutcome {
+		return []*oath.VerifierOutcome{
+			makeImplOutcome(CheckFormalFixtures, "cand-1", "linux/amd64", []oath.ObservedCase{
+				{ID: "leaf-1/fixture_a", Status: oath.CasePass, Independent: true, TerminalCount: 1},
+				{ID: "leaf-2/fixture_ok", Status: oath.CasePass, Independent: true, TerminalCount: 1},
+			}),
+			makeImplOutcome(CheckBlackboxTests, "cand-1", "linux/amd64", []oath.ObservedCase{
+				{ID: "iface-1/success", Leaf: "success", Status: oath.CasePass, Independent: true, TerminalCount: 1},
+				{ID: "iface-1/boundary", Leaf: "boundary", Status: oath.CasePass, Independent: true, TerminalCount: 1},
+				{ID: "iface-1/error", Leaf: "error", Status: oath.CasePass, Independent: true, TerminalCount: 1},
+			}),
+			makeImplOutcome(CheckUIBehavior, "cand-1", "linux/amd64", []oath.ObservedCase{
+				{ID: "ui-1/render", Status: oath.CasePass, Independent: true, TerminalCount: 1},
+			}),
+		}
+	}
+
+	// 1. ExpectedSalt mismatch rejected.
+	pol := DefaultEvaluationPolicy()
+	pol.ExpectedSalt = "expected-salt-xyz"
+	if ev, err := EvaluateProfileEvidenceWithPolicy(obs, designOuts, validImpl(), "cand-1", pol); err != nil || ev.Passed {
+		t.Fatalf("salt mismatch must fail closed: ev=%+v err=%v", ev, err)
+	}
+
+	// 2. Incomplete, non-independent observer, Tier0, unreplayed design outcomes rejected.
+	for name, mutate := range map[string]func(*oath.VerifierOutcome){
+		"incomplete":   func(o *oath.VerifierOutcome) { o.Complete = false },
+		"non_indep":    func(o *oath.VerifierOutcome) { o.IndependentObserver = false },
+		"tier0":        func(o *oath.VerifierOutcome) { o.ActualIsolationTier = oath.Tier0 },
+		"unreplayed":   func(o *oath.VerifierOutcome) { o.ReplayStatus = "unreplayed" },
+		"bad_axiom":    func(o *oath.VerifierOutcome) { o.ObservedAxioms = []string{"EvilAxiom"} },
+		"bad_assume":   func(o *oath.VerifierOutcome) { o.ObservedAssumptions = []string{"HiddenAssume"} },
+	} {
+		badDesign := append([]*oath.VerifierOutcome(nil), designOuts...)
+		cp := *badDesign[0]
+		mutate(&cp)
+		badDesign[0] = &cp
+		if ev, err := EvaluateProfileEvidence(obs, badDesign, validImpl(), "cand-1"); err != nil || ev.Passed {
+			t.Fatalf("case %s must fail closed: ev=%+v err=%v", name, ev, err)
+		}
+	}
+
+	// 3. Duplicate ObservedCase IDs (fail then pass) rejected.
+	dupImpl := validImpl()
+	dupImpl[0].Implementation.ObservedCases = []oath.ObservedCase{
+		{ID: "leaf-1/fixture_a", Status: oath.CaseFail, Independent: true, TerminalCount: 1},
+		{ID: "leaf-1/fixture_a", Status: oath.CasePass, Independent: true, TerminalCount: 1},
+		{ID: "leaf-2/fixture_ok", Status: oath.CasePass, Independent: true, TerminalCount: 1},
+	}
+	if ev, err := EvaluateProfileEvidence(obs, designOuts, dupImpl, "cand-1"); err != nil || ev.Passed {
+		t.Fatalf("duplicate ObservedCase IDs must fail closed: ev=%+v err=%v", ev, err)
+	}
+
+	// 4. TerminalCount != 1 rejected.
+	badTC := validImpl()
+	badTC[0].Implementation.ObservedCases[0].TerminalCount = 2
+	if ev, err := EvaluateProfileEvidence(obs, designOuts, badTC, "cand-1"); err != nil || ev.Passed {
+		t.Fatalf("TerminalCount != 1 must fail closed: ev=%+v err=%v", ev, err)
+	}
+
+	// 5. Independent: false on formal_fixtures and ui_behavior rejected.
+	nonIndepFix := validImpl()
+	nonIndepFix[0].Implementation.ObservedCases[0].Independent = false
+	if ev, err := EvaluateProfileEvidence(obs, designOuts, nonIndepFix, "cand-1"); err != nil || ev.Passed {
+		t.Fatalf("non-independent formal_fixtures case must fail closed: ev=%+v err=%v", ev, err)
+	}
+	nonIndepUI := validImpl()
+	nonIndepUI[2].Implementation.ObservedCases[0].Independent = false
+	if ev, err := EvaluateProfileEvidence(obs, designOuts, nonIndepUI, "cand-1"); err != nil || ev.Passed {
+		t.Fatalf("non-independent ui_behavior case must fail closed: ev=%+v err=%v", ev, err)
+	}
+
+	// 6. Prefix collision leaf-10/unrelated must NOT satisfy leaf-1 (and iface-10 must NOT satisfy iface-1).
+	gPrefix := &spec.ContractGraph{
+		SchemaVersion: spec.SchemaVersionSpecChange,
+		ProjectID:     "p",
+		GraphID:       "g",
+		Revision:      "r1",
+		Nodes: []spec.Node{
+			{ID: "leaf-1", Type: spec.NodeFormalLeaf, Statement: "leaf one"},
+		},
+	}
+	obsP, err := DeriveObligations(gPrefix)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var designP []*oath.VerifierOutcome
+	for _, ob := range obsP {
+		if ob.SubjectKind == oath.SubjectKindDesign {
+			designP = append(designP, makeDesignOutcome(ob))
+		}
+	}
+	implP := []*oath.VerifierOutcome{
+		makeImplOutcome(CheckFormalFixtures, "cand-1", "linux/amd64", []oath.ObservedCase{
+			{ID: "leaf-10/unrelated", Status: oath.CasePass, Independent: true, TerminalCount: 1},
+		}),
+	}
+	if ev, err := EvaluateProfileEvidence(obsP, designP, implP, "cand-1"); err != nil || ev.Passed {
+		t.Fatalf("leaf-10/unrelated must NOT satisfy leaf-1: ev=%+v err=%v", ev, err)
+	}
+
+	// 7. Single combined blackbox test iface-1/success_boundary_error must NOT satisfy all 3 categories.
+	gIface := &spec.ContractGraph{
+		SchemaVersion: spec.SchemaVersionSpecChange,
+		ProjectID:     "p",
+		GraphID:       "g",
+		Revision:      "r1",
+		Nodes: []spec.Node{
+			{ID: "iface-1", Type: spec.NodeInterfaceContract, Statement: "api"},
+		},
+	}
+	obsI, err := DeriveObligations(gIface)
+	if err != nil {
+		t.Fatal(err)
+	}
+	implI := []*oath.VerifierOutcome{
+		makeImplOutcome(CheckBlackboxTests, "cand-1", "linux/amd64", []oath.ObservedCase{
+			{ID: "iface-1/success_boundary_error", Leaf: "success_boundary_error", Status: oath.CasePass, Independent: true, TerminalCount: 1},
+		}),
+	}
+	if ev, err := EvaluateProfileEvidence(obsI, nil, implI, "cand-1"); err != nil || ev.Passed {
+		t.Fatalf("combined single test must NOT satisfy all 3 interface categories: ev=%+v err=%v", ev, err)
+	}
+
+	// 8. P1-14: Mutating unrelated non-global fact f1 MUST NOT change leaf-2's DomainDigest!
+	g2 := sampleFullGraph()
+	g2.Revision = "r2"
+	g2.DomainFacts[0].Content = "int128 arithmetic" // f1 changes; leaf-2 does not reference f1!
+	obs2, err := DeriveObligations(g2)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var d1, d2 string
+	for _, o := range obs {
+		if o.ID == "leaf:leaf-2:conflict" {
+			d1 = o.DomainDigest
+		}
+	}
+	for _, o := range obs2 {
+		if o.ID == "leaf:leaf-2:conflict" {
+			d2 = o.DomainDigest
+		}
+	}
+	if d1 == "" || d1 != d2 {
+		t.Fatalf("R17: unrelated fact f1 change must NOT change leaf-2 DomainDigest (%s vs %s)", d1, d2)
 	}
 }

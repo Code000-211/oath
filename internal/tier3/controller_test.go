@@ -155,4 +155,117 @@ func TestHeldOutController_R03_R52(t *testing.T) {
 	if vSum.AllHiddenPassed || vSum.ReasonCode != oath.ReasonZeroTestSuite {
 		t.Fatalf("all-exposed vacuous suite must not pass: %+v", vSum)
 	}
+
+	// P0-30 Regressions: empty SuiteDir / CandidateWorkspace rejected.
+	if _, err := NewHeldOutController(ControllerConfig{
+		SuiteDir:            "",
+		CandidateWorkspace:  candDir,
+		ColdStart:           true,
+		ImmutableBaseDigest: validDigest(),
+	}, cases); err == nil {
+		t.Fatalf("empty SuiteDir must be rejected")
+	}
+	if _, err := NewHeldOutController(ControllerConfig{
+		SuiteDir:            suiteDir,
+		CandidateWorkspace:  "",
+		ColdStart:           true,
+		ImmutableBaseDigest: validDigest(),
+	}, cases); err == nil {
+		t.Fatalf("empty CandidateWorkspace must be rejected")
+	}
+
+	// P0-30 Regression: nonexistent suite under symlinked parent pointing into CandidateWorkspace rejected!
+	symParent := filepath.Join(base, "sym-parent")
+	if err := os.Symlink(candDir, symParent); err != nil {
+		t.Fatal(err)
+	}
+	nonexistentNested := filepath.Join(symParent, "new_suite")
+	if _, err := NewHeldOutController(ControllerConfig{
+		SuiteDir:            nonexistentNested,
+		CandidateWorkspace:  candDir,
+		ColdStart:           true,
+		ImmutableBaseDigest: validDigest(),
+	}, cases); err == nil {
+		t.Fatalf("nonexistent suite under symlinked parent pointing into candidate workspace must be rejected")
+	}
+
+	// P0-30 Regression: reverse containment (CandidateWorkspace inside SuiteDir) rejected!
+	nestedCand := filepath.Join(suiteDir, "cand-inside")
+	if _, err := NewHeldOutController(ControllerConfig{
+		SuiteDir:            suiteDir,
+		CandidateWorkspace:  nestedCand,
+		ColdStart:           true,
+		ImmutableBaseDigest: validDigest(),
+	}, cases); err == nil {
+		t.Fatalf("candidate workspace inside suiteDir must be rejected")
+	}
+
+	// P0-30 Regression: SaveExposureLedger MUST monotonically union existing on-disk taints (never erase!).
+	monoLedger := filepath.Join(suiteDir, "mono-exposure.json")
+	ctrlA, err := NewHeldOutController(ControllerConfig{
+		SuiteDir: suiteDir, CandidateWorkspace: candDir, ColdStart: true, ImmutableBaseDigest: validDigest(),
+	}, cases)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctrlB, err := NewHeldOutController(ControllerConfig{
+		SuiteDir: suiteDir, CandidateWorkspace: candDir, ColdStart: true, ImmutableBaseDigest: validDigest(),
+	}, cases)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctrlA.MarkExposedToAgent("h1")
+	if err := ctrlA.SaveExposureLedger(monoLedger); err != nil {
+		t.Fatalf("ctrlA SaveExposureLedger: %v", err)
+	}
+	ctrlB.MarkExposedToAgent("h3")
+	if err := ctrlB.SaveExposureLedger(monoLedger); err != nil {
+		t.Fatalf("ctrlB SaveExposureLedger: %v", err)
+	}
+	if !ctrlB.IsExposed("h1") || !ctrlB.IsExposed("h3") {
+		t.Fatalf("SaveExposureLedger must union on-disk taint h1 with in-memory h3")
+	}
+	ctrlVerify, err := NewHeldOutController(ControllerConfig{
+		SuiteDir: suiteDir, CandidateWorkspace: candDir, ColdStart: true, ImmutableBaseDigest: validDigest(),
+	}, cases)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := ctrlVerify.LoadExposureLedger(monoLedger); err != nil {
+		t.Fatal(err)
+	}
+	if !ctrlVerify.IsExposed("h1") || !ctrlVerify.IsExposed("h3") {
+		t.Fatalf("reloaded monotonic ledger lost taints: h1=%v h3=%v", ctrlVerify.IsExposed("h1"), ctrlVerify.IsExposed("h3"))
+	}
+
+	// P0-30 Regression: symlinked lockPath rejected!
+	symLockLedger := filepath.Join(suiteDir, "symlock-exposure.json")
+	if err := os.Symlink(monoLedger, symLockLedger+".lock"); err != nil {
+		t.Fatal(err)
+	}
+	if err := ctrlA.SaveExposureLedger(symLockLedger); err == nil {
+		t.Fatalf("SaveExposureLedger must reject symlinked lock file")
+	}
+
+	// P1-18 Regressions: empty Prompt/ExpectedAnswer rejected & caseID trimming consistent.
+	if _, err := NewHeldOutController(ControllerConfig{
+		SuiteDir: suiteDir, CandidateWorkspace: candDir, ColdStart: true, ImmutableBaseDigest: validDigest(),
+	}, []HiddenCase{{ID: "h-empty", Prompt: "  ", ExpectedAnswer: "ans"}}); err == nil {
+		t.Fatalf("empty Prompt must be rejected")
+	}
+	if _, err := NewHeldOutController(ControllerConfig{
+		SuiteDir: suiteDir, CandidateWorkspace: candDir, ColdStart: true, ImmutableBaseDigest: validDigest(),
+	}, []HiddenCase{{ID: "h-empty", Prompt: "p", ExpectedAnswer: "  "}}); err == nil {
+		t.Fatalf("empty ExpectedAnswer must be rejected")
+	}
+	ctrlTrim, err := NewHeldOutController(ControllerConfig{
+		SuiteDir: suiteDir, CandidateWorkspace: candDir, ColdStart: true, ImmutableBaseDigest: validDigest(),
+	}, []HiddenCase{{ID: "  ht1  ", Prompt: "p", ExpectedAnswer: "ans"}})
+	if err != nil {
+		t.Fatalf("trimmed caseID should succeed: %v", err)
+	}
+	ctrlTrim.MarkExposedToAgent("  ht1 ")
+	if !ctrlTrim.IsExposed("ht1") || !ctrlTrim.IsExposed(" ht1 ") {
+		t.Fatalf("caseID trimming must be consistent across MarkExposedToAgent/IsExposed")
+	}
 }

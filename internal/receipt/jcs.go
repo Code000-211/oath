@@ -127,6 +127,133 @@ func DecodeStrictJSON(raw []byte, dst any) error {
 	return nil
 }
 
+// DecodeExternalJSON decodes external API JSON (such as GitHub/Forgejo responses)
+// where unknown forward-compatible fields are permitted, while strictly rejecting:
+//   - exact duplicate keys at any depth
+//   - case-colliding duplicate keys (e.g. "type" + "TYPE") in ANY JSON object
+//   - non-exact-case keys matching known struct fields in dst (preventing Go's
+//     case-insensitive encoding/json struct matching from accepting "TYPE" for "type")
+//   - invalid UTF-8, unpaired UTF-16 surrogates, and trailing data.
+func DecodeExternalJSON(raw []byte, dst any) error {
+	if !utf8.Valid(raw) {
+		return oath.NewGateError(oath.StatusPolicyViolation, oath.ReasonInvalidSignatureOrSchema, "invalid UTF-8 in JSON input", false, nil)
+	}
+	p := &strictJSONParser{data: raw}
+	node, err := p.parseValue(0)
+	if err != nil {
+		return err
+	}
+	p.skipWS()
+	if p.pos != len(p.data) {
+		return oath.NewGateError(oath.StatusPolicyViolation, oath.ReasonInvalidSignatureOrSchema, fmt.Sprintf("trailing data after JSON value at byte offset %d", p.pos), false, nil)
+	}
+	if err := rejectCaseCollidingKeysNode(node); err != nil {
+		return err
+	}
+	if dst != nil {
+		if err := validateExactKnownKeysForType(node, reflect.TypeOf(dst)); err != nil {
+			return err
+		}
+	}
+	dec := json.NewDecoder(bytes.NewReader(raw))
+	if err := dec.Decode(dst); err != nil {
+		return oath.NewGateError(oath.StatusPolicyViolation, oath.ReasonInvalidSignatureOrSchema, "external JSON decode failed", false, err)
+	}
+	var extra any
+	if err := dec.Decode(&extra); err != io.EOF {
+		return oath.NewGateError(oath.StatusPolicyViolation, oath.ReasonInvalidSignatureOrSchema, "trailing tokens after JSON document", false, err)
+	}
+	return nil
+}
+
+func rejectCaseCollidingKeysNode(node jsonNode) error {
+	switch node.kind {
+	case kindArray:
+		for _, elem := range node.arrVal {
+			if err := rejectCaseCollidingKeysNode(elem); err != nil {
+				return err
+			}
+		}
+	case kindObject:
+		seenFold := make(map[string]string, len(node.objVal))
+		for _, m := range node.objVal {
+			lower := strings.ToLower(m.key)
+			if prev, dup := seenFold[lower]; dup {
+				return oath.NewGateError(oath.StatusPolicyViolation, oath.ReasonDuplicateJSONKey, fmt.Sprintf("case-colliding duplicate JSON keys %q and %q", prev, m.key), false, nil)
+			}
+			seenFold[lower] = m.key
+			if err := rejectCaseCollidingKeysNode(m.val); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
+}
+
+func validateExactKnownKeysForType(node jsonNode, t reflect.Type) error {
+	if t == nil || node.kind == kindNull {
+		return nil
+	}
+	for t.Kind() == reflect.Pointer {
+		t = t.Elem()
+	}
+	if t == jsonRawMessageType {
+		return nil
+	}
+	if t.Implements(jsonUnmarshalerType) || reflect.PointerTo(t).Implements(jsonUnmarshalerType) {
+		return nil
+	}
+	switch t.Kind() {
+	case reflect.Interface:
+		return nil
+	case reflect.Slice, reflect.Array:
+		if node.kind != kindArray {
+			return nil
+		}
+		elemType := t.Elem()
+		for _, elem := range node.arrVal {
+			if err := validateExactKnownKeysForType(elem, elemType); err != nil {
+				return err
+			}
+		}
+		return nil
+	case reflect.Map:
+		if node.kind != kindObject {
+			return nil
+		}
+		valType := t.Elem()
+		for _, m := range node.objVal {
+			if err := validateExactKnownKeysForType(m.val, valType); err != nil {
+				return err
+			}
+		}
+		return nil
+	case reflect.Struct:
+		if node.kind != kindObject {
+			return nil
+		}
+		fields := structJSONFields(t)
+		lowerFields := make(map[string]string, len(fields))
+		for exactName := range fields {
+			lowerFields[strings.ToLower(exactName)] = exactName
+		}
+		for _, m := range node.objVal {
+			if ft, exactOK := fields[m.key]; exactOK {
+				if err := validateExactKnownKeysForType(m.val, ft); err != nil {
+					return err
+				}
+				continue
+			}
+			if exactName, ciMatch := lowerFields[strings.ToLower(m.key)]; ciMatch {
+				return oath.NewGateError(oath.StatusPolicyViolation, oath.ReasonDuplicateJSONKey, fmt.Sprintf("non-exact-case JSON key %q collides with struct field %q on %s", m.key, exactName, t.Name()), false, nil)
+			}
+		}
+		return nil
+	default:
+		return nil
+	}
+}
+
 var (
 	jsonUnmarshalerType = reflect.TypeOf((*json.Unmarshaler)(nil)).Elem()
 	jsonRawMessageType  = reflect.TypeOf(json.RawMessage(nil))

@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"sort"
@@ -21,6 +22,7 @@ const (
 	SchemaVersionDerivedIndex = "oath.attempt-index/v1"
 	// DefaultIndexOpenTimeout bounds lock acquisition so contention never stalls verification.
 	DefaultIndexOpenTimeout = 50 * time.Millisecond
+	maxDerivedIndexBytes    = 16 * 1024 * 1024
 )
 
 // ErrIndexContention is returned when the derived index lock cannot be acquired
@@ -228,10 +230,13 @@ func (d *DerivedIndex) RebuildFromRefs(ctx context.Context, mgr *CheckpointManag
 }
 
 func (d *DerivedIndex) lockWithTimeout() (func(), error) {
-	if err := os.MkdirAll(filepath.Dir(d.lockPath), 0o755); err != nil {
+	if err := os.MkdirAll(filepath.Dir(d.lockPath), 0o700); err != nil {
 		return nil, fmt.Errorf("attempt: mkdir index dir: %w", err)
 	}
-	f, err := os.OpenFile(d.lockPath, os.O_CREATE|os.O_RDWR, 0o600)
+	if fi, err := os.Lstat(d.lockPath); err == nil && fi.Mode()&os.ModeSymlink != 0 {
+		return nil, fmt.Errorf("attempt: refusing symlink lock path %q", d.lockPath)
+	}
+	f, err := os.OpenFile(d.lockPath, os.O_CREATE|os.O_RDWR|syscall.O_NOFOLLOW, 0o600)
 	if err != nil {
 		return nil, fmt.Errorf("attempt: open lock file: %w", err)
 	}
@@ -257,7 +262,10 @@ func (d *DerivedIndex) lockWithTimeout() (func(), error) {
 }
 
 func (d *DerivedIndex) loadUnlocked() (persistedDerivedIndex, error) {
-	data, err := os.ReadFile(d.path)
+	if fi, err := os.Lstat(d.path); err == nil && fi.Mode()&os.ModeSymlink != 0 {
+		return persistedDerivedIndex{}, fmt.Errorf("attempt: refusing symlink index path %q", d.path)
+	}
+	f, err := os.OpenFile(d.path, os.O_RDONLY|syscall.O_NOFOLLOW, 0)
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) {
 			return persistedDerivedIndex{
@@ -266,6 +274,14 @@ func (d *DerivedIndex) loadUnlocked() (persistedDerivedIndex, error) {
 			}, nil
 		}
 		return persistedDerivedIndex{}, err
+	}
+	defer f.Close()
+	data, err := io.ReadAll(io.LimitReader(f, maxDerivedIndexBytes+1))
+	if err != nil {
+		return persistedDerivedIndex{}, err
+	}
+	if len(data) > maxDerivedIndexBytes {
+		return persistedDerivedIndex{}, fmt.Errorf("attempt: derived index exceeds %d byte cap", maxDerivedIndexBytes)
 	}
 	if len(bytes.TrimSpace(data)) == 0 {
 		return persistedDerivedIndex{
@@ -296,8 +312,11 @@ func (d *DerivedIndex) saveAtomicUnlocked(idx *persistedDerivedIndex) error {
 		return err
 	}
 	dir := filepath.Dir(d.path)
-	if err := os.MkdirAll(dir, 0o755); err != nil {
+	if err := os.MkdirAll(dir, 0o700); err != nil {
 		return err
+	}
+	if fi, err := os.Lstat(d.path); err == nil && fi.Mode()&os.ModeSymlink != 0 {
+		return fmt.Errorf("attempt: refusing symlink index target path %q", d.path)
 	}
 	tmp, err := os.CreateTemp(dir, ".oath-attempt-idx-*.tmp")
 	if err != nil {

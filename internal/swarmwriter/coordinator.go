@@ -13,6 +13,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -32,7 +33,21 @@ const (
 	SchemaVersionSwarmState = "oath.swarm-state/v1"
 	// SwarmRefPrefix is the Git ref namespace protecting swarm base and slice commits from GC.
 	SwarmRefPrefix = "refs/oath/swarms/"
+	maxStateBytes  = 16 * 1024 * 1024
 )
+
+// AllowedAdmissionRoles defines the authorized signer roles for Mode C admission receipts.
+var AllowedAdmissionRoles = []string{"publisher", "maintainer", "owner", "security"}
+
+// CoordinatorConfig configures a Mode C Coordinator with trust anchors for
+// DSSE-signed AdmissionReceipt verification.
+type CoordinatorConfig struct {
+	RepoRoot         string
+	StatePath        string
+	WitnessPath      string
+	AllowedSigners   []oath.SignerIdentity
+	ActiveTrustEpoch oath.Counter
+}
 
 // SwarmStatus enumerates lifecycle states of a coordinated multi-slice swarm.
 type SwarmStatus string
@@ -104,13 +119,15 @@ type PublishedAdmissionRecord struct {
 }
 
 // FinalizeRequest supplies all inputs required to finalize a collecting swarm.
+// Raw unsigned receipts are NOT accepted; ReceiptEnvelope must carry a valid
+// DSSE-signed oath.AdmissionReceipt verified under oath-admission-v1.
 type FinalizeRequest struct {
 	SwarmID               string
 	TargetRef             string
 	ExpectedGen           oath.Counter
 	ExpectedEpoch         oath.Counter
 	CollectID             string
-	ReceiptRaw            []byte
+	ReceiptEnvelope       *oath.DSSEEnvelope
 	ExpectedReceiptDigest string
 	PinExpiresAt          *time.Time
 	Now                   time.Time
@@ -140,18 +157,22 @@ type persistedSwarmState struct {
 	NextSeq          oath.Counter                        `json:"next_seq"`
 	Swarms           map[string]*SwarmRecord             `json:"swarms"`
 	PublishedByKey   map[string]PublishedAdmissionRecord `json:"published_by_collect_id"`
+	Bindings         map[string]string                   `json:"bindings_by_key,omitempty"`
+	ConsumedWaivers  map[string]bool                     `json:"consumed_waivers,omitempty"`
 	RetainedAuditIDs []string                            `json:"retained_audit_ids,omitempty"`
 }
 
 // Coordinator implements the single trusted Mode C writer with strictly
 // isolated witness storage. Witness writes NEVER acquire pubMu or stateLockPath.
 type Coordinator struct {
-	repoRoot      string
-	gitBin        string
-	pathEnv       string
-	git           *gitplumb.Client
-	statePath     string
-	stateLockPath string
+	repoRoot         string
+	gitBin           string
+	pathEnv          string
+	git              *gitplumb.Client
+	statePath        string
+	stateLockPath    string
+	allowedSigners   []oath.SignerIdentity
+	activeTrustEpoch oath.Counter
 
 	// Publication mutex — serializes Create/Submit/Pause/Resume/Prepare/Abort/Finalize/ReleasePin.
 	// Witness writes MUST NEVER acquire pubMu.
@@ -162,29 +183,68 @@ type Coordinator struct {
 }
 
 // NewCoordinator constructs a Coordinator bound to repoRoot, durable statePath,
-// and a physically separate witnessPath.
+// and a physically separate witnessPath with no preconfigured allowed signers.
+// Finalize fails closed until SetTrustConfig is called or NewCoordinatorWithConfig is used.
 func NewCoordinator(repoRoot, statePath, witnessPath string) (*Coordinator, error) {
-	if strings.TrimSpace(repoRoot) == "" {
+	return NewCoordinatorWithConfig(CoordinatorConfig{
+		RepoRoot:    repoRoot,
+		StatePath:   statePath,
+		WitnessPath: witnessPath,
+	})
+}
+
+// NewCoordinatorWithConfig constructs a Coordinator with role-scoped allowed signers
+// and active trust epoch for mandatory DSSE AdmissionReceipt verification.
+func NewCoordinatorWithConfig(cfg CoordinatorConfig) (*Coordinator, error) {
+	if strings.TrimSpace(cfg.RepoRoot) == "" {
 		return nil, errors.New("swarmwriter: repoRoot must not be empty")
 	}
-	if strings.TrimSpace(statePath) == "" {
+	if strings.TrimSpace(cfg.StatePath) == "" {
 		return nil, errors.New("swarmwriter: statePath must not be empty")
 	}
-	if strings.TrimSpace(witnessPath) == "" {
+	if strings.TrimSpace(cfg.WitnessPath) == "" {
 		return nil, errors.New("swarmwriter: witnessPath must not be empty")
 	}
-	absState, err := filepath.Abs(statePath)
+	absState, err := filepath.Abs(cfg.StatePath)
 	if err != nil {
 		return nil, err
 	}
-	absWitness, err := filepath.Abs(witnessPath)
+	absWitness, err := filepath.Abs(cfg.WitnessPath)
 	if err != nil {
 		return nil, err
 	}
-	if absState == absWitness {
-		return nil, errors.New("swarmwriter: witnessPath must be physically separate from statePath")
+	if err := rejectDirectSymlink(absState, "statePath"); err != nil {
+		return nil, err
 	}
-	absRepo, err := filepath.Abs(repoRoot)
+	if err := rejectDirectSymlink(absWitness, "witnessPath"); err != nil {
+		return nil, err
+	}
+	if err := rejectDirectSymlink(absState+".lock", "stateLockPath"); err != nil {
+		return nil, err
+	}
+	if err := rejectDirectSymlink(absWitness+".lock", "witnessLockPath"); err != nil {
+		return nil, err
+	}
+	realState, err := resolvePathWithSymlinks(absState)
+	if err != nil {
+		return nil, err
+	}
+	realWitness, err := resolvePathWithSymlinks(absWitness)
+	if err != nil {
+		return nil, err
+	}
+	realStateLock, err := resolvePathWithSymlinks(absState + ".lock")
+	if err != nil {
+		return nil, err
+	}
+	realWitnessLock, err := resolvePathWithSymlinks(absWitness + ".lock")
+	if err != nil {
+		return nil, err
+	}
+	if realState == realWitness || realStateLock == realWitnessLock || realState == realWitnessLock || realWitness == realStateLock {
+		return nil, errors.New("swarmwriter: witnessPath and its lock must be physically separate from statePath and its lock")
+	}
+	absRepo, err := filepath.Abs(cfg.RepoRoot)
 	if err != nil {
 		return nil, err
 	}
@@ -206,13 +266,15 @@ func NewCoordinator(repoRoot, statePath, witnessPath string) (*Coordinator, erro
 		return nil, err
 	}
 	c := &Coordinator{
-		repoRoot:      resolvedRepo,
-		gitBin:        gitBin,
-		pathEnv:       pathEnv,
-		git:           gc,
-		statePath:     absState,
-		stateLockPath: absState + ".lock",
-		witness:       ws,
+		repoRoot:         resolvedRepo,
+		gitBin:           gitBin,
+		pathEnv:          pathEnv,
+		git:              gc,
+		statePath:        absState,
+		stateLockPath:    absState + ".lock",
+		allowedSigners:   cloneSigners(cfg.AllowedSigners),
+		activeTrustEpoch: cfg.ActiveTrustEpoch,
+		witness:          ws,
 	}
 	// Ensure initial state file exists with repo_generation >= 1.
 	c.pubMu.Lock()
@@ -233,6 +295,14 @@ func NewCoordinator(repoRoot, statePath, witnessPath string) (*Coordinator, erro
 		}
 	}
 	return c, nil
+}
+
+// SetTrustConfig updates the allowed signers and active trust epoch used by Finalize.
+func (c *Coordinator) SetTrustConfig(allowedSigners []oath.SignerIdentity, activeTrustEpoch oath.Counter) {
+	c.pubMu.Lock()
+	defer c.pubMu.Unlock()
+	c.allowedSigners = cloneSigners(allowedSigners)
+	c.activeTrustEpoch = activeTrustEpoch
 }
 
 // RepoGeneration returns the current monotonic repository generation.
@@ -279,9 +349,9 @@ func (c *Coordinator) CreateSwarm(ctx context.Context, swarmID, baseOID, owner s
 	if strings.TrimSpace(owner) == "" {
 		return nil, errors.New("swarmwriter: owner must not be empty")
 	}
-	resolvedBase, err := c.git.RevParse(ctx, baseOID)
+	resolvedBase, err := c.git.RevParse(ctx, baseOID+"^{commit}")
 	if err != nil {
-		return nil, fmt.Errorf("swarmwriter: resolve baseOID: %w", err)
+		return nil, fmt.Errorf("swarmwriter: resolve baseOID commit: %w", err)
 	}
 
 	c.pubMu.Lock()
@@ -343,9 +413,9 @@ func (c *Coordinator) SubmitSlice(ctx context.Context, swarmID, peer, sliceCommi
 	if err := validateID("peer", peer); err != nil {
 		return nil, err
 	}
-	resolvedSlice, err := c.git.RevParse(ctx, sliceCommitOID)
+	resolvedSlice, err := c.git.RevParse(ctx, sliceCommitOID+"^{commit}")
 	if err != nil {
-		return nil, fmt.Errorf("swarmwriter: resolve sliceCommitOID: %w", err)
+		return nil, fmt.Errorf("swarmwriter: resolve sliceCommitOID commit: %w", err)
 	}
 
 	c.pubMu.Lock()
@@ -542,15 +612,27 @@ func (c *Coordinator) Abort(ctx context.Context, swarmID string, expectedGen, ex
 	return cloneSwarm(sw), nil
 }
 
-// Finalize is serialized with Abort under pubMu + flock. It enforces all 3
-// fencing identities (repo_generation, swarm_epoch, collect_id), validates the
-// AdmissionReceipt, persists collect_id inside the durable published admission
-// record, atomically updates targetRef (B -> C), and is strictly idempotent on
-// repeated calls for the same collect_id.
+// Finalize is serialized with Abort under pubMu + flock. It enforces:
+//   - protected branch target_ref (refs/heads/* + valid git ref name)
+//   - DSSE-signed AdmissionReceipt verified against role-scoped allowed signers
+//   - ExpiresAt (now <= ExpiresAt) and active TrustEpoch
+//   - all 3 fencing identities (repo_generation, swarm_epoch, collect_id)
+//   - exact sole parent CommitParents(C) == [B] and CommitTree(C) == CandidateTree
+//   - write-once binding per (project, ref, B, C) (R50)
+//   - durable one-use waiver verification & consumption (R47)
+//   - crash-safe reconciliation of pending_ref_update records before any cleanup.
 func (c *Coordinator) Finalize(ctx context.Context, req FinalizeRequest) (*PublishedAdmissionRecord, error) {
 	if strings.TrimSpace(req.CollectID) == "" {
 		return nil, oath.NewGateError(oath.StatusPolicyViolation, oath.ReasonInvalidSignatureOrSchema,
 			"finalize requires non-empty collect_id", false, nil)
+	}
+	if !strings.HasPrefix(req.TargetRef, "refs/heads/") || !gitplumb.IsValidGitRefName(req.TargetRef) {
+		return nil, oath.NewGateError(oath.StatusPolicyViolation, oath.ReasonInvalidSignatureOrSchema,
+			fmt.Sprintf("target_ref %q must be a valid protected branch ref under refs/heads/", req.TargetRef), false, nil)
+	}
+	if req.ReceiptEnvelope == nil {
+		return nil, oath.NewGateError(oath.StatusPolicyViolation, oath.ReasonInvalidSignatureOrSchema,
+			"finalize requires a DSSE-signed AdmissionReceipt envelope", false, nil)
 	}
 	if req.Now.IsZero() {
 		req.Now = time.Now().UTC()
@@ -564,19 +646,53 @@ func (c *Coordinator) Finalize(ctx context.Context, req FinalizeRequest) (*Publi
 	}
 	defer unlock()
 
+	if len(c.allowedSigners) == 0 {
+		return nil, oath.NewGateError(oath.StatusPolicyViolation, oath.ReasonInvalidSignatureOrSchema,
+			"finalize refused: no allowed signers configured for admission receipt verification", false, nil)
+	}
+
 	st, err := c.loadStateUnlocked()
 	if err != nil {
 		return nil, err
 	}
 
+	// Cryptographic DSSE verification under oath-admission-v1 with role allowlist.
+	stmt, _, err := receipt.VerifyEnvelopeQuorum(
+		req.ReceiptEnvelope,
+		oath.SSHSIGNamespaceAdmission,
+		c.allowedSigners,
+		AllowedAdmissionRoles,
+		1,
+		req.Now,
+	)
+	if err != nil {
+		return nil, err
+	}
+	if stmt.PredicateType != oath.PredicateTypeAdmission {
+		return nil, oath.NewGateError(oath.StatusPolicyViolation, oath.ReasonInvalidSignatureOrSchema,
+			fmt.Sprintf("expected predicateType %q, got %q", oath.PredicateTypeAdmission, stmt.PredicateType), false, nil)
+	}
+
 	// Strict AdmissionReceipt validation before touching state or refs.
-	rec, err := receipt.ValidateAdmissionReceipt(req.ReceiptRaw)
+	rec, err := receipt.ValidateAdmissionReceipt(stmt.Predicate)
 	if err != nil {
 		return nil, err
 	}
 	if rec.Status != oath.StatusEligible {
 		return nil, oath.NewGateError(oath.StatusPolicyViolation, oath.ReasonInvalidSignatureOrSchema,
 			fmt.Sprintf("finalize requires eligible receipt, got %q", rec.Status), false, nil)
+	}
+	if rec.ExpiresAt == nil {
+		return nil, oath.NewGateError(oath.StatusPolicyViolation, oath.ReasonInvalidSignatureOrSchema,
+			"finalize requires admission receipt with explicit expires_at", false, nil)
+	}
+	if req.Now.After(*rec.ExpiresAt) {
+		return nil, oath.NewGateError(oath.StatusStale, oath.ReasonAuthoritativeConflict,
+			"admission receipt has expired", false, nil)
+	}
+	if c.activeTrustEpoch == 0 || rec.TrustEpoch != c.activeTrustEpoch {
+		return nil, oath.NewGateError(oath.StatusPolicyViolation, oath.ReasonAuthoritativeConflict,
+			fmt.Sprintf("admission receipt trust_epoch %d does not match active trust_epoch %d", rec.TrustEpoch, c.activeTrustEpoch), false, nil)
 	}
 	recDigest, err := receipt.SHA256Canonical(rec)
 	if err != nil {
@@ -587,18 +703,84 @@ func (c *Coordinator) Finalize(ctx context.Context, req FinalizeRequest) (*Publi
 			"receipt digest mismatch", false, nil)
 	}
 
-	// Idempotency check for already-published collect_id.
-	if existing, ok := st.PublishedByKey[req.CollectID]; ok && existing.State == "published" {
+	// Normalize and deduplicate waiver_refs.
+	waiverIDs := make([]string, 0, len(rec.WaiverRefs))
+	seenWaiver := make(map[string]bool, len(rec.WaiverRefs))
+	for _, rawWid := range rec.WaiverRefs {
+		wid := strings.TrimSpace(rawWid)
+		if wid == "" {
+			return nil, oath.NewGateError(oath.StatusPolicyViolation, oath.ReasonWaiverInvalid,
+				"admission receipt contains empty waiver_ref", false, nil)
+		}
+		if !seenWaiver[wid] {
+			seenWaiver[wid] = true
+			waiverIDs = append(waiverIDs, wid)
+		}
+	}
+	bKey := bindingKeyString(rec.ProjectID, req.TargetRef, rec.BaseCommit, rec.CandidateCommit)
+
+	// Idempotency and crash-recovery reconciliation for existing collect_id.
+	if existing, ok := st.PublishedByKey[req.CollectID]; ok {
 		if existing.SwarmID != req.SwarmID ||
 			existing.TargetRef != req.TargetRef ||
 			existing.ReceiptDigest != recDigest ||
 			existing.RepoGeneration != req.ExpectedGen ||
 			existing.SwarmEpoch != req.ExpectedEpoch {
 			return nil, oath.NewGateError(oath.StatusPolicyViolation, oath.ReasonAuthoritativeConflict,
-				fmt.Sprintf("collect_id %q already published with conflicting inputs", req.CollectID), false, nil)
+				fmt.Sprintf("collect_id %q already recorded with conflicting inputs", req.CollectID), false, nil)
 		}
-		cp := existing
-		return &cp, nil
+		if existing.State == "published" {
+			cp := existing
+			return &cp, nil
+		}
+		// Reconcile pending_ref_update against live targetRef BEFORE any ref update or cleanup.
+		liveOID, revErr := c.git.RevParse(ctx, req.TargetRef)
+		if revErr == nil {
+			landed := liveOID == existing.CandidateCommit
+			if !landed {
+				if isAnc, ancErr := c.git.IsAncestor(ctx, existing.CandidateCommit, liveOID); ancErr == nil && isAnc {
+					landed = true
+				}
+			}
+			if landed {
+				existing.State = "published"
+				st.PublishedByKey[req.CollectID] = existing
+				if st.Bindings == nil {
+					st.Bindings = make(map[string]string)
+				}
+				st.Bindings[bKey] = recDigest
+				if len(waiverIDs) > 0 {
+					if st.ConsumedWaivers == nil {
+						st.ConsumedWaivers = make(map[string]bool)
+					}
+					for _, wid := range waiverIDs {
+						st.ConsumedWaivers[wid] = true
+					}
+				}
+				if sw, swOK := st.Swarms[req.SwarmID]; swOK {
+					sw.Status = SwarmFinalized
+					sw.PublishedCollectID = req.CollectID
+					sw.ActiveCollectID = ""
+					if req.PinExpiresAt != nil {
+						t := req.PinExpiresAt.UTC()
+						sw.PinExpiresAt = &t
+					}
+					sw.UpdatedAt = req.Now.UTC()
+				}
+				if err := c.saveStateUnlocked(st); err != nil {
+					return nil, err
+				}
+				cp := existing
+				return &cp, nil
+			}
+			if liveOID != existing.BaseCommit {
+				return nil, oath.NewGateError(oath.StatusStale, oath.ReasonHeadAdvanced,
+					fmt.Sprintf("pending finalize for collect_id %q cannot proceed: %s moved to %s", req.CollectID, req.TargetRef, liveOID), false, nil)
+			}
+		} else {
+			return nil, oath.NewGateError(oath.StatusInconclusive, oath.ReasonInfraFault,
+				fmt.Sprintf("cannot reconcile pending collect_id %q: rev-parse %s failed", req.CollectID, req.TargetRef), true, revErr)
+		}
 	}
 
 	sw, ok := st.Swarms[req.SwarmID]
@@ -634,33 +816,129 @@ func (c *Coordinator) Finalize(ctx context.Context, req FinalizeRequest) (*Publi
 			fmt.Sprintf("candidate tree mismatch: got %s want %s", actualTree, rec.CandidateTree), false, nil)
 	}
 
-	// Persist pending record with collect_id BEFORE ref CAS so interruption is recoverable.
-	st.NextSeq++
-	pubRec := PublishedAdmissionRecord{
-		TransitionSeq:   st.NextSeq,
-		SwarmID:         req.SwarmID,
-		TargetRef:       req.TargetRef,
-		BaseCommit:      rec.BaseCommit,
-		CandidateCommit: rec.CandidateCommit,
-		CandidateTree:   actualTree,
-		RepoGeneration:  st.RepoGeneration,
-		SwarmEpoch:      sw.SwarmEpoch,
-		CollectID:       req.CollectID,
-		ReceiptDigest:   recDigest,
-		Receipt:         *rec,
-		State:           "pending_ref_update",
-		PublishedAt:     req.Now.UTC(),
+	// Enforce exact sole parent: CommitParents(C) == [B] (R49, §6).
+	parents, err := c.git.CommitParents(ctx, rec.CandidateCommit)
+	if err != nil {
+		return nil, fmt.Errorf("swarmwriter: commit parents %s: %w", rec.CandidateCommit, err)
+	}
+	if len(parents) != 1 || parents[0] != rec.BaseCommit {
+		return nil, oath.NewGateError(oath.StatusPolicyViolation, oath.ReasonSpecMismatch,
+			fmt.Sprintf("candidate %s must have exact sole parent %s, got %v", rec.CandidateCommit, rec.BaseCommit, parents), false, nil)
+	}
+
+	// Write-once binding per (project, ref, B, C) (R50).
+	if st.Bindings == nil {
+		st.Bindings = make(map[string]string)
+	}
+	_, isRetrySameCollect := st.PublishedByKey[req.CollectID]
+	bindingCreated := false
+	if existingDigest, exists := st.Bindings[bKey]; exists {
+		if existingDigest != recDigest {
+			return nil, oath.NewGateError(oath.StatusPolicyViolation, oath.ReasonReceiptAlreadyBound,
+				fmt.Sprintf("binding slot already bound to digest %q, rejecting %q", existingDigest, recDigest), false, nil)
+		}
+	} else {
+		bindingCreated = true
+	}
+
+	// Durable one-use waiver verification (R47).
+	if st.ConsumedWaivers == nil {
+		st.ConsumedWaivers = make(map[string]bool)
+	}
+	newlyConsumed := make([]string, 0, len(waiverIDs))
+	if !isRetrySameCollect {
+		for _, wid := range waiverIDs {
+			if st.ConsumedWaivers[wid] {
+				return nil, oath.NewGateError(oath.StatusPolicyViolation, oath.ReasonWaiverAlreadyConsumed,
+					fmt.Sprintf("one-use waiver %q has already been consumed", wid), false, nil)
+			}
+			newlyConsumed = append(newlyConsumed, wid)
+		}
+	}
+
+	// Persist pending record, write-once binding, and consumed waivers BEFORE ref CAS.
+	var pubRec PublishedAdmissionRecord
+	if isRetrySameCollect {
+		pubRec = st.PublishedByKey[req.CollectID]
+	} else {
+		st.NextSeq++
+		pubRec = PublishedAdmissionRecord{
+			TransitionSeq:   st.NextSeq,
+			SwarmID:         req.SwarmID,
+			TargetRef:       req.TargetRef,
+			BaseCommit:      rec.BaseCommit,
+			CandidateCommit: rec.CandidateCommit,
+			CandidateTree:   actualTree,
+			RepoGeneration:  st.RepoGeneration,
+			SwarmEpoch:      sw.SwarmEpoch,
+			CollectID:       req.CollectID,
+			ReceiptDigest:   recDigest,
+			Receipt:         *rec,
+			State:           "pending_ref_update",
+			PublishedAt:     req.Now.UTC(),
+		}
 	}
 	st.PublishedByKey[req.CollectID] = pubRec
+	st.Bindings[bKey] = recDigest
+	for _, wid := range newlyConsumed {
+		st.ConsumedWaivers[wid] = true
+	}
 	if err := c.saveStateUnlocked(st); err != nil {
 		return nil, err
 	}
 
 	// Atomically advance targetRef: B -> C.
 	if err := c.git.ConditionalUpdateRef(ctx, req.TargetRef, rec.CandidateCommit, rec.BaseCommit); err != nil {
-		// Remove pending marker if ref CAS cleanly failed due to stale head.
-		delete(st.PublishedByKey, req.CollectID)
-		_ = c.saveStateUnlocked(st)
+		// NEVER delete pending_ref_update without proving C did NOT land on targetRef.
+		liveOID, revErr := c.git.RevParse(ctx, req.TargetRef)
+		if revErr == nil {
+			if liveOID == rec.CandidateCommit {
+				pubRec.State = "published"
+				st.PublishedByKey[req.CollectID] = pubRec
+				sw.Status = SwarmFinalized
+				sw.PublishedCollectID = req.CollectID
+				sw.ActiveCollectID = ""
+				if req.PinExpiresAt != nil {
+					t := req.PinExpiresAt.UTC()
+					sw.PinExpiresAt = &t
+				}
+				sw.UpdatedAt = req.Now.UTC()
+				if saveErr := c.saveStateUnlocked(st); saveErr != nil {
+					return nil, saveErr
+				}
+				cp := pubRec
+				return &cp, nil
+			}
+			isAnc, ancErr := c.git.IsAncestor(ctx, rec.CandidateCommit, liveOID)
+			if ancErr == nil && isAnc {
+				pubRec.State = "published"
+				st.PublishedByKey[req.CollectID] = pubRec
+				sw.Status = SwarmFinalized
+				sw.PublishedCollectID = req.CollectID
+				sw.ActiveCollectID = ""
+				if req.PinExpiresAt != nil {
+					t := req.PinExpiresAt.UTC()
+					sw.PinExpiresAt = &t
+				}
+				sw.UpdatedAt = req.Now.UTC()
+				if saveErr := c.saveStateUnlocked(st); saveErr != nil {
+					return nil, saveErr
+				}
+				cp := pubRec
+				return &cp, nil
+			}
+			if ancErr == nil && !isAnc {
+				// Proven C did NOT land on targetRef; safe to remove pending marker.
+				delete(st.PublishedByKey, req.CollectID)
+				if bindingCreated {
+					delete(st.Bindings, bKey)
+				}
+				for _, wid := range newlyConsumed {
+					delete(st.ConsumedWaivers, wid)
+				}
+				_ = c.saveStateUnlocked(st)
+			}
+		}
 		return nil, err
 	}
 
@@ -944,24 +1222,39 @@ func (c *Coordinator) ListWitnesses() ([]WitnessRecord, error) {
 }
 
 func (c *Coordinator) loadStateUnlocked() (*persistedSwarmState, error) {
-	data, err := os.ReadFile(c.statePath)
+	if fi, err := os.Lstat(c.statePath); err == nil && fi.Mode()&os.ModeSymlink != 0 {
+		return nil, fmt.Errorf("swarmwriter: refusing symlink state path %q", c.statePath)
+	}
+	f, err := os.OpenFile(c.statePath, os.O_RDONLY|syscall.O_NOFOLLOW, 0)
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) {
 			return &persistedSwarmState{
-				SchemaVersion:  SchemaVersionSwarmState,
-				RepoGeneration: 1,
-				Swarms:         make(map[string]*SwarmRecord),
-				PublishedByKey: make(map[string]PublishedAdmissionRecord),
+				SchemaVersion:   SchemaVersionSwarmState,
+				RepoGeneration:  1,
+				Swarms:          make(map[string]*SwarmRecord),
+				PublishedByKey:  make(map[string]PublishedAdmissionRecord),
+				Bindings:        make(map[string]string),
+				ConsumedWaivers: make(map[string]bool),
 			}, nil
 		}
 		return nil, fmt.Errorf("swarmwriter: read state: %w", err)
 	}
+	defer f.Close()
+	data, err := io.ReadAll(io.LimitReader(f, maxStateBytes+1))
+	if err != nil {
+		return nil, fmt.Errorf("swarmwriter: read state: %w", err)
+	}
+	if len(data) > maxStateBytes {
+		return nil, fmt.Errorf("swarmwriter: state exceeds %d byte cap", maxStateBytes)
+	}
 	if len(bytes.TrimSpace(data)) == 0 {
 		return &persistedSwarmState{
-			SchemaVersion:  SchemaVersionSwarmState,
-			RepoGeneration: 1,
-			Swarms:         make(map[string]*SwarmRecord),
-			PublishedByKey: make(map[string]PublishedAdmissionRecord),
+			SchemaVersion:   SchemaVersionSwarmState,
+			RepoGeneration:  1,
+			Swarms:          make(map[string]*SwarmRecord),
+			PublishedByKey:  make(map[string]PublishedAdmissionRecord),
+			Bindings:        make(map[string]string),
+			ConsumedWaivers: make(map[string]bool),
 		}, nil
 	}
 	var st persistedSwarmState
@@ -976,6 +1269,12 @@ func (c *Coordinator) loadStateUnlocked() (*persistedSwarmState, error) {
 	}
 	if st.PublishedByKey == nil {
 		st.PublishedByKey = make(map[string]PublishedAdmissionRecord)
+	}
+	if st.Bindings == nil {
+		st.Bindings = make(map[string]string)
+	}
+	if st.ConsumedWaivers == nil {
+		st.ConsumedWaivers = make(map[string]bool)
 	}
 	return &st, nil
 }
@@ -1014,9 +1313,16 @@ func (c *Coordinator) runGit(ctx context.Context, stdin []byte, subArgs ...strin
 		"-C", c.repoRoot,
 		"--no-replace-objects",
 		"-c", "core.hooksPath=/dev/null",
+		"-c", "core.autocrlf=false",
+		"-c", "core.safecrlf=false",
+		"-c", "core.eol=lf",
 		"-c", "core.fsmonitor=false",
 		"-c", "core.pager=cat",
 		"-c", "core.quotePath=false",
+		"-c", "core.attributesFile=/dev/null",
+		"-c", "core.excludesFile=/dev/null",
+		"-c", "gpg.program=/dev/null",
+		"-c", "protocol.file.allow=never",
 		"-c", "safe.bareRepository=all",
 		"-c", "safe.directory=" + c.repoRoot,
 	}
@@ -1028,9 +1334,12 @@ func (c *Coordinator) runGit(ctx context.Context, stdin []byte, subArgs ...strin
 		"XDG_CONFIG_HOME=/nonexistent",
 		"GIT_CONFIG_NOSYSTEM=1",
 		"GIT_CONFIG_GLOBAL=/dev/null",
+		"GIT_ATTR_NOSYSTEM=1",
 		"GIT_TERMINAL_PROMPT=0",
 		"GIT_NO_REPLACE_OBJECTS=1",
+		"GIT_REPLACE_REF_BASE=refs/oath-no-replace-never/",
 		"GIT_OPTIONAL_LOCKS=0",
+		"GIT_PAGER=cat",
 		"LC_ALL=C",
 		"TZ=UTC",
 	}
@@ -1106,11 +1415,61 @@ func cloneSwarm(sw *SwarmRecord) *SwarmRecord {
 	return &cp
 }
 
+func bindingKeyString(projectID, targetRef, baseCommit, candidateCommit string) string {
+	b, _ := json.Marshal([]string{projectID, targetRef, baseCommit, candidateCommit})
+	return string(b)
+}
+
+func cloneSigners(in []oath.SignerIdentity) []oath.SignerIdentity {
+	if len(in) == 0 {
+		return nil
+	}
+	out := make([]oath.SignerIdentity, len(in))
+	copy(out, in)
+	return out
+}
+
+func rejectDirectSymlink(path, label string) error {
+	if fi, err := os.Lstat(path); err == nil && fi.Mode()&os.ModeSymlink != 0 {
+		return fmt.Errorf("swarmwriter: refusing symlink %s %q", label, path)
+	}
+	return nil
+}
+
+// resolvePathWithSymlinks resolves symlinks using the longest existing ancestor
+// so non-existent leaf files under symlinked directories are still canonicalized.
+func resolvePathWithSymlinks(p string) (string, error) {
+	clean := filepath.Clean(p)
+	var tail []string
+	cur := clean
+	for {
+		resolved, err := filepath.EvalSymlinks(cur)
+		if err == nil {
+			for i := len(tail) - 1; i >= 0; i-- {
+				resolved = filepath.Join(resolved, tail[i])
+			}
+			return filepath.Clean(resolved), nil
+		}
+		if !errors.Is(err, os.ErrNotExist) {
+			return "", fmt.Errorf("swarmwriter: eval symlinks %q: %w", cur, err)
+		}
+		parent := filepath.Dir(cur)
+		if parent == cur {
+			return clean, nil
+		}
+		tail = append(tail, filepath.Base(cur))
+		cur = parent
+	}
+}
+
 func lockFileExclusive(lockPath string) (func(), error) {
-	if err := os.MkdirAll(filepath.Dir(lockPath), 0o755); err != nil {
+	if err := os.MkdirAll(filepath.Dir(lockPath), 0o700); err != nil {
 		return nil, err
 	}
-	f, err := os.OpenFile(lockPath, os.O_CREATE|os.O_RDWR, 0o600)
+	if err := rejectDirectSymlink(lockPath, "lock path"); err != nil {
+		return nil, err
+	}
+	f, err := os.OpenFile(lockPath, os.O_CREATE|os.O_RDWR|syscall.O_NOFOLLOW, 0o600)
 	if err != nil {
 		return nil, err
 	}
@@ -1126,7 +1485,10 @@ func lockFileExclusive(lockPath string) (func(), error) {
 
 func writeFileAtomic(path string, data []byte, perm os.FileMode) error {
 	dir := filepath.Dir(path)
-	if err := os.MkdirAll(dir, 0o755); err != nil {
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		return err
+	}
+	if err := rejectDirectSymlink(path, "target path"); err != nil {
 		return err
 	}
 	tmp, err := os.CreateTemp(dir, ".oath-swarm-*.tmp")

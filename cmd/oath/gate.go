@@ -47,7 +47,10 @@ func cmdGate(args []string, stdout, stderr io.Writer) int {
 	gotestJSONPath := fs.String("gotest-json", "", "raw go test -json stream path (B1 observation advisory only)")
 	runTests := fs.Bool("run-tests", false, "run go test -json -count=1 locally (B1 observation advisory only)")
 	noCache := fs.Bool("no-cache", false, "bypass result caches and force -count=1")
-	outReceipt := fs.String("out-receipt", "", "write AdmissionReceipt JSON here (only when eligible)")
+	outReceipt := fs.String("out-receipt", "", "write AdmissionReceipt JSON (or DSSE-signed envelope when --receipt-key is set) here when eligible")
+	receiptKeySpec := fs.String("receipt-key", "", "optional ed25519 private key file path (0600/0400) to emit a DSSE-signed AdmissionReceipt envelope via --out-receipt")
+	receiptKeyID := fs.String("receipt-key-id", "", "optional SSHSIG key ID for --receipt-key")
+	regressionPtrPath := fs.String("regression-pointer", "", "optional DSSE-signed RegressionSetPointer envelope JSON path")
 	outEval := fs.String("out-eval", "", "write GateEvaluation JSON here (when not eligible)")
 	platformFlag := fs.String("platform", defaultPlatform(), "target platform (os/arch)")
 	liveHeadFlag := fs.String("live-head", "", "optional explicit live head OID for staleness check")
@@ -264,6 +267,33 @@ func cmdGate(args []string, stdout, stderr io.Writer) int {
 			*outEval, nil,
 			fmt.Sprintf("load oracles: %v", err),
 		)
+	}
+
+	// Load optional DSSE-signed RegressionSetPointer and bind into AuthoritativeView (P1-06).
+	if *regressionPtrPath != "" {
+		ptrEnv, ptrErr := loadDSSEEnvelopeFile(*regressionPtrPath)
+		if ptrErr != nil {
+			st, rc, retry := gateErrDetails(ptrErr, oath.StatusPolicyViolation, oath.ReasonInvalidSignatureOrSchema)
+			return emitGateEarly(
+				*jsonOut, *quiet, stdout, stderr,
+				mode, st, rc, retry,
+				pol.ProjectID, targetRef, baseOID, candOID, candManifest.TreeOID, pol.Digest,
+				*outEval, nil,
+				fmt.Sprintf("load --regression-pointer %q: %v", *regressionPtrPath, ptrErr),
+			)
+		}
+		bound, bindErr := policy.VerifyAndBindRegressionPointerForPolicy(ptrEnv, allowedSigners, view, pol, now)
+		if bindErr != nil {
+			st, rc, retry := gateErrDetails(bindErr, oath.StatusPolicyViolation, oath.ReasonInvalidSignatureOrSchema)
+			return emitGateEarly(
+				*jsonOut, *quiet, stdout, stderr,
+				mode, st, rc, retry,
+				pol.ProjectID, targetRef, baseOID, candOID, candManifest.TreeOID, pol.Digest,
+				*outEval, nil,
+				fmt.Sprintf("verify --regression-pointer %q: %v", *regressionPtrPath, bindErr),
+			)
+		}
+		view = bound.View
 	}
 
 	// Open optional durable BindingStore for consumed one-use waiver replay prevention (P0-12).
@@ -747,12 +777,33 @@ func cmdGate(args []string, stdout, stderr io.Writer) int {
 			summary.ReceiptHash = hash
 		}
 		if *outReceipt != "" {
-			raw, mErr := json.MarshalIndent(out.Receipt, "", "  ")
-			if mErr != nil {
-				logDiag(stderr, *quiet, "marshal receipt: %v", mErr)
-				return int(oath.ExitIncomplete)
+			var outBytes []byte
+			if *receiptKeySpec != "" {
+				rPriv, kErr := loadEd25519PrivateKey(*receiptKeySpec)
+				if kErr != nil {
+					logDiag(stderr, *quiet, "load --receipt-key: %v", kErr)
+					return int(oath.ExitIncomplete)
+				}
+				env, sErr := signAdmissionReceiptEnvelope(out.Receipt, *receiptKeyID, rPriv)
+				if sErr != nil {
+					logDiag(stderr, *quiet, "sign admission receipt DSSE envelope: %v", sErr)
+					return int(oath.ExitIncomplete)
+				}
+				envRaw, mErr := json.MarshalIndent(env, "", "  ")
+				if mErr != nil {
+					logDiag(stderr, *quiet, "marshal receipt DSSE envelope: %v", mErr)
+					return int(oath.ExitIncomplete)
+				}
+				outBytes = append(envRaw, '\n')
+			} else {
+				raw, mErr := json.MarshalIndent(out.Receipt, "", "  ")
+				if mErr != nil {
+					logDiag(stderr, *quiet, "marshal receipt: %v", mErr)
+					return int(oath.ExitIncomplete)
+				}
+				outBytes = append(raw, '\n')
 			}
-			if wErr := writeFileAtomic(*outReceipt, append(raw, '\n'), 0o600); wErr != nil {
+			if wErr := writeFileAtomic(*outReceipt, outBytes, 0o600); wErr != nil {
 				logDiag(stderr, *quiet, "write --out-receipt %q: %v", *outReceipt, wErr)
 				return int(oath.ExitIncomplete)
 			}

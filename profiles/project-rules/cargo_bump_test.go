@@ -46,7 +46,7 @@ dependencies = [
 ]
 
 [[package]]
-name = "moebius-app"
+name = "sample-app"
 version = "0.1.0"
 dependencies = [
  "moebius-core",
@@ -70,7 +70,7 @@ dependencies = [
 ]
 
 [[package]]
-name = "moebius-app"
+name = "sample-app"
 version = "0.2.0"
 dependencies = [
  "moebius-core",
@@ -149,5 +149,62 @@ func TestEvaluateCargoVersionBump_R25(t *testing.T) {
 	dec, err = EvaluateCargoVersionBump(true, symDiff, []byte(oldCargoTomlSample), []byte(newCargoTomlSample), []byte(oldCargoLockSample), []byte(newCargoLockSample))
 	if err != nil || dec.Allowed || dec.Status != oath.StatusPolicyViolation {
 		t.Fatalf("symlink must be rejected: %+v err=%v", dec, err)
+	}
+
+	// 9. P0-29 Regressions: [[bin]]/[[test]] injection in Cargo.toml and non-package array in Cargo.lock -> REJECTED!
+	binInj := newCargoTomlSample + "\n[[bin]]\nname = \"pwn\"\npath = \"evil.rs\"\n"
+	dec, err = EvaluateCargoVersionBump(true, bothDiff(), []byte(oldCargoTomlSample), []byte(binInj), []byte(oldCargoLockSample), []byte(newCargoLockSample))
+	if err != nil || dec.Allowed {
+		t.Fatalf("[[bin]] injection must be rejected: %+v err=%v", dec, err)
+	}
+	testInj := newCargoTomlSample + "\n[[test]]\nname = \"bypass\"\nharness = false\n"
+	dec, err = EvaluateCargoVersionBump(true, bothDiff(), []byte(oldCargoTomlSample), []byte(testInj), []byte(oldCargoLockSample), []byte(newCargoLockSample))
+	if err != nil || dec.Allowed {
+		t.Fatalf("[[test]] injection must be rejected: %+v err=%v", dec, err)
+	}
+	lockArrInj := newCargoLockSample + "\n[[evil]]\nname = \"x\"\n"
+	dec, err = EvaluateCargoVersionBump(true, bothDiff(), []byte(oldCargoTomlSample), []byte(newCargoTomlSample), []byte(oldCargoLockSample), []byte(lockArrInj))
+	if err != nil || dec.Allowed {
+		t.Fatalf("non-package [[evil]] array in Cargo.lock must be rejected: %+v err=%v", dec, err)
+	}
+
+	// 10. P0-29 TOML parser hardening: unclosed [, multiline string, dup [table], dotted key, bad semver.
+	unclosedArr := strings.Replace(newCargoTomlSample, `members = ["crates/core", "crates/app"]`, `members = ["crates/core"`, 1)
+	if dec, _ := EvaluateCargoVersionBump(true, bothDiff(), []byte(oldCargoTomlSample), []byte(unclosedArr), []byte(oldCargoLockSample), []byte(newCargoLockSample)); dec.Allowed {
+		t.Fatalf("unclosed TOML array must be rejected: %+v", dec)
+	}
+	multiStr := newCargoTomlSample + "\ndesc = \"\"\"hello\nworld\"\"\"\n"
+	if dec, _ := EvaluateCargoVersionBump(true, bothDiff(), []byte(oldCargoTomlSample), []byte(multiStr), []byte(oldCargoLockSample), []byte(newCargoLockSample)); dec.Allowed {
+		t.Fatalf("multiline TOML string must be rejected: %+v", dec)
+	}
+	dupTable := newCargoTomlSample + "\n[workspace.package]\nversion = \"0.2.0\"\n"
+	if dec, _ := EvaluateCargoVersionBump(true, bothDiff(), []byte(oldCargoTomlSample), []byte(dupTable), []byte(oldCargoLockSample), []byte(newCargoLockSample)); dec.Allowed {
+		t.Fatalf("duplicate TOML [table] header must be rejected: %+v", dec)
+	}
+	dottedKey := strings.Replace(newCargoTomlSample, `resolver = "2"`, "a.b = \"c\"", 1)
+	if dec, _ := EvaluateCargoVersionBump(true, bothDiff(), []byte(oldCargoTomlSample), []byte(dottedKey), []byte(oldCargoLockSample), []byte(newCargoLockSample)); dec.Allowed {
+		t.Fatalf("dotted TOML key must be rejected: %+v", dec)
+	}
+	badSemver := strings.Replace(newCargoTomlSample, `version = "0.2.0"`, `version = "../evil"`, -1)
+	if dec, _ := EvaluateCargoVersionBump(true, bothDiff(), []byte(oldCargoTomlSample), []byte(badSemver), []byte(oldCargoLockSample), []byte(newCargoLockSample)); dec.Allowed {
+		t.Fatalf("invalid semver '../evil' must be rejected: %+v", dec)
+	}
+
+	// 11. P1-17: Unbumped local crate (sample-app staying at 0.1.0) in Cargo.lock -> REJECTED!
+	partialLock := strings.Replace(newCargoLockSample, "name = \"sample-app\"\nversion = \"0.2.0\"", "name = \"sample-app\"\nversion = \"0.1.0\"", 1)
+	if dec, _ := EvaluateCargoVersionBump(true, bothDiff(), []byte(oldCargoTomlSample), []byte(newCargoTomlSample), []byte(oldCargoLockSample), []byte(partialLock)); dec.Allowed {
+		t.Fatalf("unbumped local crate in Cargo.lock must be rejected: %+v", dec)
+	}
+	// 12. P1-17: Root [package] version staying at 0.1.0 when not version.workspace=true -> REJECTED!
+	oldWithRootPkg := oldCargoTomlSample + "\n[package]\nname = \"root-pkg\"\nversion = \"0.1.0\"\n"
+	newWithStaleRootPkg := newCargoTomlSample + "\n[package]\nname = \"root-pkg\"\nversion = \"0.1.0\"\n"
+	if dec, _ := EvaluateCargoVersionBump(true, bothDiff(), []byte(oldWithRootPkg), []byte(newWithStaleRootPkg), []byte(oldCargoLockSample), []byte(newCargoLockSample)); dec.Allowed {
+		t.Fatalf("unbumped root [package] version must be rejected: %+v", dec)
+	}
+	// Allowed when root [package] uses version.workspace = true!
+	oldWithWS := oldCargoTomlSample + "\n[package]\nname = \"root-pkg\"\nversion.workspace = true\n"
+	newWithWS := newCargoTomlSample + "\n[package]\nname = \"root-pkg\"\nversion.workspace = true\n"
+	if dec, _ := EvaluateCargoVersionBump(true, bothDiff(), []byte(oldWithWS), []byte(newWithWS), []byte(oldCargoLockSample), []byte(newCargoLockSample)); !dec.Allowed {
+		t.Fatalf("root [package] with version.workspace = true should be allowed: %+v", dec)
 	}
 }

@@ -109,15 +109,33 @@ func ParseXML(r io.Reader, opts ParseOptions) (*ParseResult, error) {
 	return NewAdapter().ParseXML(r, opts)
 }
 
+type parsedRoot struct {
+	hasTests    bool
+	tests       int
+	hasFails    bool
+	fails       int
+	hasErrs     bool
+	errs        int
+	hasDisabled bool
+	disabled    int
+	hasSkipped  bool
+	skipped     int
+	present     bool
+}
+
 type parsedSuite struct {
-	name     string
-	hasTests bool
-	tests    int
-	hasFails bool
-	fails    int
-	hasErrs  bool
-	errs     int
-	cases    []parsedCase
+	name        string
+	hasTests    bool
+	tests       int
+	hasFails    bool
+	fails       int
+	hasErrs     bool
+	errs        int
+	hasDisabled bool
+	disabled    int
+	hasSkipped  bool
+	skipped     int
+	cases       []parsedCase
 }
 
 type parsedCase struct {
@@ -188,14 +206,14 @@ func (a *Adapter) ParseXML(r io.Reader, opts ParseOptions) (*ParseResult, error)
 		return res, err
 	}
 
-	suites, err := decodeSuites(raw)
+	suites, rootMeta, err := decodeSuites(raw)
 	if err != nil {
 		res.StreamError = err.Error()
 		return res, oath.NewGateError(oath.StatusPolicyViolation, oath.ReasonInvalidSignatureOrSchema, err.Error(), false, err)
 	}
 
 	res.StreamValid = true
-	finalizeResult(res, suites, opts)
+	finalizeResult(res, suites, rootMeta, opts)
 
 	if !res.StreamValid {
 		return res, oath.NewGateError(oath.StatusPolicyViolation, oath.ReasonInvalidSignatureOrSchema, res.StreamError, false, nil)
@@ -262,14 +280,32 @@ func firstWord(s string) string {
 	return s
 }
 
-func decodeSuites(raw []byte) ([]parsedSuite, error) {
+func rejectDuplicateOrNamespacedAttrs(elem string, attrs []xml.Attr) error {
+	seenFull := make(map[xml.Name]bool, len(attrs))
+	seenLocal := make(map[string]bool, len(attrs))
+	for _, attr := range attrs {
+		if attr.Name.Space != "" && attr.Name.Space != "xml" {
+			return fmt.Errorf("unexpected XML attribute namespace %q on <%s> attribute %q", attr.Name.Space, elem, attr.Name.Local)
+		}
+		if seenFull[attr.Name] || seenLocal[attr.Name.Local] {
+			return fmt.Errorf("duplicate XML attribute %q on <%s>", attr.Name.Local, elem)
+		}
+		seenFull[attr.Name] = true
+		seenLocal[attr.Name.Local] = true
+	}
+	return nil
+}
+
+func decodeSuites(raw []byte) ([]parsedSuite, parsedRoot, error) {
 	dec := xml.NewDecoder(bytes.NewReader(raw))
 	dec.Strict = true
 	dec.Entity = map[string]string{}
 
 	var (
 		suites       []parsedSuite
+		rootMeta     parsedRoot
 		rootSeen     bool
+		rootClosed   bool
 		rootName     string
 		depth        int
 		suiteStack   []*parsedSuite
@@ -292,24 +328,73 @@ func decodeSuites(raw []byte) ([]parsedSuite, error) {
 			if errors.Is(err, io.EOF) {
 				break
 			}
-			return nil, fmt.Errorf("malformed or truncated XML: %w", err)
+			return nil, parsedRoot{}, fmt.Errorf("malformed or truncated XML: %w", err)
 		}
 
 		switch t := tok.(type) {
 		case xml.StartElement:
+			if rootClosed {
+				return nil, parsedRoot{}, fmt.Errorf("unexpected trailing element <%s> after closing </%s>", t.Name.Local, rootName)
+			}
+			if t.Name.Space != "" {
+				return nil, parsedRoot{}, fmt.Errorf("unexpected XML element namespace %q on <%s>", t.Name.Space, t.Name.Local)
+			}
+			if err := rejectDuplicateOrNamespacedAttrs(t.Name.Local, t.Attr); err != nil {
+				return nil, parsedRoot{}, err
+			}
 			depth++
 			if depth > maxXMLDepth {
-				return nil, fmt.Errorf("XML nesting depth exceeds limit %d", maxXMLDepth)
+				return nil, parsedRoot{}, fmt.Errorf("XML nesting depth exceeds limit %d", maxXMLDepth)
 			}
 			name := t.Name.Local
 			if !rootSeen {
 				rootSeen = true
 				rootName = name
 				if name != "testsuites" && name != "testsuite" {
-					return nil, fmt.Errorf("unexpected JUnit root element %q", name)
+					return nil, parsedRoot{}, fmt.Errorf("unexpected JUnit root element %q", name)
 				}
 				if name == "testsuites" {
 					inTestSuites = true
+					rootMeta.present = true
+					for _, attr := range t.Attr {
+						switch attr.Name.Local {
+						case "tests":
+							v, parseErr := parseNonNegInt(attr.Value)
+							if parseErr != nil {
+								return nil, parsedRoot{}, fmt.Errorf("invalid testsuites tests attribute %q: %w", attr.Value, parseErr)
+							}
+							rootMeta.hasTests = true
+							rootMeta.tests = v
+						case "failures":
+							v, parseErr := parseNonNegInt(attr.Value)
+							if parseErr != nil {
+								return nil, parsedRoot{}, fmt.Errorf("invalid testsuites failures attribute %q: %w", attr.Value, parseErr)
+							}
+							rootMeta.hasFails = true
+							rootMeta.fails = v
+						case "errors":
+							v, parseErr := parseNonNegInt(attr.Value)
+							if parseErr != nil {
+								return nil, parsedRoot{}, fmt.Errorf("invalid testsuites errors attribute %q: %w", attr.Value, parseErr)
+							}
+							rootMeta.hasErrs = true
+							rootMeta.errs = v
+						case "disabled":
+							v, parseErr := parseNonNegInt(attr.Value)
+							if parseErr != nil {
+								return nil, parsedRoot{}, fmt.Errorf("invalid testsuites disabled attribute %q: %w", attr.Value, parseErr)
+							}
+							rootMeta.hasDisabled = true
+							rootMeta.disabled = v
+						case "skipped":
+							v, parseErr := parseNonNegInt(attr.Value)
+							if parseErr != nil {
+								return nil, parsedRoot{}, fmt.Errorf("invalid testsuites skipped attribute %q: %w", attr.Value, parseErr)
+							}
+							rootMeta.hasSkipped = true
+							rootMeta.skipped = v
+						}
+					}
 					continue
 				}
 			}
@@ -317,7 +402,7 @@ func decodeSuites(raw []byte) ([]parsedSuite, error) {
 			switch name {
 			case "testsuite":
 				if curCase != nil {
-					return nil, errors.New("unexpected <testsuite> inside <testcase>")
+					return nil, parsedRoot{}, errors.New("unexpected <testsuite> inside <testcase>")
 				}
 				s := &parsedSuite{}
 				for _, attr := range t.Attr {
@@ -327,34 +412,48 @@ func decodeSuites(raw []byte) ([]parsedSuite, error) {
 					case "tests":
 						v, parseErr := parseNonNegInt(attr.Value)
 						if parseErr != nil {
-							return nil, fmt.Errorf("invalid testsuite tests attribute %q: %w", attr.Value, parseErr)
+							return nil, parsedRoot{}, fmt.Errorf("invalid testsuite tests attribute %q: %w", attr.Value, parseErr)
 						}
 						s.hasTests = true
 						s.tests = v
 					case "failures":
 						v, parseErr := parseNonNegInt(attr.Value)
 						if parseErr != nil {
-							return nil, fmt.Errorf("invalid testsuite failures attribute %q: %w", attr.Value, parseErr)
+							return nil, parsedRoot{}, fmt.Errorf("invalid testsuite failures attribute %q: %w", attr.Value, parseErr)
 						}
 						s.hasFails = true
 						s.fails = v
 					case "errors":
 						v, parseErr := parseNonNegInt(attr.Value)
 						if parseErr != nil {
-							return nil, fmt.Errorf("invalid testsuite errors attribute %q: %w", attr.Value, parseErr)
+							return nil, parsedRoot{}, fmt.Errorf("invalid testsuite errors attribute %q: %w", attr.Value, parseErr)
 						}
 						s.hasErrs = true
 						s.errs = v
+					case "disabled":
+						v, parseErr := parseNonNegInt(attr.Value)
+						if parseErr != nil {
+							return nil, parsedRoot{}, fmt.Errorf("invalid testsuite disabled attribute %q: %w", attr.Value, parseErr)
+						}
+						s.hasDisabled = true
+						s.disabled = v
+					case "skipped":
+						v, parseErr := parseNonNegInt(attr.Value)
+						if parseErr != nil {
+							return nil, parsedRoot{}, fmt.Errorf("invalid testsuite skipped attribute %q: %w", attr.Value, parseErr)
+						}
+						s.hasSkipped = true
+						s.skipped = v
 					}
 				}
 				suiteStack = append(suiteStack, s)
 			case "testcase":
 				curSuite := currentSuite()
 				if curSuite == nil {
-					return nil, errors.New("<testcase> encountered outside <testsuite>")
+					return nil, parsedRoot{}, errors.New("<testcase> encountered outside <testsuite>")
 				}
 				if curCase != nil {
-					return nil, errors.New("nested <testcase> element is invalid")
+					return nil, parsedRoot{}, errors.New("nested <testcase> element is invalid")
 				}
 				caseSeq++
 				tc := parsedCase{
@@ -377,14 +476,14 @@ func decodeSuites(raw []byte) ([]parsedSuite, error) {
 						if strings.TrimSpace(attr.Value) != "" {
 							f, parseErr := strconv.ParseFloat(attr.Value, 64)
 							if parseErr != nil || math.IsNaN(f) || math.IsInf(f, 0) || f < 0 {
-								return nil, fmt.Errorf("invalid testcase time attribute %q", attr.Value)
+								return nil, parsedRoot{}, fmt.Errorf("invalid testcase time attribute %q", attr.Value)
 							}
 							tc.timeSec = f
 						}
 					}
 				}
 				if strings.TrimSpace(tc.name) == "" {
-					return nil, errors.New("<testcase> missing required non-empty name attribute")
+					return nil, parsedRoot{}, errors.New("<testcase> missing required non-empty name attribute")
 				}
 				curCase = &tc
 			case "failure":
@@ -407,18 +506,21 @@ func decodeSuites(raw []byte) ([]parsedSuite, error) {
 				}
 			default:
 				if currentSuite() == nil && !inTestSuites {
-					return nil, fmt.Errorf("unexpected element %q outside root", name)
+					return nil, parsedRoot{}, fmt.Errorf("unexpected element %q outside root", name)
 				}
 			}
 
 		case xml.CharData:
+			if (rootClosed || !rootSeen) && len(bytes.TrimSpace(t)) > 0 {
+				return nil, parsedRoot{}, errors.New("unexpected character data outside root element")
+			}
 			if curCase != nil && inDiagElem != "" {
 				appendBounded(&curCase.diag, string(t), maxDiagnosticBytes)
 			}
 
 		case xml.EndElement:
 			if depth <= 0 {
-				return nil, fmt.Errorf("unbalanced closing tag </%s>", t.Name.Local)
+				return nil, parsedRoot{}, fmt.Errorf("unbalanced closing tag </%s>", t.Name.Local)
 			}
 			depth--
 			switch t.Name.Local {
@@ -429,28 +531,31 @@ func decodeSuites(raw []byte) ([]parsedSuite, error) {
 			case "testcase":
 				curSuite := currentSuite()
 				if curCase == nil || curSuite == nil {
-					return nil, errors.New("unbalanced </testcase>")
+					return nil, parsedRoot{}, errors.New("unbalanced </testcase>")
 				}
 				curSuite.cases = append(curSuite.cases, *curCase)
 				curCase = nil
 			case "testsuite":
 				if len(suiteStack) == 0 {
-					return nil, errors.New("unbalanced </testsuite>")
+					return nil, parsedRoot{}, errors.New("unbalanced </testsuite>")
 				}
 				s := suiteStack[len(suiteStack)-1]
 				suiteStack = suiteStack[:len(suiteStack)-1]
 				suites = append(suites, *s)
 			}
+			if depth == 0 && rootSeen {
+				rootClosed = true
+			}
 
 		case xml.Directive:
-			return nil, errors.New("disallowed XML directive in JUnit report")
+			return nil, parsedRoot{}, errors.New("disallowed XML directive in JUnit report")
 		}
 	}
 
-	if !rootSeen || depth != 0 || curCase != nil || len(suiteStack) != 0 {
-		return nil, fmt.Errorf("incomplete or unclosed JUnit XML document (root=%q, depth=%d)", rootName, depth)
+	if !rootSeen || !rootClosed || depth != 0 || curCase != nil || len(suiteStack) != 0 {
+		return nil, parsedRoot{}, fmt.Errorf("incomplete or unclosed JUnit XML document (root=%q, depth=%d)", rootName, depth)
 	}
-	return suites, nil
+	return suites, rootMeta, nil
 }
 
 func appendAttrDiag(sb *strings.Builder, attrs []xml.Attr) {
@@ -479,7 +584,12 @@ func classifyCase(dialect Dialect, tc parsedCase) (status oath.CaseOutcomeStatus
 
 	// Child failure/error always marks failure regardless of attribute status.
 	if tc.hasFailure || tc.hasError {
-		return oath.CaseFail, false, st == "disabled", st == "notrun"
+		return oath.CaseFail, rs == "suppressed", st == "disabled", st == "notrun"
+	}
+
+	// Suppressed tests NEVER count as pass across ANY dialect (P1-06).
+	if rs == "suppressed" {
+		return oath.CaseSkip, true, st == "disabled", st == "notrun"
 	}
 
 	switch dialect {
@@ -543,9 +653,15 @@ func classifyCase(dialect Dialect, tc parsedCase) (status oath.CaseOutcomeStatus
 	return oath.CasePass, false, false, false
 }
 
-func finalizeResult(res *ParseResult, suites []parsedSuite, opts ParseOptions) {
+func finalizeResult(res *ParseResult, suites []parsedSuite, rootMeta parsedRoot, opts ParseOptions) {
+	type caseTuple struct {
+		suite     string
+		className string
+		name      string
+	}
 	seenSuites := make(map[string]int, len(suites))
 	seenCount := make(map[string]int)
+	seenTupleByID := make(map[string]caseTuple)
 	observedByID := make(map[string]oath.ObservedCase)
 
 	dupSet := make(map[string]bool)
@@ -553,28 +669,67 @@ func finalizeResult(res *ParseResult, suites []parsedSuite, opts ParseOptions) {
 	disabledSet := make(map[string]bool)
 	notRunSet := make(map[string]bool)
 	totalCases := 0
+	totalFailOrErr := 0
+	totalDisabled := 0
+	totalSkippedElem := 0
+	totalSkipStatus := 0
+
+	setStreamInvalid := func(msg string) {
+		if res.StreamValid {
+			res.StreamValid = false
+			res.StreamError = msg
+		}
+	}
 
 	for _, s := range suites {
 		if s.name != "" {
 			seenSuites[s.name] += len(s.cases)
 		}
 		if s.hasTests && s.tests != len(s.cases) {
-			res.StreamValid = false
-			res.StreamError = fmt.Sprintf("suite %q declares tests=%d but contains %d <testcase> elements", s.name, s.tests, len(s.cases))
+			setStreamInvalid(fmt.Sprintf("suite %q declares tests=%d but contains %d <testcase> elements", s.name, s.tests, len(s.cases)))
 		}
 		suiteFailOrErr := 0
+		suiteDisabled := 0
+		suiteSkippedElem := 0
+		suiteSkipStatus := 0
 		for _, tc := range s.cases {
 			totalCases++
 			caseID := formatCaseID(tc.suite, tc.className, tc.name)
+			tuple := caseTuple{
+				suite:     strings.TrimSpace(tc.suite),
+				className: strings.TrimSpace(tc.className),
+				name:      strings.TrimSpace(tc.name),
+			}
+			if prevTuple, exists := seenTupleByID[caseID]; exists && prevTuple != tuple {
+				setStreamInvalid(fmt.Sprintf("case ID collision on %q between (%q,%q,%q) and (%q,%q,%q)",
+					caseID, prevTuple.suite, prevTuple.className, prevTuple.name, tuple.suite, tuple.className, tuple.name))
+			} else {
+				seenTupleByID[caseID] = tuple
+			}
+
 			status, suppressed, disabled, notRun := classifyCase(opts.Dialect, tc)
 			if status == oath.CaseFail {
 				suiteFailOrErr++
+				totalFailOrErr++
 			}
 			if suppressed {
 				suppressedSet[caseID] = true
 			}
 			if disabled {
 				disabledSet[caseID] = true
+				suiteDisabled++
+				totalDisabled++
+			} else if suppressed && opts.Dialect == DialectGTest {
+				suiteDisabled++
+				totalDisabled++
+			}
+			if tc.hasSkipped {
+				suiteSkippedElem++
+				totalSkippedElem++
+			}
+			if status == oath.CaseSkip {
+				suiteSkipStatus++
+				totalSkipStatus++
 			}
 			if notRun {
 				notRunSet[caseID] = true
@@ -621,9 +776,29 @@ func finalizeResult(res *ParseResult, suites []parsedSuite, opts ParseOptions) {
 			}
 			observedByID[caseID] = obs
 		}
-		if (s.hasFails || s.hasErrs) && (s.fails+s.errs) > 0 && suiteFailOrErr == 0 && res.StreamValid {
-			res.StreamValid = false
-			res.StreamError = fmt.Sprintf("suite %q declares failures=%d errors=%d but no failing <testcase>", s.name, s.fails, s.errs)
+		if (s.hasFails || s.hasErrs) && suiteFailOrErr != s.fails+s.errs {
+			setStreamInvalid(fmt.Sprintf("suite %q declares failures=%d errors=%d (sum=%d) but observed %d failing <testcase> elements", s.name, s.fails, s.errs, s.fails+s.errs, suiteFailOrErr))
+		}
+		if s.hasDisabled && suiteDisabled != s.disabled {
+			setStreamInvalid(fmt.Sprintf("suite %q declares disabled=%d but observed %d disabled <testcase> elements", s.name, s.disabled, suiteDisabled))
+		}
+		if s.hasSkipped && suiteSkippedElem != s.skipped && suiteSkipStatus != s.skipped {
+			setStreamInvalid(fmt.Sprintf("suite %q declares skipped=%d but observed %d <skipped> elements (%d skip-status cases)", s.name, s.skipped, suiteSkippedElem, suiteSkipStatus))
+		}
+	}
+
+	if rootMeta.present {
+		if rootMeta.hasTests && totalCases != rootMeta.tests {
+			setStreamInvalid(fmt.Sprintf("<testsuites> declares tests=%d but contains %d <testcase> elements", rootMeta.tests, totalCases))
+		}
+		if (rootMeta.hasFails || rootMeta.hasErrs) && totalFailOrErr != rootMeta.fails+rootMeta.errs {
+			setStreamInvalid(fmt.Sprintf("<testsuites> declares failures=%d errors=%d (sum=%d) but observed %d failing <testcase> elements", rootMeta.fails, rootMeta.errs, rootMeta.fails+rootMeta.errs, totalFailOrErr))
+		}
+		if rootMeta.hasDisabled && totalDisabled != rootMeta.disabled {
+			setStreamInvalid(fmt.Sprintf("<testsuites> declares disabled=%d but observed %d disabled <testcase> elements", rootMeta.disabled, totalDisabled))
+		}
+		if rootMeta.hasSkipped && totalSkippedElem != rootMeta.skipped && totalSkipStatus != rootMeta.skipped {
+			setStreamInvalid(fmt.Sprintf("<testsuites> declares skipped=%d but observed %d <skipped> elements (%d skip-status cases)", rootMeta.skipped, totalSkippedElem, totalSkipStatus))
 		}
 	}
 
@@ -727,15 +902,21 @@ func finalizeResult(res *ParseResult, suites []parsedSuite, opts ParseOptions) {
 	}
 }
 
+func escapeCaseIDSegment(s string) string {
+	s = strings.ReplaceAll(s, "%", "%25")
+	s = strings.ReplaceAll(s, "/", "%2F")
+	return s
+}
+
 func formatCaseID(suite, className, name string) string {
 	parts := make([]string, 0, 3)
 	if s := strings.TrimSpace(suite); s != "" {
-		parts = append(parts, s)
+		parts = append(parts, escapeCaseIDSegment(s))
 	}
 	if c := strings.TrimSpace(className); c != "" {
-		parts = append(parts, c)
+		parts = append(parts, escapeCaseIDSegment(c))
 	}
-	parts = append(parts, strings.TrimSpace(name))
+	parts = append(parts, escapeCaseIDSegment(strings.TrimSpace(name)))
 	return strings.Join(parts, "/")
 }
 

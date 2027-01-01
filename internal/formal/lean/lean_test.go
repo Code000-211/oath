@@ -523,3 +523,220 @@ func TestAuditTheoremClosures_HandlesCyclesAndAcceptsLean438(t *testing.T) {
 		t.Fatalf("expected 2 closure decls, got %v", res.AllClosureDecls)
 	}
 }
+
+func TestAuditTheoremClosures_IncludesIsSpecDeclRoots(t *testing.T) {
+	// P0-19: Signed spec declarations (IsSpecDecl: true) MUST be audited even if
+	// omitted from caller-supplied target_theorems.
+	graph := DeclGraph{
+		ToolchainVersion: "4.37.0",
+		Decls: map[string]DeclNode{
+			"Spec.clean_theorem": {
+				Name:   "Spec.clean_theorem",
+				Kind:   "theorem",
+				Axioms: []string{"propext"},
+			},
+			"Spec.signed_contract": {
+				Name:         "Spec.signed_contract",
+				Kind:         "def",
+				IsSpecDecl:   true,
+				Dependencies: []string{"Spec.evil_helper"},
+			},
+			"Spec.evil_helper": {
+				Name:   "Spec.evil_helper",
+				Kind:   "def",
+				Axioms: []string{"sorryAx"},
+			},
+		},
+	}
+	res, err := AuditTheoremClosures(graph, []string{"Spec.clean_theorem"}, LeanPolicy{})
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if res.Passed {
+		t.Fatal("expected IsSpecDecl depending on sorryAx to fail closure audit")
+	}
+	if _, ok := res.ClosureDecls["Spec.signed_contract"]; !ok {
+		t.Fatalf("expected Spec.signed_contract in ClosureDecls, got %+v", res.ClosureDecls)
+	}
+	found := false
+	for _, f := range res.Findings {
+		if f.Target == "Spec.signed_contract" && f.Kind == "sorry_ax" {
+			found = true
+		}
+	}
+	if !found {
+		t.Fatalf("expected sorry_ax finding on Spec.signed_contract, got %+v", res.Findings)
+	}
+}
+
+func TestAuditTheoremClosures_CompoundScopedAndMalformedAttributes(t *testing.T) {
+	// P0-20: Compound, visibility-modified, and malformed Lean 4 attributes.
+	forbiddenAttrs := []string{
+		`@[inline, extern "c_evil"]`,
+		`@[scoped implemented_by foo]`,
+		`@[local csimp]`,
+		`@[global local export]`,
+		`@[extern,inline]`,
+		`@[inline, simp "a,b", extern "c_fn"]`,
+	}
+	for _, attr := range forbiddenAttrs {
+		t.Run("forbidden_"+attr, func(t *testing.T) {
+			spec := makeValidAuditSpec(t)
+			d := spec.Graph.Decls["SpecOracle.sort"]
+			d.Attributes = []string{attr}
+			spec.Graph.Decls["SpecOracle.sort"] = d
+			res, err := AuditTheoremClosures(spec.Graph, spec.TargetTheorems, spec.Policy)
+			if err != nil {
+				t.Fatalf("unexpected error: %v", err)
+			}
+			if res.Passed {
+				t.Fatalf("expected attribute %q to be rejected", attr)
+			}
+			found := false
+			for _, f := range res.Findings {
+				if f.Kind == "forbidden_attribute" {
+					found = true
+				}
+			}
+			if !found {
+				t.Fatalf("expected forbidden_attribute for %q, got %+v", attr, res.Findings)
+			}
+		})
+	}
+
+	malformedAttrs := []string{
+		`@[extern`,
+		`extern]`,
+		`@[inline, ]`,
+		`@[scoped]`,
+		`@[inline, "unterminated]`,
+	}
+	for _, attr := range malformedAttrs {
+		t.Run("malformed_"+attr, func(t *testing.T) {
+			spec := makeValidAuditSpec(t)
+			d := spec.Graph.Decls["SpecOracle.sort"]
+			d.Attributes = []string{attr}
+			spec.Graph.Decls["SpecOracle.sort"] = d
+			res, err := AuditTheoremClosures(spec.Graph, spec.TargetTheorems, spec.Policy)
+			if err != nil {
+				t.Fatalf("unexpected error: %v", err)
+			}
+			if res.Passed {
+				t.Fatalf("expected malformed attribute %q to fail closed", attr)
+			}
+			found := false
+			for _, f := range res.Findings {
+				if f.Kind == "malformed_attribute" {
+					found = true
+				}
+			}
+			if !found {
+				t.Fatalf("expected malformed_attribute for %q, got %+v", attr, res.Findings)
+			}
+		})
+	}
+
+	// Benign compound attribute list should pass.
+	spec := makeValidAuditSpec(t)
+	d := spec.Graph.Decls["SpecOracle.sort"]
+	d.Attributes = []string{`@[inline, local simp "a, b"]`}
+	spec.Graph.Decls["SpecOracle.sort"] = d
+	res, err := AuditTheoremClosures(spec.Graph, spec.TargetTheorems, spec.Policy)
+	if err != nil || !res.Passed {
+		t.Fatalf("expected benign compound attribute to pass, got res=%+v err=%v", res, err)
+	}
+}
+
+func TestAudit_P1_09_Hardening(t *testing.T) {
+	t.Run("missing_proof_env_digest_rejected", func(t *testing.T) {
+		spec := makeValidAuditSpec(t)
+		spec.ProofEnvDigest = ""
+		spec.ProofEnvBytes = nil
+		rep, err := Audit(spec)
+		if err == nil || rep.Passed || rep.Outcome.ReplayStatus == "replayed" {
+			t.Fatalf("expected missing ProofEnvDigest rejected, got rep=%+v err=%v", rep, err)
+		}
+	})
+
+	t.Run("empty_salt_rejected", func(t *testing.T) {
+		spec := makeValidAuditSpec(t)
+		spec.Salt = ""
+		rep, err := Audit(spec)
+		if err == nil || rep.Passed || rep.Outcome.ReplayStatus == "replayed" {
+			t.Fatalf("expected empty Salt rejected, got rep=%+v err=%v", rep, err)
+		}
+	})
+
+	t.Run("empty_observable_inputs_digest_rejected", func(t *testing.T) {
+		spec := makeValidAuditSpec(t)
+		spec.ObservableInputsDigest = ""
+		rep, err := Audit(spec)
+		if err == nil || rep.Passed || rep.Outcome.ReplayStatus == "replayed" {
+			t.Fatalf("expected empty ObservableInputsDigest rejected, got rep=%+v err=%v", rep, err)
+		}
+	})
+
+	t.Run("sub_tier2_isolation_rejected", func(t *testing.T) {
+		spec := makeValidAuditSpec(t)
+		spec.ActualIsolationTier = oath.Tier1
+		rep, err := Audit(spec)
+		if err == nil || rep.Passed || rep.Outcome.ReplayStatus == "replayed" {
+			t.Fatalf("expected Tier1 isolation rejected, got rep=%+v err=%v", rep, err)
+		}
+
+		spec2 := makeValidAuditSpec(t)
+		spec2.ActualIsolationProps.NetworkDenied = false
+		rep2, err2 := Audit(spec2)
+		if err2 == nil || rep2.Passed || rep2.Outcome.ReplayStatus == "replayed" {
+			t.Fatalf("expected unverified Tier2 props rejected, got rep=%+v err=%v", rep2, err2)
+		}
+	})
+
+	t.Run("untrimmed_kind_rejected", func(t *testing.T) {
+		for _, tc := range []struct {
+			kind string
+			want string
+		}{
+			{" unsafe ", "unsafe_decl"},
+			{"\tpartial\n", "partial_decl"},
+			{" opaque ", "opaque_decl"},
+		} {
+			spec := makeValidAuditSpec(t)
+			d := spec.Graph.Decls["SpecOracle.sort"]
+			d.Kind = tc.kind
+			spec.Graph.Decls["SpecOracle.sort"] = d
+			res, err := AuditTheoremClosures(spec.Graph, spec.TargetTheorems, spec.Policy)
+			if err != nil || res.Passed {
+				t.Fatalf("expected kind %q to fail closed, got res=%+v err=%v", tc.kind, res, err)
+			}
+		}
+	})
+
+	t.Run("sorry_and_admit_tactics_rejected_even_if_permitted", func(t *testing.T) {
+		for _, tac := range []string{"sorry", "admit", " SORRY "} {
+			spec := makeValidAuditSpec(t)
+			d := spec.Graph.Decls["SpecOracle.helper_perm"]
+			d.TacticsUsed = []string{tac}
+			spec.Graph.Decls["SpecOracle.helper_perm"] = d
+			spec.Policy.PermittedTacticAssumptions = []string{"sorry", "admit"}
+			res, err := AuditTheoremClosures(spec.Graph, spec.TargetTheorems, spec.Policy)
+			if err != nil || res.Passed {
+				t.Fatalf("expected tactic %q to be unconditionally rejected, got res=%+v err=%v", tac, res, err)
+			}
+		}
+	})
+
+	t.Run("parse_lean_version_strict_prefix", func(t *testing.T) {
+		for _, bad := range []string{"4.36.0:4.37.0", "foo:v4.37.0", "leanprover/lean4:4.36.0:4.37.0", "vv4.37.0"} {
+			if _, err := ParseLeanVersion(bad); err == nil {
+				t.Fatalf("expected ParseLeanVersion(%q) to fail", bad)
+			}
+		}
+		for _, good := range []string{"4.37.0", "v4.37.0", "leanprover/lean4:v4.37.0", "leanprover/lean4:4.37.0"} {
+			v, err := ParseLeanVersion(good)
+			if err != nil || v.String() != "4.37.0" {
+				t.Fatalf("expected ParseLeanVersion(%q)=4.37.0, got v=%v err=%v", good, v, err)
+			}
+		}
+	})
+}

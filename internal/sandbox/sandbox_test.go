@@ -123,10 +123,12 @@ func TestAdd(t *testing.T) {
 			Group:     "grp-main",
 			Timeout:   60 * time.Second,
 		},
-		Salt:       salt,
-		TrustEpoch: 1,
-		KeyID:      keyID,
-		SigningKey: priv,
+		PolicyDigest: sha256Hex([]byte("test-policy")),
+		SpecIdentity: sha256Hex([]byte("test-spec")),
+		Salt:         salt,
+		TrustEpoch:   1,
+		KeyID:        keyID,
+		SigningKey:   priv,
 	})
 	if err != nil {
 		t.Fatalf("AttestRun: %v", err)
@@ -265,10 +267,12 @@ func TestSigningKeyAbsentFromEnvAndFS(t *testing.T) {
 			Group:     "grp-main",
 			Timeout:   60 * time.Second,
 		},
-		Salt:       "salt-iso-v1",
-		TrustEpoch: 1,
-		KeyID:      "test-key",
-		SigningKey: priv,
+		PolicyDigest: sha256Hex([]byte("iso-policy")),
+		SpecIdentity: sha256Hex([]byte("iso-spec")),
+		Salt:         "salt-iso-v1",
+		TrustEpoch:   1,
+		KeyID:        "test-key",
+		SigningKey:   priv,
 	})
 	if err != nil {
 		t.Fatalf("AttestRun: %v", err)
@@ -311,5 +315,236 @@ func TestRunSandboxedRejectsBlockedEnvAndFlagInjection(t *testing.T) {
 		},
 	}); err == nil {
 		t.Fatalf("expected LD_PRELOAD rejection inside sandbox")
+	}
+}
+
+func TestSandboxP0P1Regressions(t *testing.T) {
+	ctx := context.Background()
+	launcher, _, err := NewTier2Launcher(ctx)
+	if err != nil {
+		t.Fatalf("NewTier2Launcher: %v", err)
+	}
+	repo, commitOID := makeTestModuleRepo(t, map[string]string{
+		"go.mod":      "module example.com/reg\n\ngo 1.24\n",
+		"ok_test.go":  "package reg\nimport (\"os\"; \"strings\"; \"testing\")\nfunc TestOK(t *testing.T) { data, err := os.ReadFile(\"/proc/self/status\"); if err != nil { t.Fatal(err) }; if !strings.Contains(string(data), \"CapEff:\\t0000000000000000\") { t.Fatalf(\"capabilities not dropped: %s\", string(data)) } }\n",
+	})
+	extraInputDir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(extraInputDir, "data.txt"), []byte("v1"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	_, priv, _, err := receipt.GenerateEd25519Keypair()
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// P1-01: DefaultResourceLimits enforces non-zero memory and process limits.
+	defs := DefaultResourceLimits()
+	if defs.MemoryBytes <= 0 || defs.MaxProcs <= 0 || defs.CPUSeconds <= 0 || defs.MaxFileSizeBytes <= 0 || defs.MaxOpenFiles <= 0 {
+		t.Fatalf("DefaultResourceLimits must set concrete non-zero limits for all controls, got %+v", defs)
+	}
+	// P1-01: ProbeTier2WithLimits verifies caller-supplied limits actually hold.
+	customLimits := DefaultResourceLimits()
+	customLimits.MaxOpenFiles = 512
+	customProps, _, err := ProbeTier2WithLimits(ctx, customLimits)
+	if err != nil || !customProps.ResourceLimitsEnforced {
+		t.Fatalf("ProbeTier2WithLimits failed for MaxOpenFiles=512: props=%+v err=%v", customProps, err)
+	}
+
+	// P1-02: --cap-drop ALL zeroes CapEff inside real bwrap sandbox.
+	capOutcome, _, err := launcher.AttestRun(ctx, AttestConfig{
+		Run: RunConfig{
+			ProjectID:      "github.com/example/reg",
+			RunID:          "run-capdrop",
+			RepoDir:        repo,
+			CommitOID:      commitOID,
+			Packages:       []string{"./..."},
+			ReadOnlyMounts: map[string]string{extraInputDir: "/ro-inputs/data"},
+			Platform:       runtime.GOOS + "/" + runtime.GOARCH,
+			Profile:        "go-core",
+			Purpose:        "capdrop-check",
+			Group:          "grp-main",
+			Timeout:        60 * time.Second,
+		},
+		PolicyDigest: sha256Hex([]byte("pol")),
+		SpecIdentity: sha256Hex([]byte("spec")),
+		Salt:         "salt-reg-1",
+		TrustEpoch:   1,
+		KeyID:        "k1",
+		SigningKey:   priv,
+	})
+	if err != nil || capOutcome.DomainVerdict != oath.VerdictPass {
+		t.Fatalf("cap-drop/ro-inputs test failed: outcome=%+v err=%v", capOutcome, err)
+	}
+	// P1-03: ExpectedScope MUST remain empty when caller leaves ExpectedScope empty.
+	if len(capOutcome.Implementation.ExpectedScope) != 0 {
+		t.Fatalf("ExpectedScope must NOT be backfilled from observed cases, got %+v", capOutcome.Implementation.ExpectedScope)
+	}
+
+	// P0-01: ReadOnlyMounts traversal, system overmounts, and non-canonical dests MUST be rejected.
+	for _, badDest := range []string{
+		"/tmp/../work",
+		"/work",
+		"/work/sub",
+		"/usr/local/go/bin/go",
+		"/bin/sh",
+		"/etc/ld.so.cache",
+		"/ro-inputs",
+		"/ro-inputs/",
+		"/ro-inputs/a/../b",
+		"/ro-inputs/a/",
+		"relative/path",
+		"/tmp/foo",
+	} {
+		if _, _, err := launcher.RunSandboxed(ctx, RunConfig{
+			RunID:          "bad-mount",
+			RepoDir:        repo,
+			CommitOID:      commitOID,
+			Packages:       []string{"./..."},
+			ReadOnlyMounts: map[string]string{extraInputDir: badDest},
+		}); err == nil {
+			t.Fatalf("P0-01: expected rejection for ReadOnlyMounts dest %q", badDest)
+		}
+	}
+
+	// P0-01: ReadOnlyMounts contents affect InvocationDigest & ObservableInputsDigest.
+	if err := os.WriteFile(filepath.Join(extraInputDir, "data.txt"), []byte("v2-mutated"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	mutOutcome, _, err := launcher.AttestRun(ctx, AttestConfig{
+		Run: RunConfig{
+			ProjectID:      "github.com/example/reg",
+			RunID:          "run-capdrop-v2",
+			RepoDir:        repo,
+			CommitOID:      commitOID,
+			Packages:       []string{"./..."},
+			ReadOnlyMounts: map[string]string{extraInputDir: "/ro-inputs/data"},
+			Platform:       runtime.GOOS + "/" + runtime.GOARCH,
+			Profile:        "go-core",
+			Purpose:        "capdrop-check",
+			Group:          "grp-main",
+			Timeout:        60 * time.Second,
+		},
+		PolicyDigest: sha256Hex([]byte("pol")),
+		SpecIdentity: sha256Hex([]byte("spec")),
+		Salt:         "salt-reg-1",
+		TrustEpoch:   1,
+		KeyID:        "k1",
+		SigningKey:   priv,
+	})
+	if err != nil {
+		t.Fatalf("mutated ro-inputs AttestRun: %v", err)
+	}
+	if mutOutcome.InvocationDigest == capOutcome.InvocationDigest {
+		t.Fatalf("P0-01: InvocationDigest did not change when ReadOnlyMounts content changed")
+	}
+	if mutOutcome.ObservableInputsDigest == capOutcome.ObservableInputsDigest {
+		t.Fatalf("P0-01: ObservableInputsDigest did not change when ReadOnlyMounts content changed")
+	}
+
+	// P0-02: Dangerous / unallowlisted go test flags MUST fail closed with StatusPolicyViolation.
+	for _, badArgs := range [][]string{
+		{"-exec=/bin/sh"},
+		{"-exec", "/bin/sh"},
+		{"-toolexec=/tmp/evil"},
+		{"-overlay=/tmp/ov.json"},
+		{"-modfile=/tmp/evil.mod"},
+		{"-run=^TestTrivial$"},
+		{"-skip=.*"},
+		{"-short"},
+		{"-gcflags=-l"},
+		{"-ldflags=-X=a=b"},
+		{"-asmflags=-D=X"},
+		{"-args"},
+		{"--"},
+		{"-count=0"},
+		{"-count", "2"},
+		{"-tags=bad tag"},
+		{"-parallel=0"},
+		{"-cpu=1,0"},
+		{"-unknown-flag"},
+	} {
+		if _, err := buildProtectedGoTestArgs(badArgs, []string{"./..."}); err == nil {
+			t.Fatalf("P0-02: expected rejection for GoTestArgs %v", badArgs)
+		}
+	}
+	// Allowed flags succeed.
+	gotArgs, err := buildProtectedGoTestArgs([]string{"-v", "-race", "-tags=integration,ci", "-parallel=2", "-cpu=1,2", "-count=1", "-json"}, []string{"./..."})
+	if err != nil {
+		t.Fatalf("P0-02: valid allowlisted flags rejected: %v", err)
+	}
+	if len(gotArgs) == 0 || gotArgs[0] != "test" {
+		t.Fatalf("unexpected go test args: %v", gotArgs)
+	}
+
+	// P0-03: Mutable CommitOID (HEAD, refs/..., uppercase, zero OID) rejected in both RunSandboxed and AttestRun.
+	for _, badOID := range []string{
+		"",
+		"HEAD",
+		"refs/heads/main",
+		strings.ToUpper(commitOID),
+		strings.Repeat("0", 40),
+		"abc123",
+	} {
+		if _, _, err := launcher.RunSandboxed(ctx, RunConfig{
+			RunID:     "bad-oid",
+			RepoDir:   repo,
+			CommitOID: badOID,
+			Packages:  []string{"./..."},
+		}); err == nil {
+			t.Fatalf("P0-03: RunSandboxed accepted bad CommitOID %q", badOID)
+		}
+		if _, _, err := launcher.AttestRun(ctx, AttestConfig{
+			Run: RunConfig{
+				ProjectID: "github.com/example/reg",
+				RunID:     "bad-oid",
+				RepoDir:   repo,
+				CommitOID: badOID,
+				Packages:  []string{"./..."},
+			},
+			PolicyDigest: sha256Hex([]byte("pol")),
+			SpecIdentity: sha256Hex([]byte("spec")),
+			Salt:         "salt",
+			KeyID:        "k1",
+			SigningKey:   priv,
+		}); err == nil {
+			t.Fatalf("P0-03: AttestRun accepted bad CommitOID %q", badOID)
+		}
+	}
+
+	// P1-03: Untrusted GoBin rejected.
+	badLauncher := *launcher
+	badLauncher.GoBin = "/bin/sh"
+	if _, _, err := badLauncher.RunSandboxed(ctx, RunConfig{
+		RunID:     "bad-gobin",
+		RepoDir:   repo,
+		CommitOID: commitOID,
+		Packages:  []string{"./..."},
+	}); err == nil {
+		t.Fatalf("P1-03: expected rejection of untrusted GoBin")
+	}
+
+	// P1-03: Empty PolicyDigest or SpecIdentity rejected in AttestRun.
+	for _, tc := range []struct {
+		name, pol, spec string
+	}{
+		{"empty-policy", "", sha256Hex([]byte("spec"))},
+		{"empty-spec", sha256Hex([]byte("pol")), ""},
+	} {
+		if _, _, err := launcher.AttestRun(ctx, AttestConfig{
+			Run: RunConfig{
+				ProjectID: "github.com/example/reg",
+				RunID:     tc.name,
+				RepoDir:   repo,
+				CommitOID: commitOID,
+				Packages:  []string{"./..."},
+			},
+			PolicyDigest: tc.pol,
+			SpecIdentity: tc.spec,
+			Salt:         "salt",
+			KeyID:        "k1",
+			SigningKey:   priv,
+		}); err == nil {
+			t.Fatalf("P1-03: expected rejection for %s", tc.name)
+		}
 	}
 }

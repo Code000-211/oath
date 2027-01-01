@@ -17,19 +17,26 @@ import (
 	"github.com/Code000-211/oath/pkg/oath"
 )
 
-func decodeJSONStrict(data []byte, dst any) error {
-	return json.Unmarshal(data, dst)
-}
+const maxReviewPages = 50
 
 // GitHubClient provides pure-Go stdlib REST and GraphQL operations for GitHub
 // capability probing, protected PR assignment resolution, and B2 atomic updateRefs.
 type GitHubClient struct {
-	BaseURL    string // e.g. "https://api.github.com" or httptest.Server URL
-	GraphQLURL string // optional override; defaults to "<BaseURL>/graphql"
-	Token      string
-	Owner      string
-	Repo       string
-	HTTPClient *http.Client
+	BaseURL        string // e.g. "https://api.github.com" or httptest.Server URL
+	GraphQLURL     string // optional override; defaults to "<BaseURL>/graphql"
+	Token          string
+	Owner          string
+	Repo           string
+	PublisherActor string // optional designated publisher login/app slug for classic restrictions check
+	Now            func() time.Time
+	HTTPClient     *http.Client
+}
+
+func (c *GitHubClient) nowUTC() time.Time {
+	if c.Now != nil {
+		return c.Now().UTC()
+	}
+	return time.Now().UTC()
 }
 
 func (c *GitHubClient) baseURL() string {
@@ -82,6 +89,83 @@ func (c *GitHubClient) doJSON(ctx context.Context, method, fullURL string, reqBo
 	return resp.StatusCode, data, nil
 }
 
+func (c *GitHubClient) doJSONWithHeaders(ctx context.Context, method, fullURL string, reqBody any) (int, http.Header, []byte, error) {
+	var bodyReader *bytes.Reader
+	if reqBody != nil {
+		raw, err := json.Marshal(reqBody)
+		if err != nil {
+			return 0, nil, nil, err
+		}
+		bodyReader = bytes.NewReader(raw)
+	} else {
+		bodyReader = bytes.NewReader(nil)
+	}
+	req, err := http.NewRequestWithContext(ctx, method, fullURL, bodyReader)
+	if err != nil {
+		return 0, nil, nil, err
+	}
+	req.Header.Set("Accept", "application/vnd.github+json")
+	req.Header.Set("X-GitHub-Api-Version", "2022-11-28")
+	req.Header.Set("User-Agent", "oath-forge/1")
+	if reqBody != nil {
+		req.Header.Set("Content-Type", "application/json")
+	}
+	if c.Token != "" {
+		req.Header.Set("Authorization", "Bearer "+c.Token)
+	}
+	resp, err := defaultHTTPClient(c.HTTPClient).Do(req)
+	if err != nil {
+		return 0, nil, nil, err
+	}
+	defer resp.Body.Close()
+	data, err := readBoundedBody(resp.Body)
+	if err != nil {
+		return resp.StatusCode, resp.Header, nil, err
+	}
+	return resp.StatusCode, resp.Header, data, nil
+}
+
+func parseNextLinkURL(linkHeader, baseURL string) (string, bool, error) {
+	if strings.TrimSpace(linkHeader) == "" {
+		return "", false, nil
+	}
+	baseParsed, err := url.Parse(baseURL)
+	if err != nil {
+		return "", false, err
+	}
+	for _, part := range strings.Split(linkHeader, ",") {
+		segs := strings.Split(part, ";")
+		if len(segs) < 2 {
+			continue
+		}
+		isNext := false
+		for _, attr := range segs[1:] {
+			trimmed := strings.TrimSpace(attr)
+			if trimmed == `rel="next"` || trimmed == "rel=next" {
+				isNext = true
+				break
+			}
+		}
+		if !isNext {
+			continue
+		}
+		rawURL := strings.TrimSpace(segs[0])
+		if !strings.HasPrefix(rawURL, "<") || !strings.HasSuffix(rawURL, ">") {
+			return "", false, fmt.Errorf("forge/github: malformed Link next URL %q", rawURL)
+		}
+		target := strings.TrimSpace(rawURL[1 : len(rawURL)-1])
+		parsed, err := url.Parse(target)
+		if err != nil {
+			return "", false, fmt.Errorf("forge/github: parse Link next URL: %w", err)
+		}
+		if !strings.EqualFold(parsed.Scheme, baseParsed.Scheme) || !strings.EqualFold(parsed.Host, baseParsed.Host) {
+			return "", false, fmt.Errorf("forge/github: Link next URL %q escapes base host %q", target, baseParsed.Host)
+		}
+		return target, true, nil
+	}
+	return "", false, nil
+}
+
 type ghRepoResp struct {
 	NodeID           string `json:"node_id"`
 	Name             string `json:"name"`
@@ -98,7 +182,12 @@ type ghRepoResp struct {
 }
 
 type ghBranchRule struct {
-	Type string `json:"type"`
+	Type         string `json:"type"`
+	BypassActors []struct {
+		ActorID    int64  `json:"actor_id"`
+		ActorType  string `json:"actor_type"`
+		BypassMode string `json:"bypass_mode"`
+	} `json:"bypass_actors"`
 }
 
 type ghBranchProtection struct {
@@ -114,12 +203,42 @@ type ghBranchProtection struct {
 	AllowDeletions *struct {
 		Enabled bool `json:"enabled"`
 	} `json:"allow_deletions"`
+	Restrictions *struct {
+		Users []struct {
+			Login string `json:"login"`
+		} `json:"users"`
+		Teams []struct {
+			Slug string `json:"slug"`
+		} `json:"teams"`
+		Apps []struct {
+			Slug string `json:"slug"`
+		} `json:"apps"`
+	} `json:"restrictions"`
+}
+
+func isOnlyPublisher(users, teams, apps []string, publisher string) bool {
+	pub := strings.ToLower(strings.TrimSpace(publisher))
+	if pub == "" || len(teams) > 0 {
+		return false
+	}
+	total := len(users) + len(apps)
+	if total != 1 {
+		return false
+	}
+	if len(users) == 1 {
+		return strings.EqualFold(strings.TrimSpace(users[0]), pub)
+	}
+	return strings.EqualFold(strings.TrimSpace(apps[0]), pub)
 }
 
 // ProbeRepoCapabilities queries GitHub repo metadata, branch protection, and
 // rulesets, distinguishing personal User repos (no Merge Queue -> B1) from
 // Organization repos with verified enforcement controls (docs/SPEC.md §6, R49).
+// Fails closed (blocker + ModeObserve) on any non-404 API or decode error.
 func (c *GitHubClient) ProbeRepoCapabilities(ctx context.Context, targetRef string) (*RepoCapabilityReport, error) {
+	if err := validateOwnerRepo(c.Owner, c.Repo); err != nil {
+		return nil, err
+	}
 	if err := validateProtectedRefName(targetRef); err != nil {
 		return nil, err
 	}
@@ -158,36 +277,97 @@ func (c *GitHubClient) ProbeRepoCapabilities(ctx context.Context, targetRef stri
 		report.CompetingWritePaths = append(report.CompetingWritePaths, "pr_rebase_merge_rewrites_sha")
 	}
 
-	// Inspect classic branch protection.
+	// Inspect classic branch protection (fail closed on non-404 errors).
+	classicProtected := false
+	classicDirectPushBlocked := false
+	classicBlocksForcePush := false
+	classicBlocksDeletion := false
 	protURL := fmt.Sprintf("%s/repos/%s/%s/branches/%s/protection",
 		c.baseURL(), url.PathEscape(c.Owner), url.PathEscape(c.Repo), url.PathEscape(branch))
 	protCode, protData, protErr := c.doJSON(ctx, http.MethodGet, protURL, nil)
-	if protErr == nil && protCode == http.StatusOK {
+	switch {
+	case protErr != nil:
+		report.CompetingWritePaths = append(report.CompetingWritePaths, "branch_protection_probe_error")
+		report.Blockers = append(report.Blockers, "branch_protection_probe_error")
+	case protCode == http.StatusNotFound:
+		// Legitimate absence of classic branch protection.
+	case protCode != http.StatusOK:
+		report.CompetingWritePaths = append(report.CompetingWritePaths, fmt.Sprintf("branch_protection_http_%d", protCode))
+		report.Blockers = append(report.Blockers, fmt.Sprintf("branch_protection_http_%d", protCode))
+	default:
 		var prot ghBranchProtection
-		if decErr := rejectDuplicateJSONAndDecode(protData, &prot); decErr == nil {
+		if decErr := rejectDuplicateJSONAndDecode(protData, &prot); decErr != nil {
+			report.CompetingWritePaths = append(report.CompetingWritePaths, "branch_protection_decode_error")
+			report.Blockers = append(report.Blockers, "branch_protection_decode_error")
+		} else {
+			classicProtected = true
 			report.BranchProtected = true
 			if prot.EnforceAdmins == nil || !prot.EnforceAdmins.Enabled {
 				report.CompetingWritePaths = append(report.CompetingWritePaths, "admin_bypass_enabled")
 			}
 			if prot.AllowForcePushes != nil && prot.AllowForcePushes.Enabled {
 				report.CompetingWritePaths = append(report.CompetingWritePaths, "force_push_allowed")
+			} else if prot.AllowForcePushes != nil && !prot.AllowForcePushes.Enabled {
+				classicBlocksForcePush = true
 			}
 			if prot.AllowDeletions != nil && prot.AllowDeletions.Enabled {
 				report.CompetingWritePaths = append(report.CompetingWritePaths, "branch_deletion_allowed")
+			} else if prot.AllowDeletions != nil && !prot.AllowDeletions.Enabled {
+				classicBlocksDeletion = true
+			}
+			if prot.Restrictions != nil {
+				users := make([]string, 0, len(prot.Restrictions.Users))
+				for _, u := range prot.Restrictions.Users {
+					users = append(users, u.Login)
+				}
+				teams := make([]string, 0, len(prot.Restrictions.Teams))
+				for _, t := range prot.Restrictions.Teams {
+					teams = append(teams, t.Slug)
+				}
+				apps := make([]string, 0, len(prot.Restrictions.Apps))
+				for _, a := range prot.Restrictions.Apps {
+					apps = append(apps, a.Slug)
+				}
+				if isOnlyPublisher(users, teams, apps, c.PublisherActor) {
+					classicDirectPushBlocked = true
+				} else {
+					report.CompetingWritePaths = append(report.CompetingWritePaths, "direct_push_restrictions_not_publisher_only")
+				}
+			}
+			if prot.RequiredPullRequestReviews == nil || prot.RequiredPullRequestReviews.RequiredApprovingReviewCount < 1 {
+				report.Blockers = append(report.Blockers, "required_pull_request_reviews_missing")
 			}
 		}
 	}
 
-	// Inspect repository rulesets covering target branch.
+	// Inspect repository rulesets covering target branch (fail closed on non-404 errors).
 	rulesURL := fmt.Sprintf("%s/repos/%s/%s/rules/branches/%s",
 		c.baseURL(), url.PathEscape(c.Owner), url.PathEscape(c.Repo), url.PathEscape(branch))
 	rulesCode, rulesData, rulesErr := c.doJSON(ctx, http.MethodGet, rulesURL, nil)
-	hasNonFF := false
-	hasDeletionRule := false
-	if rulesErr == nil && rulesCode == http.StatusOK {
+	hasNonFF := classicBlocksForcePush
+	hasDeletionRule := classicBlocksDeletion
+	hasUpdateRule := false
+	hasPullRequestRule := false
+	hasBypassActors := false
+	switch {
+	case rulesErr != nil:
+		report.CompetingWritePaths = append(report.CompetingWritePaths, "rulesets_probe_error")
+		report.Blockers = append(report.Blockers, "rulesets_probe_error")
+	case rulesCode == http.StatusNotFound:
+		// Legitimate absence of rulesets.
+	case rulesCode != http.StatusOK:
+		report.CompetingWritePaths = append(report.CompetingWritePaths, fmt.Sprintf("rulesets_http_%d", rulesCode))
+		report.Blockers = append(report.Blockers, fmt.Sprintf("rulesets_http_%d", rulesCode))
+	default:
 		var rules []ghBranchRule
-		if decErr := rejectDuplicateJSONAndDecode(rulesData, &rules); decErr == nil {
+		if decErr := rejectDuplicateJSONAndDecode(rulesData, &rules); decErr != nil {
+			report.CompetingWritePaths = append(report.CompetingWritePaths, "rulesets_decode_error")
+			report.Blockers = append(report.Blockers, "rulesets_decode_error")
+		} else {
 			for _, r := range rules {
+				if len(r.BypassActors) > 0 {
+					hasBypassActors = true
+				}
 				switch r.Type {
 				case "merge_queue":
 					report.HasMergeQueue = true
@@ -195,21 +375,36 @@ func (c *GitHubClient) ProbeRepoCapabilities(ctx context.Context, targetRef stri
 					hasNonFF = true
 				case "deletion":
 					hasDeletionRule = true
+				case "update":
+					hasUpdateRule = true
 				case "pull_request":
+					hasPullRequestRule = true
 					report.BranchProtected = true
 				}
 			}
 		}
 	}
+
+	if hasBypassActors {
+		report.CompetingWritePaths = append(report.CompetingWritePaths, "ruleset_bypass_actors_present")
+		report.Blockers = append(report.Blockers, "ruleset_bypass_actors_present")
+	}
 	if !report.BranchProtected {
 		report.CompetingWritePaths = append(report.CompetingWritePaths, "no_branch_protection")
 		report.Blockers = append(report.Blockers, "branch_protection_missing")
 	}
-	if !hasNonFF && !report.BranchProtected {
+	if !hasNonFF {
 		report.CompetingWritePaths = append(report.CompetingWritePaths, "non_fast_forward_unblocked")
 	}
-	if !hasDeletionRule && !report.BranchProtected {
+	if !hasDeletionRule {
 		report.CompetingWritePaths = append(report.CompetingWritePaths, "deletion_unblocked")
+	}
+	rulesetBlocksDirectPush := (hasUpdateRule || hasPullRequestRule) && !hasBypassActors
+	if !classicDirectPushBlocked && !rulesetBlocksDirectPush {
+		report.CompetingWritePaths = append(report.CompetingWritePaths, "direct_push_not_blocked")
+		if classicProtected {
+			report.Blockers = append(report.Blockers, "direct_push_restrictions_missing")
+		}
 	}
 
 	switch repo.Owner.Type {
@@ -222,7 +417,7 @@ func (c *GitHubClient) ProbeRepoCapabilities(ctx context.Context, targetRef stri
 		if !report.HasMergeQueue {
 			report.Blockers = append(report.Blockers, "merge_queue_not_enabled")
 		}
-		if len(report.CompetingWritePaths) == 0 && report.HasMergeQueue && report.BranchProtected {
+		if len(report.CompetingWritePaths) == 0 && len(report.Blockers) == 0 && report.HasMergeQueue && report.BranchProtected && hasNonFF && hasDeletionRule {
 			report.RecommendedMode = oath.ModeEnforced
 		} else {
 			report.RecommendedMode = oath.ModeObserve
@@ -279,6 +474,9 @@ func (c *GitHubClient) FetchPullRequestAssignments(
 		AuthoritativeLookup: false,
 		AuthoritativeAbsent: false,
 	}
+	if err := validateOwnerRepo(c.Owner, c.Repo); err != nil {
+		return failClosed, err
+	}
 	if prNumber <= 0 {
 		return failClosed, fmt.Errorf("forge/github: invalid prNumber %d", prNumber)
 	}
@@ -299,32 +497,82 @@ func (c *GitHubClient) FetchPullRequestAssignments(
 	if err := rejectDuplicateJSONAndDecode(prData, &pr); err != nil {
 		return failClosed, fmt.Errorf("forge/github: decode PR #%d: %w", prNumber, err)
 	}
+	if pr.State != "open" {
+		return failClosed, oath.NewGateError(
+			oath.StatusPolicyViolation,
+			oath.ReasonPolicyViolation,
+			fmt.Sprintf("forge/github: PR #%d state is %q, must be open", prNumber, pr.State),
+			false,
+			nil,
+		)
+	}
+	wantBranch := branchNameFromRef(targetRef)
+	if pr.Base.Ref != wantBranch {
+		return failClosed, oath.NewGateError(
+			oath.StatusPolicyViolation,
+			oath.ReasonPolicyViolation,
+			fmt.Sprintf("forge/github: PR #%d targets base branch %q, want %q", prNumber, pr.Base.Ref, wantBranch),
+			false,
+			nil,
+		)
+	}
 
+	// Paginate through all review pages via Link: rel="next" with a hard safety cap (P0-09).
+	var reviews []ghReviewResp
 	revURL := fmt.Sprintf("%s/repos/%s/%s/pulls/%d/reviews?per_page=100",
 		c.baseURL(), url.PathEscape(c.Owner), url.PathEscape(c.Repo), prNumber)
-	revCode, revData, err := c.doJSON(ctx, http.MethodGet, revURL, nil)
-	if err != nil {
-		return failClosed, fmt.Errorf("forge/github: fetch PR #%d reviews: %w", prNumber, err)
-	}
-	if revCode != http.StatusOK {
-		return failClosed, fmt.Errorf("forge/github: fetch PR #%d reviews returned HTTP %d", prNumber, revCode)
-	}
-	var reviews []ghReviewResp
-	if err := rejectDuplicateJSONAndDecode(revData, &reviews); err != nil {
-		return failClosed, fmt.Errorf("forge/github: decode PR #%d reviews: %w", prNumber, err)
+	for page := 1; ; page++ {
+		if page > maxReviewPages {
+			return failClosed, oath.NewGateError(
+				oath.StatusInconclusive,
+				oath.ReasonInfraFault,
+				fmt.Sprintf("forge/github: PR #%d reviews exceeded hard pagination cap (%d pages)", prNumber, maxReviewPages),
+				false,
+				nil,
+			)
+		}
+		revCode, revHeaders, revData, err := c.doJSONWithHeaders(ctx, http.MethodGet, revURL, nil)
+		if err != nil {
+			return failClosed, fmt.Errorf("forge/github: fetch PR #%d reviews page %d: %w", prNumber, page, err)
+		}
+		if revCode != http.StatusOK {
+			return failClosed, fmt.Errorf("forge/github: fetch PR #%d reviews page %d returned HTTP %d", prNumber, page, revCode)
+		}
+		var pageReviews []ghReviewResp
+		if err := rejectDuplicateJSONAndDecode(revData, &pageReviews); err != nil {
+			return failClosed, fmt.Errorf("forge/github: decode PR #%d reviews page %d: %w", prNumber, page, err)
+		}
+		reviews = append(reviews, pageReviews...)
+
+		nextURL, hasNext, err := parseNextLinkURL(revHeaders.Get("Link"), c.baseURL())
+		if err != nil {
+			return failClosed, fmt.Errorf("forge/github: PR #%d reviews pagination: %w", prNumber, err)
+		}
+		if !hasNext {
+			break
+		}
+		revURL = nextURL
 	}
 
-	// Build allowlist map from non-revoked allowedSigners.
+	now := c.nowUTC()
+	// Build allowlist map from non-revoked, currently valid allowedSigners (P0-09).
 	signerByPrincipal := make(map[string]oath.SignerIdentity, len(allowedSigners))
 	for _, s := range allowedSigners {
 		if s.Revoked {
 			continue
 		}
+		if s.ValidAfter != nil && now.Before(*s.ValidAfter) {
+			continue
+		}
+		if s.ValidBefore != nil && now.After(*s.ValidBefore) {
+			continue
+		}
 		signerByPrincipal[strings.ToLower(strings.TrimSpace(s.Principal))] = s
 	}
 
-	// Keep the latest review per reviewer (GitHub orders chronologically; compare SubmittedAt & ID).
+	// Keep the latest review and chronological count per reviewer.
 	latest := make(map[string]ghReviewResp)
+	revCounts := make(map[string]oath.Counter)
 	for _, r := range reviews {
 		if r.State == "COMMENTED" {
 			continue
@@ -333,6 +581,7 @@ func (c *GitHubClient) FetchPullRequestAssignments(
 		if login == "" {
 			continue
 		}
+		revCounts[login]++
 		prev, exists := latest[login]
 		if !exists || r.SubmittedAt.After(prev.SubmittedAt) || (r.SubmittedAt.Equal(prev.SubmittedAt) && r.ID > prev.ID) {
 			latest[login] = r
@@ -346,16 +595,8 @@ func (c *GitHubClient) FetchPullRequestAssignments(
 	sort.Strings(logins)
 
 	projectID := fmt.Sprintf("github.com/%s/%s", c.Owner, c.Repo)
-	key := oath.AssignmentKey{
-		Provider:  "github",
-		ProjectID: projectID,
-		TargetRef: targetRef,
-		ChangeID:  fmt.Sprintf("pr-%d", prNumber),
-	}
-
 	var records []oath.AssignmentRecord
 	prAuthor := strings.ToLower(strings.TrimSpace(pr.User.Login))
-	revNum := oath.Counter(1)
 
 	for _, login := range logins {
 		r := latest[login]
@@ -367,18 +608,27 @@ func (c *GitHubClient) FetchPullRequestAssignments(
 		state := oath.AssignmentPending
 		switch r.State {
 		case "APPROVED":
-			// Never allow self-approval or unauthorized reviewer to produce AssignmentApproved.
-			if authorized && login != prAuthor && (role == "maintainer" || role == "owner" || role == "publisher" || role == "security") {
+			// Require exact commit match to PR head SHA, non-self approval, and authorized reviewer role (P0-09).
+			commitMatchesHead := r.CommitID != "" && pr.Head.SHA != "" && strings.EqualFold(r.CommitID, pr.Head.SHA)
+			if commitMatchesHead && authorized && login != prAuthor && (role == "maintainer" || role == "owner" || role == "publisher" || role == "security") {
 				state = oath.AssignmentApproved
 			}
 		case "CHANGES_REQUESTED", "DISMISSED":
 			state = oath.AssignmentWithdrawn
 		}
 
+		// Per-reviewer scoped assignment key and revision number (never chaining unrelated reviewers).
+		revNum := revCounts[login]
 		var pred *oath.Counter
 		if revNum > 1 {
 			p := revNum - 1
 			pred = &p
+		}
+		key := oath.AssignmentKey{
+			Provider:  "github",
+			ProjectID: projectID,
+			TargetRef: targetRef,
+			ChangeID:  fmt.Sprintf("pr-%d/reviewer/%s", prNumber, login),
 		}
 		records = append(records, oath.AssignmentRecord{
 			Key:                 key,
@@ -394,7 +644,6 @@ func (c *GitHubClient) FetchPullRequestAssignments(
 			AuthorizationProof:  fmt.Sprintf("github:pr#%d:review#%d:%s", prNumber, r.ID, r.CommitID),
 			RecordedAt:          r.SubmittedAt,
 		})
-		revNum++
 	}
 
 	// Deterministic snapshot ID from canonical JSON of PR + converted records.
@@ -461,11 +710,38 @@ const updateRefsMutation = `mutation OathUpdateRefs($input: UpdateRefsInput!) {
 // expected beforeOid atomically for targetRef and optional protected ledgerRef.
 // Fails closed on GraphQL errors or returned OID mismatches.
 func (c *GitHubClient) PublishUpdateRefs(ctx context.Context, req UpdateRefsRequest) (*UpdateRefsResult, error) {
+	if err := validateOwnerRepo(c.Owner, c.Repo); err != nil {
+		return nil, err
+	}
 	if err := validateProtectedRefName(req.TargetRef); err != nil {
 		return nil, err
 	}
 	if !isValidHexOID(req.BaseOID) || !isValidHexOID(req.CandOID) {
-		return nil, fmt.Errorf("forge/github: invalid baseOID or candOID")
+		return nil, oath.NewGateError(
+			oath.StatusPolicyViolation,
+			oath.ReasonPolicyViolation,
+			"forge/github: invalid baseOID or candOID",
+			false,
+			nil,
+		)
+	}
+	if isZeroOID(req.CandOID) {
+		return nil, oath.NewGateError(
+			oath.StatusPolicyViolation,
+			oath.ReasonPolicyViolation,
+			"forge/github: all-zeros candOID is forbidden (would delete protected ref)",
+			false,
+			nil,
+		)
+	}
+	if strings.EqualFold(req.BaseOID, req.CandOID) {
+		return nil, oath.NewGateError(
+			oath.StatusPolicyViolation,
+			oath.ReasonPolicyViolation,
+			"forge/github: baseOID and candOID must differ",
+			false,
+			nil,
+		)
 	}
 
 	refUpdates := []map[string]any{
@@ -488,6 +764,9 @@ func (c *GitHubClient) PublishUpdateRefs(ctx context.Context, req UpdateRefsRequ
 				nil,
 			)
 		}
+		if err := validateProtectedRefName(req.LedgerRef); err != nil {
+			return nil, err
+		}
 		if req.LedgerRef == req.TargetRef {
 			return nil, oath.NewGateError(
 				oath.StatusPolicyViolation,
@@ -498,7 +777,31 @@ func (c *GitHubClient) PublishUpdateRefs(ctx context.Context, req UpdateRefsRequ
 			)
 		}
 		if !isValidHexOID(req.LedgerPrevOID) || !isValidHexOID(req.LedgerNextOID) {
-			return nil, fmt.Errorf("forge/github: invalid ledgerPrevOID or ledgerNextOID")
+			return nil, oath.NewGateError(
+				oath.StatusPolicyViolation,
+				oath.ReasonPolicyViolation,
+				"forge/github: invalid ledgerPrevOID or ledgerNextOID",
+				false,
+				nil,
+			)
+		}
+		if isZeroOID(req.LedgerNextOID) {
+			return nil, oath.NewGateError(
+				oath.StatusPolicyViolation,
+				oath.ReasonPolicyViolation,
+				"forge/github: all-zeros ledgerNextOID is forbidden (would delete protected ledger ref)",
+				false,
+				nil,
+			)
+		}
+		if strings.EqualFold(req.LedgerPrevOID, req.LedgerNextOID) {
+			return nil, oath.NewGateError(
+				oath.StatusPolicyViolation,
+				oath.ReasonPolicyViolation,
+				"forge/github: ledgerPrevOID and ledgerNextOID must differ",
+				false,
+				nil,
+			)
 		}
 		refUpdates = append(refUpdates, map[string]any{
 			"name":      req.LedgerRef,

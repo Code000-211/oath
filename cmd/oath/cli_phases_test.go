@@ -59,7 +59,21 @@ func TestEndToEndB2AttestGatePublishAtomicPush(t *testing.T) {
 	verKeyPath := filepath.Join(extDir, "verifier.pem")
 	writeEd25519KeyPEM(t, verKeyPath, verPriv)
 
-	signersRaw := []byte("verifier@example.com,role=verifier " + verPubLine + "\n")
+	_, pubPriv, pubPubLine, err := receipt.GenerateEd25519Keypair()
+	if err != nil {
+		t.Fatalf("generate publisher key: %v", err)
+	}
+	_, pubKeyID, err := receipt.ParseOpenSSHPublicKey(pubPubLine)
+	if err != nil {
+		t.Fatalf("parse publisher pubkey: %v", err)
+	}
+	pubKeyPath := filepath.Join(extDir, "publisher.pem")
+	writeEd25519KeyPEM(t, pubKeyPath, pubPriv)
+
+	signersRaw := []byte(
+		"verifier@example.com,role=verifier " + verPubLine + "\n" +
+			"publisher@example.com,role=publisher " + pubPubLine + "\n",
+	)
 
 	pol := oath.Policy{
 		SchemaVersion:     oath.SchemaVersionPolicy,
@@ -153,6 +167,36 @@ func TestEndToEndB2AttestGatePublishAtomicPush(t *testing.T) {
 		}
 	}
 
+	invPath := filepath.Join(extDir, "inventory.json")
+	inv := oath.Inventory{
+		SchemaVersion: "oath.inventory/v1",
+		Profile:       "go-core",
+		Platform:      defaultPlatform(),
+		Cases: []oath.InventoryCase{
+			{
+				ID:      "example.com/e2e/TestAdd",
+				Suite:   "example.com/e2e",
+				Leaf:    "TestAdd",
+				Purpose: "contract",
+				Profile: "go-core",
+				Commitment: oath.AssuranceDimensions{
+					MinIsolationTier:     oath.Tier2,
+					RequireVerifiedTier2: true,
+					OracleIndependence:   "protected_blackbox",
+					EvidenceKind:         "go_test_json",
+					CoverageMode:         "enumerated",
+					MinBound:             1,
+					FreshnessRequired:    true,
+				},
+			},
+		},
+	}
+	invRaw, err := json.MarshalIndent(inv, "", "  ")
+	if err != nil {
+		t.Fatalf("marshal inventory: %v", err)
+	}
+	writeFile(t, invPath, invRaw)
+
 	// Step 1: Run `git oath attest --json` inside the REAL bwrap Tier-2 sandbox.
 	outcomesDir := filepath.Join(extDir, "outcomes")
 	if err := os.MkdirAll(outcomesDir, 0o755); err != nil {
@@ -170,6 +214,7 @@ func TestEndToEndB2AttestGatePublishAtomicPush(t *testing.T) {
 		"--verifier-id", "gotest-tier2",
 		"--profile", "go-core",
 		"--purpose", "contract",
+		"--inventory", invPath,
 		"--out", envPath,
 		"--no-cache",
 		"--", ".",
@@ -202,36 +247,6 @@ func TestEndToEndB2AttestGatePublishAtomicPush(t *testing.T) {
 	}
 	writeFile(t, assignPath, assignRaw)
 
-	invPath := filepath.Join(extDir, "inventory.json")
-	inv := oath.Inventory{
-		SchemaVersion: "oath.inventory/v1",
-		Profile:       "go-core",
-		Platform:      defaultPlatform(),
-		Cases: []oath.InventoryCase{
-			{
-				ID:      "example.com/e2e/TestAdd",
-				Suite:   "example.com/e2e",
-				Leaf:    "TestAdd",
-				Purpose: "contract",
-				Profile: "go-core",
-				Commitment: oath.AssuranceDimensions{
-					MinIsolationTier:     oath.Tier2,
-					RequireVerifiedTier2: true,
-					OracleIndependence:   "protected_blackbox",
-					EvidenceKind:         "go_test_json",
-					CoverageMode:         "enumerated",
-					MinBound:             1,
-					FreshnessRequired:    true,
-				},
-			},
-		},
-	}
-	invRaw, err := json.MarshalIndent(inv, "", "  ")
-	if err != nil {
-		t.Fatalf("marshal inventory: %v", err)
-	}
-	writeFile(t, invPath, invRaw)
-
 	receiptPath := filepath.Join(extDir, "receipt.json")
 	var gateOut, gateErr bytes.Buffer
 	gateCode := run([]string{
@@ -244,6 +259,8 @@ func TestEndToEndB2AttestGatePublishAtomicPush(t *testing.T) {
 		"--assignments", assignPath,
 		"--outcomes-dir", outcomesDir,
 		"--out-receipt", receiptPath,
+		"--receipt-key", pubKeyPath,
+		"--receipt-key-id", pubKeyID,
 	}, nil, &gateOut, &gateErr)
 	if gateCode != int(oath.ExitSuccess) {
 		t.Fatalf("gate B2 failed: exit=%d stdout=%s stderr=%s", gateCode, gateOut.String(), gateErr.String())
@@ -254,9 +271,9 @@ func TestEndToEndB2AttestGatePublishAtomicPush(t *testing.T) {
 		t.Fatalf("gate B2 status=%s reason=%s (want eligible)", gateSum.Status, gateSum.Reason)
 	}
 
-	// Reject non-refs/heads/* --ledger-ref before pushing.
+	// Reject non-refs/heads/* --ledger-ref and invalid refs/heads/foo..bar BEFORE burning binding.
 	storePath := filepath.Join(extDir, "bindings.json")
-	{
+	for _, badLedger := range []string{"refs/oath/ledger", "refs/heads/foo..bar"} {
 		var pubOut, pubErr bytes.Buffer
 		badCode := run([]string{
 			"publish", "--json",
@@ -265,10 +282,15 @@ func TestEndToEndB2AttestGatePublishAtomicPush(t *testing.T) {
 			"--binding-store", storePath,
 			"--atomic-push",
 			"--remote", bareRemote,
-			"--ledger-ref", "refs/oath/ledger",
+			"--ledger-ref", badLedger,
 		}, nil, &pubOut, &pubErr)
 		if badCode != int(oath.ExitPolicyViolation) {
-			t.Fatalf("expected exit 5 for bad --ledger-ref, got %d (stdout=%s stderr=%s)", badCode, pubOut.String(), pubErr.String())
+			t.Fatalf("expected exit 5 for bad --ledger-ref %q, got %d (stdout=%s stderr=%s)", badLedger, badCode, pubOut.String(), pubErr.String())
+		}
+		var badSum publishSummary
+		mustDecodeSingleJSON(t, pubOut.Bytes(), &badSum)
+		if badSum.BindingCreated {
+			t.Fatalf("bad --ledger-ref %q must NOT burn a binding slot", badLedger)
 		}
 	}
 
@@ -641,4 +663,590 @@ func TestCLIFormalSubcommands(t *testing.T) {
 			t.Fatalf("expected bare roundtrip claim to be rejected (stdout=%s)", out.String())
 		}
 	}
+}
+
+func TestCLINeonAuditRegressions(t *testing.T) {
+	t.Run("P0-10_P1-11_P2-01_AttestHardening", func(t *testing.T) {
+		repoDir := t.TempDir()
+		extDir := t.TempDir()
+		runGitCmd(t, repoDir, "init", "-b", "main")
+		writeFile(t, filepath.Join(repoDir, "go.mod"), []byte("module example.com/att\n\ngo 1.21\n"))
+		writeFile(t, filepath.Join(repoDir, "bad_test.go"), []byte("package att\nimport \"testing\"\nfunc TestBroken(t *testing.T){ t.Fatal(\"BROKEN\") }\n"))
+		runGitCmd(t, repoDir, "add", ".")
+		runGitCmd(t, repoDir, "commit", "-m", "base without policy")
+		noPolOID := runGitCmd(t, repoDir, "rev-parse", "HEAD")
+
+		_, verPriv, _, err := receipt.GenerateEd25519Keypair()
+		if err != nil {
+			t.Fatalf("keygen: %v", err)
+		}
+		keyPath := filepath.Join(extDir, "ver.pem")
+		writeEd25519KeyPEM(t, keyPath, verPriv)
+
+		// P2-01: raw hex key on argv rejected.
+		{
+			var out, errBuf bytes.Buffer
+			code := run([]string{"attest", "--json", "--repo", repoDir, "--base", noPolOID, "--candidate", noPolOID, "--key", hex.EncodeToString(verPriv.Seed()), "--", "."}, nil, &out, &errBuf)
+			if code == int(oath.ExitSuccess) {
+				t.Fatalf("raw hex key on argv must be rejected")
+			}
+		}
+		// P2-01: world-readable key file (0644) rejected.
+		badPermKey := filepath.Join(extDir, "ver_world.pem")
+		writeEd25519KeyPEM(t, badPermKey, verPriv)
+		if err := os.Chmod(badPermKey, 0o644); err != nil {
+			t.Fatalf("chmod: %v", err)
+		}
+		{
+			var out, errBuf bytes.Buffer
+			code := run([]string{"attest", "--json", "--repo", repoDir, "--base", noPolOID, "--candidate", noPolOID, "--key", badPermKey, "--", "."}, nil, &out, &errBuf)
+			if code == int(oath.ExitSuccess) {
+				t.Fatalf("0644 key file must be rejected")
+			}
+		}
+
+		// P0-10 #1: stdlib package "errors" and traversal "./../x" MUST be rejected with exit 5.
+		for _, badPkg := range []string{"errors", "fmt", "./../evil", "/abs/path", "./a//b", "./."} {
+			var out, errBuf bytes.Buffer
+			code := run([]string{"attest", "--json", "--repo", repoDir, "--base", noPolOID, "--candidate", noPolOID, "--key", keyPath, "--", badPkg}, nil, &out, &errBuf)
+			if code != int(oath.ExitPolicyViolation) {
+				t.Fatalf("expected exit 5 for bad package arg %q, got %d out=%s", badPkg, code, out.String())
+			}
+		}
+
+		// P0-10 #2: --policy evil.json when .oath/policy.json absent on B MUST be rejected with exit 5.
+		evilPol := oath.Policy{
+			SchemaVersion:    oath.SchemaVersionPolicy,
+			ProjectID:        "attacker-proj",
+			TargetRef:        "refs/heads/main",
+			Mode:             oath.ModeEnforced,
+			TrustEpoch:       1,
+			Salt:             "evil-salt",
+			DefaultProfile:   "go-core",
+			RequiredProfiles: []string{"go-core"},
+			RequiredVerifiers: []string{"gotest-tier2"},
+			HardFloors: oath.AssuranceDimensions{
+				MinIsolationTier:     oath.Tier2,
+				RequireVerifiedTier2: true,
+				OracleIndependence:   "protected_blackbox",
+				EvidenceKind:         "go_test_json",
+				CoverageMode:         "enumerated",
+				MinBound:             1,
+			},
+			DefaultNewCaseFloor: oath.AssuranceDimensions{
+				MinIsolationTier:     oath.Tier2,
+				RequireVerifiedTier2: true,
+				OracleIndependence:   "protected_blackbox",
+				EvidenceKind:         "go_test_json",
+				CoverageMode:         "enumerated",
+				MinBound:             1,
+			},
+			RequiredReviewQuorum: 1,
+		}
+		evilPolBytes, _ := json.Marshal(evilPol)
+		evilPolPath := filepath.Join(extDir, "evil_pol.json")
+		writeFile(t, evilPolPath, evilPolBytes)
+		{
+			var out, errBuf bytes.Buffer
+			code := run([]string{"attest", "--json", "--repo", repoDir, "--base", noPolOID, "--candidate", noPolOID, "--policy", evilPolPath, "--key", keyPath, "--", "."}, nil, &out, &errBuf)
+			if code != int(oath.ExitPolicyViolation) {
+				t.Fatalf("expected exit 5 for --policy override without B policy, got %d out=%s", code, out.String())
+			}
+		}
+
+		// Commit policy on main to test P1-11 checks.
+		writeFile(t, filepath.Join(repoDir, ".oath", "policy.json"), evilPolBytes)
+		runGitCmd(t, repoDir, "add", ".oath/policy.json")
+		runGitCmd(t, repoDir, "commit", "-m", "add policy")
+		baseOID := runGitCmd(t, repoDir, "rev-parse", "HEAD")
+
+		// Unrelated root commit (not descendant of baseOID).
+		runGitCmd(t, repoDir, "checkout", "--orphan", "unrelated")
+		writeFile(t, filepath.Join(repoDir, "x.txt"), []byte("x\n"))
+		runGitCmd(t, repoDir, "add", "x.txt")
+		runGitCmd(t, repoDir, "commit", "-m", "unrelated")
+		unrelOID := runGitCmd(t, repoDir, "rev-parse", "HEAD")
+		{
+			var out, errBuf bytes.Buffer
+			code := run([]string{"attest", "--json", "--repo", repoDir, "--base", baseOID, "--candidate", unrelOID, "--key", keyPath, "--", "."}, nil, &out, &errBuf)
+			if code != int(oath.ExitPolicyViolation) {
+				t.Fatalf("expected exit 5 for non-ancestor base->candidate, got %d out=%s", code, out.String())
+			}
+		}
+		// Unlisted --verifier-id and --profile MUST be rejected with exit 5.
+		for _, extra := range [][]string{{"--verifier-id", "evil-ver"}, {"--profile", "evil-prof"}} {
+			args := append([]string{"attest", "--json", "--repo", repoDir, "--base", baseOID, "--candidate", baseOID, "--key", keyPath}, extra...)
+			args = append(args, "--", ".")
+			var out, errBuf bytes.Buffer
+			code := run(args, nil, &out, &errBuf)
+			if code != int(oath.ExitPolicyViolation) {
+				t.Fatalf("expected exit 5 for %v, got %d out=%s", extra, code, out.String())
+			}
+		}
+	})
+
+	t.Run("P0-11_P1-12_P2-02_PublishHardening", func(t *testing.T) {
+		repoDir := t.TempDir()
+		extDir := t.TempDir()
+		bareRemote := filepath.Join(extDir, "remote.git")
+		runGitCmd(t, repoDir, "init", "-b", "main")
+		runGitCmd(t, extDir, "init", "--bare", "-b", "main", bareRemote)
+
+		_, pubPriv, pubPubLine, err := receipt.GenerateEd25519Keypair()
+		if err != nil {
+			t.Fatalf("keygen: %v", err)
+		}
+		_, pubKeyID, err := receipt.ParseOpenSSHPublicKey(pubPubLine)
+		if err != nil {
+			t.Fatalf("parse pubkey: %v", err)
+		}
+		_, agentPriv, agentPubLine, err := receipt.GenerateEd25519Keypair()
+		if err != nil {
+			t.Fatalf("keygen agent: %v", err)
+		}
+		_, agentKeyID, _ := receipt.ParseOpenSSHPublicKey(agentPubLine)
+
+		pol := oath.Policy{
+			SchemaVersion:     oath.SchemaVersionPolicy,
+			ProjectID:         "pub-test",
+			TargetRef:         "refs/heads/main",
+			Mode:              oath.ModeEnforced,
+			TrustEpoch:        1,
+			Salt:              "pub-salt",
+			DefaultProfile:    "go-core",
+			RequiredProfiles:  []string{"go-core"},
+			RequiredVerifiers: []string{"gotest-tier2"},
+			HardFloors: oath.AssuranceDimensions{
+				MinIsolationTier:     oath.Tier2,
+				RequireVerifiedTier2: true,
+				OracleIndependence:   "protected_blackbox",
+				EvidenceKind:         "go_test_json",
+				CoverageMode:         "enumerated",
+				MinBound:             1,
+			},
+			DefaultNewCaseFloor: oath.AssuranceDimensions{
+				MinIsolationTier:     oath.Tier2,
+				RequireVerifiedTier2: true,
+				OracleIndependence:   "protected_blackbox",
+				EvidenceKind:         "go_test_json",
+				CoverageMode:         "enumerated",
+				MinBound:             1,
+			},
+			RequiredReviewQuorum: 1,
+		}
+		polBytes, _ := json.Marshal(pol)
+		signers := "pub@example.com,role=publisher " + pubPubLine + "\nagent@example.com,role=agent " + agentPubLine + "\n"
+		writeFile(t, filepath.Join(repoDir, ".oath", "policy.json"), polBytes)
+		writeFile(t, filepath.Join(repoDir, ".oath", "allowed_signers"), []byte(signers))
+		writeFile(t, filepath.Join(repoDir, "a.txt"), []byte("base\n"))
+		runGitCmd(t, repoDir, "add", ".")
+		runGitCmd(t, repoDir, "commit", "-m", "base B")
+		baseOID := runGitCmd(t, repoDir, "rev-parse", "HEAD")
+		runGitCmd(t, repoDir, "push", bareRemote, "main:refs/heads/main")
+		runGitCmd(t, repoDir, "remote", "add", "origin", "file://"+bareRemote)
+
+		runGitCmd(t, repoDir, "checkout", "-b", "c1")
+		writeFile(t, filepath.Join(repoDir, "a.txt"), []byte("c1\n"))
+		runGitCmd(t, repoDir, "add", "a.txt")
+		runGitCmd(t, repoDir, "commit", "-m", "C1")
+		c1OID := runGitCmd(t, repoDir, "rev-parse", "HEAD")
+		c1Tree := runGitCmd(t, repoDir, "rev-parse", c1OID+"^{tree}")
+
+		runGitCmd(t, repoDir, "checkout", "-b", "c2")
+		writeFile(t, filepath.Join(repoDir, "a.txt"), []byte("c2\n"))
+		runGitCmd(t, repoDir, "add", "a.txt")
+		runGitCmd(t, repoDir, "commit", "-m", "C2")
+		c2OID := runGitCmd(t, repoDir, "rev-parse", "HEAD")
+		c2Tree := runGitCmd(t, repoDir, "rev-parse", c2OID+"^{tree}")
+		runGitCmd(t, repoDir, "checkout", "main")
+
+		exp := time.Now().UTC().Add(time.Hour)
+		viewB := oath.AuthoritativeView{Mode: "git_only", BaseCommit: baseOID}
+		viewB.ViewDigest = computeViewDigest(viewB)
+		makeRec := func(base, cand, tree, ref string, waivers []string) *oath.AdmissionReceipt {
+			inv := oath.Inventory{
+				SchemaVersion: "oath.inventory/v1",
+				Profile:       "go-core",
+				Platform:      defaultPlatform(),
+				Cases: []oath.InventoryCase{{
+					ID: "example.com/pub/TestA", Suite: "example.com/pub", Leaf: "TestA",
+					Purpose: "contract", Profile: "go-core",
+					Commitment: pol.HardFloors,
+				}},
+			}
+			specDig := sha256HexStr([]byte("spec"))
+			polDig := sha256HexStr(polBytes)
+			return &oath.AdmissionReceipt{
+				SchemaVersion:        oath.SchemaVersionAdmission,
+				ProjectID:            pol.ProjectID,
+				TargetRef:            ref,
+				BaseCommit:           base,
+				CandidateCommit:      cand,
+				CandidateTree:        tree,
+				SourceManifestDigest: sha256HexStr([]byte("man")),
+				View:                 viewB,
+				ActivePolicyDigest:   polDig,
+				ProposedPolicyDigest: polDig,
+				ExpectedSpecDigest:   specDig,
+				ActualSpecDigest:     specDig,
+				TrustEpoch:           1,
+				RequiredSigners:      []string{"pub@example.com"},
+				AssignmentSnapshot:   oath.AssignmentSnapshot{SnapshotID: "s-1", AuthoritativeLookup: true},
+				RequiredProfiles:     []string{"go-core"},
+				RequiredVerifiers:    []string{"gotest-tier2"},
+				ExpectedInventory:    inv,
+				ObservedCases: []oath.ObservedCase{{
+					ID: "example.com/pub/TestA", Package: "example.com/pub", Test: "TestA", Leaf: "TestA",
+					Purpose: "contract", Status: oath.CasePass, TerminalCount: 1, Platform: defaultPlatform(), Independent: true,
+				}},
+				NextInventory:       inv,
+				SealedGroupIDs:      []string{"g1"},
+				SealedRunIDs:        []string{"r1"},
+				ImplEvidenceDigests: []string{sha256HexStr([]byte("out"))},
+				WaiverRefs:          waivers,
+				ExpiresAt:           &exp,
+				Status:              oath.StatusEligible,
+				IssuedAt:            time.Now().UTC(),
+			}
+		}
+		writeEnv := func(name string, env *oath.DSSEEnvelope) string {
+			p := filepath.Join(extDir, name)
+			raw, _ := json.MarshalIndent(env, "", "  ")
+			writeFile(t, p, raw)
+			return p
+		}
+
+		storePath := filepath.Join(extDir, "bindings.json")
+		rec1 := makeRec(baseOID, c1OID, c1Tree, "refs/heads/main", []string{"waiver-one-use"})
+		unsignedRaw, _ := json.Marshal(rec1)
+		unsignedPath := filepath.Join(extDir, "unsigned.json")
+		writeFile(t, unsignedPath, unsignedRaw)
+
+		// Unsigned receipt rejected (exit 5).
+		{
+			var out, errBuf bytes.Buffer
+			code := run([]string{"publish", "--json", "--repo", repoDir, "--receipt", unsignedPath, "--binding-store", storePath}, nil, &out, &errBuf)
+			if code != int(oath.ExitPolicyViolation) {
+				t.Fatalf("unsigned receipt must be rejected with exit 5, got %d out=%s", code, out.String())
+			}
+		}
+		// Valid signed receipt by publisher role.
+		env1, err := signAdmissionReceiptEnvelope(rec1, pubKeyID, pubPriv)
+		if err != nil {
+			t.Fatalf("sign env1: %v", err)
+		}
+		env1Path := writeEnv("env1.json", env1)
+
+		// Missing --binding-store rejected (exit 5).
+		{
+			var out, errBuf bytes.Buffer
+			code := run([]string{"publish", "--json", "--repo", repoDir, "--receipt", env1Path}, nil, &out, &errBuf)
+			if code != int(oath.ExitPolicyViolation) {
+				t.Fatalf("missing --binding-store must be rejected with exit 5, got %d out=%s", code, out.String())
+			}
+		}
+		// Trailing positional arg rejected (exit 5).
+		{
+			var out, errBuf bytes.Buffer
+			code := run([]string{"publish", "--json", "--repo", repoDir, "--receipt", env1Path, "--binding-store", storePath, "extra"}, nil, &out, &errBuf)
+			if code != int(oath.ExitPolicyViolation) {
+				t.Fatalf("trailing positional arg must be rejected with exit 5, got %d out=%s", code, out.String())
+			}
+		}
+		// Non-refs/heads/* target_ref rejected (exit 5).
+		forgedRefEnv, _ := signAdmissionReceiptEnvelope(makeRec(baseOID, c1OID, c1Tree, "refs/oath/forged", nil), pubKeyID, pubPriv)
+		forgedRefPath := writeEnv("forged_ref.json", forgedRefEnv)
+		{
+			var out, errBuf bytes.Buffer
+			code := run([]string{"publish", "--json", "--repo", repoDir, "--receipt", forgedRefPath, "--binding-store", storePath}, nil, &out, &errBuf)
+			if code != int(oath.ExitPolicyViolation) {
+				t.Fatalf("refs/oath/forged target_ref must be rejected with exit 5, got %d out=%s", code, out.String())
+			}
+		}
+		// Receipt signed by role=agent rejected (exit 5).
+		agentEnv, _ := signAdmissionReceiptEnvelope(rec1, agentKeyID, agentPriv)
+		agentPath := writeEnv("agent_env.json", agentEnv)
+		{
+			var out, errBuf bytes.Buffer
+			code := run([]string{"publish", "--json", "--repo", repoDir, "--receipt", agentPath, "--binding-store", storePath}, nil, &out, &errBuf)
+			if code != int(oath.ExitPolicyViolation) {
+				t.Fatalf("agent-signed receipt must be rejected with exit 5, got %d out=%s", code, out.String())
+			}
+		}
+		// Named local file:// remote ("origin") succeeds AND consumes waiver-one-use!
+		{
+			var out, errBuf bytes.Buffer
+			code := run([]string{"publish", "--json", "--repo", repoDir, "--receipt", env1Path, "--binding-store", storePath, "--atomic-push", "--remote", "origin"}, nil, &out, &errBuf)
+			if code != int(oath.ExitSuccess) {
+				t.Fatalf("publish via named file:// remote failed: exit=%d out=%s err=%s", code, out.String(), errBuf.String())
+			}
+		}
+		// Advance local main to C1 so we can attempt waiver replay on C1 -> C2.
+		runGitCmd(t, repoDir, "merge", "--ff-only", c1OID)
+		viewC1 := oath.AuthoritativeView{Mode: "git_only", BaseCommit: c1OID}
+		viewC1.ViewDigest = computeViewDigest(viewC1)
+		rec2 := makeRec(c1OID, c2OID, c2Tree, "refs/heads/main", []string{"waiver-one-use"})
+		rec2.View = viewC1
+		env2, _ := signAdmissionReceiptEnvelope(rec2, pubKeyID, pubPriv)
+		env2Path := writeEnv("env2.json", env2)
+		{
+			var out, errBuf bytes.Buffer
+			code := run([]string{"publish", "--json", "--repo", repoDir, "--receipt", env2Path, "--binding-store", storePath, "--atomic-push", "--remote", "origin"}, nil, &out, &errBuf)
+			if code != int(oath.ExitPolicyViolation) {
+				t.Fatalf("waiver replay must be rejected with exit 5, got %d out=%s err=%s", code, out.String(), errBuf.String())
+			}
+			var sum publishSummary
+			mustDecodeSingleJSON(t, out.Bytes(), &sum)
+			if sum.Reason != oath.ReasonWaiverAlreadyConsumed {
+				t.Fatalf("expected waiver_already_consumed, got %+v", sum)
+			}
+		}
+	})
+
+	t.Run("P2-02_AttemptHardening", func(t *testing.T) {
+		repoDir := t.TempDir()
+		runGitCmd(t, repoDir, "init", "-b", "main")
+		writeFile(t, filepath.Join(repoDir, "a.txt"), []byte("hi\n"))
+		runGitCmd(t, repoDir, "add", ".")
+		runGitCmd(t, repoDir, "commit", "-m", "init")
+
+		for _, badWS := range []string{"../evil", "foo.lock", "a/b"} {
+			var out, errBuf bytes.Buffer
+			code := run([]string{"attempt", "--json", "--repo", repoDir, "--workspace", badWS}, nil, &out, &errBuf)
+			if code != int(oath.ExitPolicyViolation) {
+				t.Fatalf("attempt --workspace %q expected exit 5, got %d out=%s", badWS, code, out.String())
+			}
+			var sum attemptSummary
+			mustDecodeSingleJSON(t, out.Bytes(), &sum)
+			if sum.Reason != oath.ReasonInvalidSignatureOrSchema {
+				t.Fatalf("attempt --workspace %q expected invalid_signature_or_schema, got %s", badWS, sum.Reason)
+			}
+		}
+		var out, errBuf bytes.Buffer
+		code := run([]string{"attempt", "--json", "--repo", repoDir, "trailing"}, nil, &out, &errBuf)
+		if code != int(oath.ExitPolicyViolation) {
+			t.Fatalf("attempt trailing arg expected exit 5, got %d out=%s", code, out.String())
+		}
+	})
+
+	t.Run("P0-12_P1-13_P2-02_FormalHardening", func(t *testing.T) {
+		extDir := t.TempDir()
+		repoDir := t.TempDir()
+		runGitCmd(t, repoDir, "init", "-b", "main")
+
+		_, attPriv, attPubLine, err := receipt.GenerateEd25519Keypair()
+		if err != nil {
+			t.Fatalf("keygen: %v", err)
+		}
+		signersRaw := []byte("attacker@evil.com,role=maintainer " + attPubLine + "\n")
+		signersPath := filepath.Join(extDir, "allowed_signers")
+		writeFile(t, signersPath, signersRaw)
+
+		challengeBytes := []byte("evil-challenge")
+		challengeDigest := sha256HexStr(challengeBytes)
+		sigPEM, err := receipt.SignSSHSIG(attPriv, oath.SSHSIGNamespaceApproval, []byte(challengeDigest))
+		if err != nil {
+			t.Fatalf("sign challenge: %v", err)
+		}
+		specDigest := sha256HexStr([]byte("spec"))
+		lcTranscript := []byte("lc-ok")
+		baseLean := func(embeddedSigners []byte, pol lean.LeanPolicy) lean.AuditSpec {
+			return lean.AuditSpec{
+				SchemaVersion:    lean.SchemaVersionAuditSpec,
+				ProjectID:        "lean-evil",
+				StatementID:      "s1",
+				SpecDigest:       specDigest,
+				ChallengeDigest:  challengeDigest,
+				ToolchainVersion: "4.37.0",
+				PinnedImports:    []string{"Mathlib.Data.Nat.Basic"},
+				TargetTheorems:   []string{"Demo.t"},
+				ProofEnvDigest:   sha256HexStr([]byte("env")),
+				Policy:           pol,
+				ChallengeAuth: lean.ChallengeAuth{
+					ChallengeBytes:    challengeBytes,
+					SignaturePEM:      sigPEM,
+					Namespace:         oath.SSHSIGNamespaceApproval,
+					AllowedSignersRaw: embeddedSigners,
+					ExpectedPrincipal: "attacker@evil.com",
+					Now:               time.Now().UTC(),
+				},
+				LeanChecker: lean.LeanCheckerEvidence{
+					Ran: true, Passed: true, Complete: true,
+					BinaryDigest: sha256HexStr([]byte("lc")), EnvironmentDigest: sha256HexStr([]byte("e")),
+					TranscriptBytes: lcTranscript, TranscriptDigest: sha256HexStr(lcTranscript),
+				},
+				Comparator: lean.ComparatorEvidence{
+					Tool: "comparator", Ran: true, Passed: true, SignatureMatched: true,
+					SpecDigest: specDigest, ChallengeDigest: challengeDigest,
+					ToolDigest: sha256HexStr([]byte("cmp")), TranscriptDigest: sha256HexStr([]byte("ct")),
+				},
+				Graph: lean.DeclGraph{
+					ToolchainVersion: "4.37.0",
+					Decls: map[string]lean.DeclNode{
+						"Demo.t": {Name: "Demo.t", Kind: "theorem", Axioms: []string{"propext"}},
+					},
+				},
+				Salt: "s", ObservableInputsDigest: sha256HexStr([]byte("o")), PolicyDigest: sha256HexStr([]byte("p")),
+				ObligationRevision: "1", RunID: "r1", ShardID: "0", VerifierID: "lv",
+				VerifierBinaryDigest: sha256HexStr([]byte("vb")), InvocationDigest: sha256HexStr([]byte("i")),
+				EnvironmentDigest: sha256HexStr([]byte("ev")), Platform: "linux/amd64",
+				Profile: "formal-design", Purpose: "theorem", Group: "g", TrustEpoch: 1,
+				TrustDomain: "ci-tier2", ActualIsolationTier: oath.Tier2,
+				ActualIsolationProps: oath.IsolationProperties{
+					EphemeralSandbox: true, ReadOnlyInputs: true, PrivateWritableOutputs: true,
+					CleanHomeTmp: true, NetworkDenied: true, ResourceLimitsEnforced: true, ExternalSupervisor: true,
+				},
+			}
+		}
+
+		// Probe 4e: embedded allowed_signers_raw rejected (exit 5).
+		p4e := filepath.Join(extDir, "p4e.json")
+		raw4e, _ := json.Marshal(baseLean(signersRaw, lean.LeanPolicy{
+			MinToolchainVersion: lean.MinLeanVersion, PermittedAxioms: lean.DefaultPermittedAxioms(), RequirePersonalSig: true,
+		}))
+		writeFile(t, p4e, raw4e)
+		{
+			var out, errBuf bytes.Buffer
+			code := run([]string{"formal", "--json", "--lean", p4e}, nil, &out, &errBuf)
+			if code != int(oath.ExitPolicyViolation) {
+				t.Fatalf("embedded allowed_signers_raw must be rejected with exit 5, got %d out=%s", code, out.String())
+			}
+		}
+
+		// Probe 4f: weakened embedded policy rejected even with external --allowed-signers (exit 5).
+		p4f := filepath.Join(extDir, "p4f.json")
+		raw4f, _ := json.Marshal(baseLean(nil, lean.LeanPolicy{
+			MinToolchainVersion:  lean.MinLeanVersion,
+			PermittedAxioms:      []string{"EvilUnsoundAxiom"},
+			PermittedAttributes:  []string{"extern"},
+			AllowUnsafeInClosure: true,
+			RequirePersonalSig:   true,
+		}))
+		writeFile(t, p4f, raw4f)
+		{
+			var out, errBuf bytes.Buffer
+			code := run([]string{"formal", "--json", "--lean", p4f, "--allowed-signers", signersPath}, nil, &out, &errBuf)
+			if code != int(oath.ExitPolicyViolation) {
+				t.Fatalf("weakened embedded policy must be rejected with exit 5, got %d out=%s", code, out.String())
+			}
+		}
+
+		// Missing both --allowed-signers and --repo+--base rejected (exit 5).
+		pClean := filepath.Join(extDir, "pclean.json")
+		rawClean, _ := json.Marshal(baseLean(nil, lean.LeanPolicy{
+			MinToolchainVersion: lean.MinLeanVersion, PermittedAxioms: lean.DefaultPermittedAxioms(), RequirePersonalSig: true,
+		}))
+		writeFile(t, pClean, rawClean)
+		{
+			var out, errBuf bytes.Buffer
+			code := run([]string{"formal", "--json", "--lean", pClean}, nil, &out, &errBuf)
+			if code != int(oath.ExitPolicyViolation) {
+				t.Fatalf("lean without trusted signers must be rejected with exit 5, got %d out=%s", code, out.String())
+			}
+		}
+
+		// --repo + --base loads trusted signers from protected base B (passes), then revocation blocks it!
+		writeFile(t, filepath.Join(repoDir, ".oath", "allowed_signers"), signersRaw)
+		runGitCmd(t, repoDir, "add", ".oath/allowed_signers")
+		runGitCmd(t, repoDir, "commit", "-m", "base signers")
+		b1 := runGitCmd(t, repoDir, "rev-parse", "HEAD")
+		{
+			var out, errBuf bytes.Buffer
+			code := run([]string{"formal", "--json", "--lean", pClean, "--repo", repoDir, "--base", b1}, nil, &out, &errBuf)
+			if code != int(oath.ExitSuccess) {
+				t.Fatalf("lean with --repo+--base failed: exit=%d out=%s err=%s", code, out.String(), errBuf.String())
+			}
+		}
+		writeFile(t, filepath.Join(repoDir, ".oath", "revocations"), signersRaw)
+		runGitCmd(t, repoDir, "add", ".oath/revocations")
+		runGitCmd(t, repoDir, "commit", "-m", "revoke signer")
+		b2 := runGitCmd(t, repoDir, "rev-parse", "HEAD")
+		{
+			var out, errBuf bytes.Buffer
+			code := run([]string{"formal", "--json", "--lean", pClean, "--repo", repoDir, "--base", b2}, nil, &out, &errBuf)
+			if code == int(oath.ExitSuccess) {
+				t.Fatalf("revoked signer on protected base B must be rejected: out=%s", out.String())
+			}
+		}
+
+		// Probe 4c: unreplayed Z3 proof returns exit 2 by default; exit 0 with --require-replay=false.
+		origF := []byte("(assert (= x 1))\n")
+		qBytes := []byte("(check-sat)\n")
+		pBytes := []byte("(z3 proof)\n")
+		tBytes := []byte("unsat\n")
+		z3Path := filepath.Join(extDir, "z3_unrep.json")
+		z3Raw, _ := json.Marshal(smt.UNSATProofEvidence{
+			Solver: smt.SolverZ3, SolverStatus: "unsat", SolverVersion: "4.13.0",
+			SolverDigest: sha256HexStr([]byte("z3")),
+			ProofBytes: pBytes, ProofDigest: sha256HexStr(pBytes),
+			OriginalFormulaBytes: origF, OriginalFormulaDigest: sha256HexStr(origF),
+			ReconstructedFormulaBytes: origF, ReconstructedFormulaDigest: sha256HexStr(origF),
+			QueryBytes: qBytes, QueryDigest: sha256HexStr(qBytes),
+			TranscriptBytes: tBytes, TranscriptDigest: sha256HexStr(tBytes),
+		})
+		writeFile(t, z3Path, z3Raw)
+		{
+			var out, errBuf bytes.Buffer
+			code := run([]string{"formal", "--json", "--smt-unsat", z3Path}, nil, &out, &errBuf)
+			if code != int(oath.ExitIncomplete) {
+				t.Fatalf("unreplayed Z3 must return exit 2 by default, got %d out=%s", code, out.String())
+			}
+			var sum formalSummary
+			mustDecodeSingleJSON(t, out.Bytes(), &sum)
+			if sum.SMTUNSAT == nil || sum.SMTUNSAT.ReplayStatus != "unreplayed" {
+				t.Fatalf("expected replay_status=unreplayed, got %+v", sum)
+			}
+		}
+		{
+			var out, errBuf bytes.Buffer
+			code := run([]string{"formal", "--json", "--smt-unsat", z3Path, "--require-replay=false"}, nil, &out, &errBuf)
+			if code != int(oath.ExitSuccess) {
+				t.Fatalf("unreplayed Z3 with --require-replay=false expected exit 0, got %d out=%s", code, out.String())
+			}
+			var sum formalSummary
+			mustDecodeSingleJSON(t, out.Bytes(), &sum)
+			if sum.SMTUNSAT == nil || sum.SMTUNSAT.ReplayStatus != "unreplayed" {
+				t.Fatalf("expected replay_status=unreplayed, got %+v", sum)
+			}
+		}
+
+		// P1-13: --smt-sat-premise wired into EvaluateSATModel.
+		modelPath := filepath.Join(extDir, "m.json")
+		writeFile(t, modelPath, []byte(`{"x": 5}`))
+		{
+			var out, errBuf bytes.Buffer
+			code := run([]string{
+				"formal", "--json",
+				"--smt-sat-formula", "(> x 0)",
+				"--smt-sat-premise", "(< x 10)",
+				"--smt-sat-model", modelPath,
+				"--smt-sat-status", "sat",
+			}, nil, &out, &errBuf)
+			if code != int(oath.ExitSuccess) {
+				t.Fatalf("SAT with satisfied premise expected exit 0, got %d out=%s", code, out.String())
+			}
+		}
+		{
+			var out, errBuf bytes.Buffer
+			code := run([]string{
+				"formal", "--json",
+				"--smt-sat-formula", "(> x 0)",
+				"--smt-sat-premise", "(> x 10)",
+				"--smt-sat-model", modelPath,
+				"--smt-sat-status", "sat",
+			}, nil, &out, &errBuf)
+			if code == int(oath.ExitSuccess) {
+				t.Fatalf("SAT with unsatisfied premise must fail, got exit 0 out=%s", out.String())
+			}
+		}
+
+		// P2-02: trailing positional arg rejected (exit 5).
+		{
+			var out, errBuf bytes.Buffer
+			code := run([]string{"formal", "--json", "--smt-unsat", z3Path, "extra"}, nil, &out, &errBuf)
+			if code != int(oath.ExitPolicyViolation) {
+				t.Fatalf("formal trailing arg expected exit 5, got %d out=%s", code, out.String())
+			}
+		}
+	})
 }

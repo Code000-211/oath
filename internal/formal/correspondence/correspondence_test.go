@@ -172,3 +172,71 @@ func TestVerifyCorrespondence_ReleaseAttestationChecks(t *testing.T) {
 		})
 	}
 }
+
+func TestVerifyCorrespondence_P1_12_BindingsAndWorkflow(t *testing.T) {
+	// Empty RequiredFixtureIDs with no explicit FixtureIDs rejected.
+	noBind := validRequest()
+	noBind.RequiredFixtureIDs = nil
+	if res, err := VerifyCorrespondence(noBind); err == nil || res.ApprovedForImplementation {
+		t.Fatalf("expected unbound single theorem rejected, got res=%+v err=%v", res, err)
+	}
+
+	// Multiple theorems without explicit FixtureIDs rejected even if RequiredFixtureIDs is set.
+	multiUnbound := validRequest()
+	multiUnbound.ModelTheorems = append(multiUnbound.ModelTheorems, ModelTheoremRef{
+		TheoremID:     "Spec.other_thm",
+		Scope:         "model",
+		Passed:        true,
+		BuildTags:     []string{"purego", "release"},
+		ConfigFlags:   map[string]string{"strict_mode": "true", "max_depth": "64"},
+		OutcomeDigest: sha256Hex("model-outcome-2"),
+	})
+	if res, err := VerifyCorrespondence(multiUnbound); err == nil || res.ApprovedForImplementation {
+		t.Fatalf("expected multiple unbound theorems rejected, got res=%+v err=%v", res, err)
+	}
+
+	// Multiple theorems WITH explicit FixtureIDs bound to passing fixtures pass.
+	multiBound := multiUnbound
+	multiBound.ModelTheorems[0].FixtureIDs = []string{"fx.formal.1"}
+	multiBound.ModelTheorems[1].FixtureIDs = []string{"fx.diff.1"}
+	if res, err := VerifyCorrespondence(multiBound); err != nil || !res.Passed || !res.ApprovedForImplementation {
+		t.Fatalf("expected explicitly bound multiple theorems to pass, got res=%+v err=%v", res, err)
+	}
+
+	// Explicit FixtureID referencing missing fixture rejected.
+	missingBound := multiBound
+	missingBound.ModelTheorems[1].FixtureIDs = []string{"fx.nonexistent"}
+	if res, err := VerifyCorrespondence(missingBound); err == nil || res.ApprovedForImplementation {
+		t.Fatalf("expected missing bound fixture rejected, got res=%+v err=%v", res, err)
+	}
+
+	// Disallowed / missing / traversal Release.WorkflowPath rejected.
+	for _, wf := range []string{"", ".github/workflows/evil.yml", "../release.yml", "/.github/workflows/release.yml"} {
+		badWF := validRequest()
+		badWF.Release.WorkflowPath = wf
+		if res, err := VerifyCorrespondence(badWF); err == nil || res.ApprovedForImplementation || len(res.ReleaseMismatches) == 0 {
+			t.Fatalf("expected workflow_path %q rejected, got res=%+v err=%v", wf, res, err)
+		}
+	}
+
+	// Custom AllowedWorkflowPaths allowlist permits matching path.
+	customWF := validRequest()
+	customWF.AllowedWorkflowPaths = []string{".github/workflows/signed-release.yml"}
+	customWF.Release.WorkflowPath = ".github/workflows/signed-release.yml"
+	if res, err := VerifyCorrespondence(customWF); err != nil || !res.Passed {
+		t.Fatalf("expected custom allowed workflow path to pass, got res=%+v err=%v", res, err)
+	}
+}
+
+func TestVerifyCorrespondence_P2_05_FailedTheoremStatus(t *testing.T) {
+	req := validRequest()
+	req.ModelTheorems[0].Passed = false
+	res, err := VerifyCorrespondence(req)
+	if err == nil || res.Passed || res.ApprovedForImplementation {
+		t.Fatalf("expected failed model theorem rejection, got res=%+v err=%v", res, err)
+	}
+	var ge *oath.GateError
+	if !errors.As(err, &ge) || ge.Status != oath.StatusFailed || ge.ReasonCode != oath.ReasonRequiredCaseFailed {
+		t.Fatalf("expected StatusFailed/ReasonRequiredCaseFailed for failed model theorem, got err=%v", err)
+	}
+}

@@ -654,6 +654,9 @@ func TestGateExitCodesAndPurity(t *testing.T) {
 		t.Fatalf("MarshalPKCS8PrivateKey: %v", err)
 	}
 	writeFile(t, maintKeyPath, pem.EncodeToMemory(&pem.Block{Type: "PRIVATE KEY", Bytes: pkcs8}))
+	if err := os.Chmod(maintKeyPath, 0o600); err != nil {
+		t.Fatalf("chmod maint key: %v", err)
+	}
 
 	waiversDir := filepath.Join(f.extDir, "waivers")
 	waiverFile := filepath.Join(waiversDir, "w1.json")
@@ -854,10 +857,14 @@ func TestWaiveAgentRoleRejected(t *testing.T) {
 	if err != nil {
 		t.Fatalf("keygen: %v", err)
 	}
+	keyPath := filepath.Join(t.TempDir(), "agent.key")
+	if err := os.WriteFile(keyPath, []byte(hex.EncodeToString(priv.Seed())), 0o600); err != nil {
+		t.Fatalf("write key: %v", err)
+	}
 	var out, errBuf bytes.Buffer
 	code := run([]string{
 		"waive", "--create", "--json",
-		"--key", hex.EncodeToString(priv.Seed()),
+		"--key", keyPath,
 		"--waiver-id", "w-agent",
 		"--base", strings.Repeat("1", 40),
 		"--candidate", strings.Repeat("2", 40),

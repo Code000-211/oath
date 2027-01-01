@@ -10,10 +10,27 @@ import (
 	"errors"
 	"fmt"
 	"strings"
+	"time"
 
+	"github.com/Code000-211/oath/internal/gitplumb"
 	"github.com/Code000-211/oath/internal/receipt"
 	"github.com/Code000-211/oath/pkg/oath"
 )
+
+// AllowedAdmissionRoles defines the authorized signer roles for speculative publication receipts.
+var AllowedAdmissionRoles = []string{"publisher", "maintainer", "owner", "security"}
+
+// AllowedProofRoles defines the authorized signer roles for monotonic bisection proofs.
+var AllowedProofRoles = []string{"verifier", "publisher", "maintainer", "owner", "security"}
+
+// EngineConfig configures Engine with trust anchors for AdmissionReceipt and MonotonicProof verification.
+type EngineConfig struct {
+	Git              oath.GitPlumbing
+	Policy           oath.PolicyEngine
+	AllowedSigners   []oath.SignerIdentity
+	ActiveTrustEpoch oath.Counter
+	NowFn            func() time.Time
+}
 
 // ErrMonotonicProofRequired is returned when callers ask to force bisection
 // without an independently established monotonic failure predicate.
@@ -33,7 +50,8 @@ type StackedTransition struct {
 	ApprovedAdditions   []oath.InventoryCase
 	ObservedCases       []oath.ObservedCase
 	ObservedByCandidate bool
-	Receipt             *oath.AdmissionReceipt // optional signed receipt for ordered publication
+	Receipt             *oath.AdmissionReceipt // optional parsed copy checked against ReceiptEnvelope
+	ReceiptEnvelope     *oath.DSSEEnvelope     // mandatory DSSE-signed AdmissionReceipt for PublishOrdered
 	Revision            int
 }
 
@@ -58,16 +76,21 @@ type TransitionEvalResult struct {
 
 // MonotonicProof attests that a failure predicate has been independently
 // established to be monotonic over stack prefixes (once prefix i fails, all
-// prefixes j >= i fail).
+// prefixes j >= i fail). SignaturePEM must be a valid SSHSIG signature over
+// the canonical proof digest under oath.SSHSIGNamespaceSpec by an authorized signer.
 type MonotonicProof struct {
 	VerifiedMonotonic bool   `json:"verified_monotonic"`
 	ProofID           string `json:"proof_id"`
 	Method            string `json:"method"`
 	DomainDigest      string `json:"domain_digest"`
 	AttestedBy        string `json:"attested_by"`
+	KeyID             string `json:"key_id,omitempty"`
+	SignaturePEM      string `json:"signature_pem,omitempty"`
 }
 
-// Valid reports whether the monotonic proof is complete and verified.
+// Valid reports whether the monotonic proof fields are structurally complete and verified.
+// Cryptographic verification against allowed signers and stack domain digest is enforced
+// by Engine.BisectFailure.
 func (p *MonotonicProof) Valid() bool {
 	if p == nil || !p.VerifiedMonotonic {
 		return false
@@ -75,7 +98,43 @@ func (p *MonotonicProof) Valid() bool {
 	return strings.TrimSpace(p.ProofID) != "" &&
 		strings.TrimSpace(p.Method) != "" &&
 		strings.TrimSpace(p.DomainDigest) != "" &&
-		strings.TrimSpace(p.AttestedBy) != ""
+		strings.TrimSpace(p.AttestedBy) != "" &&
+		strings.TrimSpace(p.SignaturePEM) != ""
+}
+
+// MonotonicProofDigest returns the canonical SHA-256 digest signed by SSHSIG
+// for a MonotonicProof (excluding KeyID and SignaturePEM).
+func MonotonicProofDigest(p *MonotonicProof) (string, error) {
+	if p == nil {
+		return "", errors.New("speculation: proof must not be nil")
+	}
+	return receipt.SHA256Canonical(struct {
+		VerifiedMonotonic bool   `json:"verified_monotonic"`
+		ProofID           string `json:"proof_id"`
+		Method            string `json:"method"`
+		DomainDigest      string `json:"domain_digest"`
+		AttestedBy        string `json:"attested_by"`
+	}{
+		VerifiedMonotonic: p.VerifiedMonotonic,
+		ProofID:           p.ProofID,
+		Method:            p.Method,
+		DomainDigest:      p.DomainDigest,
+		AttestedBy:        p.AttestedBy,
+	})
+}
+
+// StackDomainDigest computes the canonical SHA-256 domain digest binding a
+// MonotonicProof to the exact evaluated speculative stack.
+func StackDomainDigest(stack []StackedTransition) (string, error) {
+	digests := make([]string, 0, len(stack))
+	for _, tr := range stack {
+		d, err := transitionInputDigest(tr)
+		if err != nil {
+			return "", err
+		}
+		digests = append(digests, d)
+	}
+	return receipt.SHA256Canonical(digests)
 }
 
 // FailurePredicate evaluates whether a stack prefix fails.
@@ -103,19 +162,57 @@ type PublishResult struct {
 // Engine evaluates, invalidates, publishes, and (when proven monotonic) bisects
 // bounded speculative transition stacks.
 type Engine struct {
-	git oath.GitPlumbing
-	pol oath.PolicyEngine
+	git              oath.GitPlumbing
+	pol              oath.PolicyEngine
+	allowedSigners   []oath.SignerIdentity
+	activeTrustEpoch oath.Counter
+	nowFn            func() time.Time
 }
 
 // NewEngine creates a SpeculationEngine using existing locked oath interfaces.
+// Call SetTrustConfig or use NewEngineWithConfig before PublishOrdered or
+// verified monotonic BisectFailure (both fail closed without allowed signers).
 func NewEngine(git oath.GitPlumbing, pol oath.PolicyEngine) (*Engine, error) {
-	if git == nil {
+	return NewEngineWithConfig(EngineConfig{
+		Git:    git,
+		Policy: pol,
+	})
+}
+
+// NewEngineWithConfig creates a SpeculationEngine with role-scoped allowed signers
+// and active trust epoch.
+func NewEngineWithConfig(cfg EngineConfig) (*Engine, error) {
+	if cfg.Git == nil {
 		return nil, errors.New("speculation: GitPlumbing must not be nil")
 	}
-	if pol == nil {
+	if cfg.Policy == nil {
 		return nil, errors.New("speculation: PolicyEngine must not be nil")
 	}
-	return &Engine{git: git, pol: pol}, nil
+	nowFn := cfg.NowFn
+	if nowFn == nil {
+		nowFn = func() time.Time { return time.Now().UTC() }
+	}
+	var signers []oath.SignerIdentity
+	if len(cfg.AllowedSigners) > 0 {
+		signers = append([]oath.SignerIdentity(nil), cfg.AllowedSigners...)
+	}
+	return &Engine{
+		git:              cfg.Git,
+		pol:              cfg.Policy,
+		allowedSigners:   signers,
+		activeTrustEpoch: cfg.ActiveTrustEpoch,
+		nowFn:            nowFn,
+	}, nil
+}
+
+// SetTrustConfig configures allowed signers and active trust epoch on Engine.
+func (e *Engine) SetTrustConfig(allowedSigners []oath.SignerIdentity, activeTrustEpoch oath.Counter) {
+	if len(allowedSigners) > 0 {
+		e.allowedSigners = append([]oath.SignerIdentity(nil), allowedSigners...)
+	} else {
+		e.allowedSigners = nil
+	}
+	e.activeTrustEpoch = activeTrustEpoch
 }
 
 // EvaluateStack evaluates S1..Sk in order:
@@ -282,11 +379,28 @@ func (e *Engine) EvaluateStack(
 		}
 
 		// Determine pass/fail strictly from both classification and inventory reconciliation.
+		// Fail closed: ONLY ordinary and pre_authorized diffs may pass without approval.
 		res.Passed = true
-		if diffClass.Class == oath.ChangeClassPolicyViolation || diffClass.Class == oath.ChangeClassInconclusive {
+		if diffClass.Class != oath.ChangeClassOrdinary && diffClass.Class != oath.ChangeClassPreAuthorized {
 			res.Passed = false
-			res.ReasonCode = oath.ReasonPolicyViolation
+			if diffClass.Class == oath.ChangeClassReviewRequired {
+				res.ReasonCode = oath.ReasonControlChangeUnapproved
+			} else {
+				res.ReasonCode = oath.ReasonPolicyViolation
+			}
 			res.Findings = append(res.Findings, diffClass.ProhibitedFindings...)
+			for _, dec := range diffClass.ReviewReasons {
+				res.Findings = append(res.Findings, oath.DiagnosticFinding{
+					ReasonCode: oath.SafeReasonCode(dec.ReasonCode),
+					Path:       dec.ID,
+				})
+			}
+			if len(res.Findings) == 0 {
+				res.Findings = append(res.Findings, oath.DiagnosticFinding{
+					ReasonCode: res.ReasonCode,
+					Path:       tr.ID,
+				})
+			}
 		} else if !invRes.Passed {
 			res.Passed = false
 			res.ReasonCode = classifyInvFailure(invRes)
@@ -324,7 +438,10 @@ func (e *Engine) EvaluateStack(
 }
 
 // PublishOrdered publishes validated transitions strictly in order (S1 before
-// S2 ...), verifying each landed commit's tree matches the signed candidate tree.
+// S2 ...), enforcing protected branch refs/heads/*, exact results[i]-to-stack[i]
+// binding, exact sole parent CommitParents(C) == [expectedBase], and a mandatory
+// DSSE-signed, validated AdmissionReceipt matching targetRef, commits, tree,
+// active trust epoch, and non-expired expires_at.
 func (e *Engine) PublishOrdered(
 	ctx context.Context,
 	targetRef string,
@@ -335,6 +452,15 @@ func (e *Engine) PublishOrdered(
 	if len(results) != len(stack) {
 		return nil, errors.New("speculation: results and stack length mismatch")
 	}
+	if !strings.HasPrefix(targetRef, "refs/heads/") || !gitplumb.IsValidGitRefName(targetRef) {
+		return nil, oath.NewGateError(oath.StatusPolicyViolation, oath.ReasonInvalidSignatureOrSchema,
+			fmt.Sprintf("target_ref %q must be a valid protected branch ref under refs/heads/", targetRef), false, nil)
+	}
+	if len(e.allowedSigners) == 0 {
+		return nil, oath.NewGateError(oath.StatusPolicyViolation, oath.ReasonInvalidSignatureOrSchema,
+			"publish refused: no allowed signers configured for admission receipt verification", false, nil)
+	}
+	now := e.nowFn()
 	pub := &PublishResult{}
 	expectedBase := initialBaseOID
 
@@ -345,6 +471,12 @@ func (e *Engine) PublishOrdered(
 			pub.ReasonCode = oath.SafeReasonCode(res.ReasonCode)
 			return pub, oath.NewGateError(oath.StatusFailed, pub.ReasonCode,
 				fmt.Sprintf("cannot publish transition %q or dependent suffixes: failed evaluation", tr.ID), false, nil)
+		}
+		if res.ID != tr.ID || res.BaseCommit != tr.BaseCommit || res.CandidateCommit != tr.CandidateCommit {
+			pub.FailedID = tr.ID
+			pub.ReasonCode = oath.ReasonAuthoritativeConflict
+			return pub, oath.NewGateError(oath.StatusPolicyViolation, oath.ReasonAuthoritativeConflict,
+				fmt.Sprintf("results[%d] does not match stack[%d] (%q)", i, i, tr.ID), false, nil)
 		}
 		if tr.BaseCommit != expectedBase {
 			pub.FailedID = tr.ID
@@ -365,10 +497,16 @@ func (e *Engine) PublishOrdered(
 				fmt.Sprintf("target ref %s at %s, expected %s", targetRef, liveOID, expectedBase), false, nil)
 		}
 
-		// Verify commit tree matches signed candidate tree.
+		// Verify commit tree matches signed candidate tree and evaluation result.
 		actualTree, err := e.git.CommitTree(ctx, tr.CandidateCommit)
 		if err != nil {
 			return pub, err
+		}
+		if res.CandidateTree != actualTree {
+			pub.FailedID = tr.ID
+			pub.ReasonCode = oath.ReasonAuthoritativeConflict
+			return pub, oath.NewGateError(oath.StatusPolicyViolation, oath.ReasonAuthoritativeConflict,
+				fmt.Sprintf("transition %q evaluated tree %s != actual tree %s", tr.ID, res.CandidateTree, actualTree), false, nil)
 		}
 		if tr.CandidateTree != "" && actualTree != tr.CandidateTree {
 			pub.FailedID = tr.ID
@@ -376,15 +514,89 @@ func (e *Engine) PublishOrdered(
 			return pub, oath.NewGateError(oath.StatusPolicyViolation, oath.ReasonAuthoritativeConflict,
 				fmt.Sprintf("transition %q tree %s != expected %s", tr.ID, actualTree, tr.CandidateTree), false, nil)
 		}
+
+		// Enforce exact sole parent: CommitParents(C) == [expectedBase] (R49).
+		parents, err := e.git.CommitParents(ctx, tr.CandidateCommit)
+		if err != nil {
+			pub.FailedID = tr.ID
+			pub.ReasonCode = oath.ReasonInfraFault
+			return pub, fmt.Errorf("speculation: commit parents %s: %w", tr.CandidateCommit, err)
+		}
+		if len(parents) != 1 || parents[0] != expectedBase {
+			pub.FailedID = tr.ID
+			pub.ReasonCode = oath.ReasonSpecMismatch
+			return pub, oath.NewGateError(oath.StatusPolicyViolation, oath.ReasonSpecMismatch,
+				fmt.Sprintf("transition %q candidate %s must have exact sole parent %s, got %v", tr.ID, tr.CandidateCommit, expectedBase, parents), false, nil)
+		}
+
+		// Mandatory DSSE-signed and validated AdmissionReceipt.
+		if tr.ReceiptEnvelope == nil {
+			pub.FailedID = tr.ID
+			pub.ReasonCode = oath.ReasonInvalidSignatureOrSchema
+			return pub, oath.NewGateError(oath.StatusPolicyViolation, oath.ReasonInvalidSignatureOrSchema,
+				fmt.Sprintf("transition %q missing required DSSE-signed AdmissionReceipt envelope", tr.ID), false, nil)
+		}
+		stmt, _, err := receipt.VerifyEnvelopeQuorum(
+			tr.ReceiptEnvelope,
+			oath.SSHSIGNamespaceAdmission,
+			e.allowedSigners,
+			AllowedAdmissionRoles,
+			1,
+			now,
+		)
+		if err != nil {
+			pub.FailedID = tr.ID
+			pub.ReasonCode = oath.ReasonInvalidSignatureOrSchema
+			return pub, err
+		}
+		if stmt.PredicateType != oath.PredicateTypeAdmission {
+			pub.FailedID = tr.ID
+			pub.ReasonCode = oath.ReasonInvalidSignatureOrSchema
+			return pub, oath.NewGateError(oath.StatusPolicyViolation, oath.ReasonInvalidSignatureOrSchema,
+				fmt.Sprintf("transition %q expected predicateType %q, got %q", tr.ID, oath.PredicateTypeAdmission, stmt.PredicateType), false, nil)
+		}
+		rec, err := receipt.ValidateAdmissionReceipt(stmt.Predicate)
+		if err != nil {
+			pub.FailedID = tr.ID
+			pub.ReasonCode = oath.ReasonInvalidSignatureOrSchema
+			return pub, err
+		}
+		if rec.ExpiresAt == nil {
+			pub.FailedID = tr.ID
+			pub.ReasonCode = oath.ReasonInvalidSignatureOrSchema
+			return pub, oath.NewGateError(oath.StatusPolicyViolation, oath.ReasonInvalidSignatureOrSchema,
+				fmt.Sprintf("transition %q admission receipt missing expires_at", tr.ID), false, nil)
+		}
+		if now.After(*rec.ExpiresAt) {
+			pub.FailedID = tr.ID
+			pub.ReasonCode = oath.ReasonAuthoritativeConflict
+			return pub, oath.NewGateError(oath.StatusStale, oath.ReasonAuthoritativeConflict,
+				fmt.Sprintf("transition %q admission receipt expired", tr.ID), false, nil)
+		}
+		if e.activeTrustEpoch == 0 || rec.TrustEpoch != e.activeTrustEpoch {
+			pub.FailedID = tr.ID
+			pub.ReasonCode = oath.ReasonAuthoritativeConflict
+			return pub, oath.NewGateError(oath.StatusPolicyViolation, oath.ReasonAuthoritativeConflict,
+				fmt.Sprintf("transition %q receipt trust_epoch %d != active %d", tr.ID, rec.TrustEpoch, e.activeTrustEpoch), false, nil)
+		}
+		if rec.Status != oath.StatusEligible ||
+			rec.TargetRef != targetRef ||
+			rec.BaseCommit != tr.BaseCommit ||
+			rec.CandidateCommit != tr.CandidateCommit ||
+			rec.CandidateTree != actualTree {
+			pub.FailedID = tr.ID
+			pub.ReasonCode = oath.ReasonAuthoritativeConflict
+			return pub, oath.NewGateError(oath.StatusPolicyViolation, oath.ReasonAuthoritativeConflict,
+				fmt.Sprintf("transition %q receipt does not match target/commit/tree", tr.ID), false, nil)
+		}
 		if tr.Receipt != nil {
-			if tr.Receipt.Status != oath.StatusEligible ||
-				tr.Receipt.BaseCommit != tr.BaseCommit ||
-				tr.Receipt.CandidateCommit != tr.CandidateCommit ||
-				tr.Receipt.CandidateTree != actualTree {
+			envDig, err1 := receipt.SHA256Canonical(rec)
+			rawDig, err2 := receipt.SHA256Canonical(tr.Receipt)
+			if err1 != nil || err2 != nil || envDig != rawDig {
 				pub.FailedID = tr.ID
 				pub.ReasonCode = oath.ReasonAuthoritativeConflict
 				return pub, oath.NewGateError(oath.StatusPolicyViolation, oath.ReasonAuthoritativeConflict,
-					fmt.Sprintf("transition %q receipt does not match candidate commit/tree", tr.ID), false, nil)
+					fmt.Sprintf("transition %q receipt field does not match signed envelope", tr.ID), false, nil)
 			}
 		}
 
@@ -433,8 +645,8 @@ func (e *Engine) BisectFailure(
 		return &BisectionResult{FirstFailingIndex: -1}, nil
 	}
 
-	if !proof.Valid() {
-		// Refuse bisection; perform complete sequential evaluation instead.
+	if !e.verifyMonotonicProof(proof, stack) {
+		// Refuse bisection; perform complete sequential evaluation AND return ErrMonotonicProofRequired.
 		out := &BisectionResult{
 			UsedBisection:     false,
 			RefusedReason:     "monotonic_proof_required",
@@ -455,7 +667,7 @@ func (e *Engine) BisectFailure(
 					out.FirstFailingID = stack[i].ID
 				}
 			}
-			return out, nil
+			return out, ErrMonotonicProofRequired
 		}
 		res, _, err := e.EvaluateStack(ctx, initialAccepted, stack, nil)
 		if err != nil {
@@ -470,7 +682,7 @@ func (e *Engine) BisectFailure(
 				break
 			}
 		}
-		return out, nil
+		return out, ErrMonotonicProofRequired
 	}
 
 	if predicate == nil {
@@ -517,12 +729,116 @@ func (e *Engine) BisectFailure(
 	return out, nil
 }
 
+func (e *Engine) verifyMonotonicProof(proof *MonotonicProof, stack []StackedTransition) bool {
+	if !proof.Valid() || len(e.allowedSigners) == 0 {
+		return false
+	}
+	stackDigest, err := StackDomainDigest(stack)
+	if err != nil || proof.DomainDigest != stackDigest {
+		return false
+	}
+	proofDigest, err := MonotonicProofDigest(proof)
+	if err != nil {
+		return false
+	}
+	now := e.nowFn()
+	sigPEM := []byte(proof.SignaturePEM)
+	msg := []byte(proofDigest)
+	for _, signer := range e.allowedSigners {
+		if signer.Revoked {
+			continue
+		}
+		if signer.ValidAfter != nil && now.Before(*signer.ValidAfter) {
+			continue
+		}
+		if signer.ValidBefore != nil && !now.Before(*signer.ValidBefore) {
+			continue
+		}
+		if len(signer.Namespaces) > 0 {
+			okNS := false
+			for _, ns := range signer.Namespaces {
+				if ns == oath.SSHSIGNamespaceSpec {
+					okNS = true
+					break
+				}
+			}
+			if !okNS {
+				continue
+			}
+		}
+		okRole := false
+		for _, r := range AllowedProofRoles {
+			if signer.Role == r {
+				okRole = true
+				break
+			}
+		}
+		if !okRole {
+			continue
+		}
+		pub, derivedKeyID, err := receipt.ParseOpenSSHPublicKey(signer.PublicKey)
+		if err != nil {
+			continue
+		}
+		if proof.KeyID != "" && proof.KeyID != signer.KeyID && proof.KeyID != derivedKeyID {
+			continue
+		}
+		if receipt.VerifySSHSIG(sigPEM, pub, oath.SSHSIGNamespaceSpec, msg) == nil {
+			// Verify AttestedBy matches the verified signer principal when set.
+			if proof.AttestedBy == signer.Principal {
+				// Also ensure this key is not globally revoked anywhere in allowedSigners.
+				revoked := false
+				for _, cand := range e.allowedSigners {
+					if !cand.Revoked {
+						continue
+					}
+					if _, rID, err := receipt.ParseOpenSSHPublicKey(cand.PublicKey); err == nil && rID == derivedKeyID {
+						revoked = true
+						break
+					}
+				}
+				if !revoked {
+					return true
+				}
+			}
+		}
+	}
+	return false
+}
+
 func transitionInputDigest(tr StackedTransition) (string, error) {
+	var policyDigest string
+	if tr.Policy != nil {
+		d, err := receipt.SHA256Canonical(tr.Policy)
+		if err != nil {
+			return "", err
+		}
+		policyDigest = d
+	}
+	var receiptDigest string
+	if tr.Receipt != nil {
+		d, err := receipt.SHA256Canonical(tr.Receipt)
+		if err != nil {
+			return "", err
+		}
+		receiptDigest = d
+	}
+	var envelopeDigest string
+	if tr.ReceiptEnvelope != nil {
+		d, err := receipt.SHA256Canonical(tr.ReceiptEnvelope)
+		if err != nil {
+			return "", err
+		}
+		envelopeDigest = d
+	}
 	return receipt.SHA256Canonical(struct {
 		ID                  string               `json:"id"`
 		BaseCommit          string               `json:"base_commit"`
 		CandidateCommit     string               `json:"candidate_commit"`
 		CandidateTree       string               `json:"candidate_tree,omitempty"`
+		PolicyDigest        string               `json:"policy_digest,omitempty"`
+		ReceiptDigest       string               `json:"receipt_digest,omitempty"`
+		EnvelopeDigest      string               `json:"envelope_digest,omitempty"`
 		Platform            string               `json:"platform"`
 		Revision            int                  `json:"revision"`
 		SignedRequirements  oath.Inventory       `json:"signed_requirements"`
@@ -536,6 +852,9 @@ func transitionInputDigest(tr StackedTransition) (string, error) {
 		BaseCommit:          tr.BaseCommit,
 		CandidateCommit:     tr.CandidateCommit,
 		CandidateTree:       tr.CandidateTree,
+		PolicyDigest:        policyDigest,
+		ReceiptDigest:       receiptDigest,
+		EnvelopeDigest:      envelopeDigest,
 		Platform:            tr.Platform,
 		Revision:            tr.Revision,
 		SignedRequirements:  tr.SignedRequirements,
