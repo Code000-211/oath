@@ -182,17 +182,59 @@ func computeSpecDigest(polEngine oath.PolicyEngine, pol *oath.Policy, manifest *
 func isPathInsideDir(path, dir string) bool {
 	absPath, err := filepath.Abs(path)
 	if err != nil {
-		return false
+		return true // fail closed
 	}
 	absDir, err := filepath.Abs(dir)
 	if err != nil {
-		return false
+		return true // fail closed
 	}
+	if checkLexicalInside(absPath, absDir) {
+		return true
+	}
+	// P0-R3: Also resolve symlinks via EvalSymlinks (walking up to longest existing ancestor)
+	// so external symlinks pointing into the candidate repository cannot bypass the guard.
+	resDir, err := resolvePathThroughSymlinks(absDir)
+	if err != nil {
+		return true // fail closed
+	}
+	resPath, err := resolvePathThroughSymlinks(absPath)
+	if err != nil {
+		return true // fail closed
+	}
+	return checkLexicalInside(resPath, resDir)
+}
+
+func checkLexicalInside(absPath, absDir string) bool {
 	rel, err := filepath.Rel(absDir, absPath)
 	if err != nil {
-		return false
+		return true // fail closed
 	}
 	return rel == "." || (!strings.HasPrefix(rel, ".."+string(filepath.Separator)) && rel != "..")
+}
+
+func resolvePathThroughSymlinks(absPath string) (string, error) {
+	if resolved, err := filepath.EvalSymlinks(absPath); err == nil {
+		return resolved, nil
+	} else if !errors.Is(err, os.ErrNotExist) {
+		return "", err
+	}
+	// Walk up to the longest existing ancestor and re-join remaining segments.
+	var suffix []string
+	cur := absPath
+	for {
+		parent := filepath.Dir(cur)
+		if parent == cur {
+			return absPath, nil
+		}
+		suffix = append([]string{filepath.Base(cur)}, suffix...)
+		cur = parent
+		if resolved, err := filepath.EvalSymlinks(cur); err == nil {
+			parts := append([]string{resolved}, suffix...)
+			return filepath.Join(parts...), nil
+		} else if !errors.Is(err, os.ErrNotExist) {
+			return "", err
+		}
+	}
 }
 
 // isPolicyWeaker reports whether override weakens any mandatory control or floor
@@ -428,11 +470,17 @@ func loadOracles(
 	}
 
 	if explicitPath != "" {
-		if baseExists && mode == oath.ModeEnforced {
+		// P0-R3: In ModeEnforced (B2), disallow unsigned --oracles overrides completely
+		// (matching --allowed-signers and --policy: oracle controls must come from protected B).
+		if mode == oath.ModeEnforced {
 			return nil, oath.NewGateError(oath.StatusPolicyViolation, oath.ReasonPolicyViolation,
-				"--oracles cannot override existing .oath/oracles.json on protected base B in mode B2", false, nil)
+				"--oracles override is forbidden in mode B2; commit .oath/oracles.json on protected base B", false, nil)
 		}
-		if !baseExists && gp != nil && isPathInsideDir(explicitPath, gp.RepoRoot()) {
+		if baseExists {
+			return nil, oath.NewGateError(oath.StatusPolicyViolation, oath.ReasonPolicyViolation,
+				"--oracles cannot override existing .oath/oracles.json on protected base B", false, nil)
+		}
+		if gp != nil && isPathInsideDir(explicitPath, gp.RepoRoot()) {
 			return nil, oath.NewGateError(oath.StatusPolicyViolation, oath.ReasonPolicyViolation,
 				"candidate-tree oracles file cannot authorize itself", false, nil)
 		}

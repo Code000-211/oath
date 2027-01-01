@@ -469,6 +469,9 @@ type VerifierOutcome struct {
 	ActualIsolationProps     IsolationProperties  `json:"actual_isolation_props"`
 	TrustDomain              string               `json:"trust_domain"`
 	EvidenceKind             string               `json:"evidence_kind"`
+	CoverageMode             string               `json:"coverage_mode,omitempty"`
+	ToolchainConstraint      string               `json:"toolchain_constraint,omitempty"`
+	ProofFormat              string               `json:"proof_format,omitempty"`
 	OracleIndependence       string               `json:"oracle_independence"`
 	IndependentObserver      bool                 `json:"independent_observer"`
 	Complete                 bool                 `json:"complete"`

@@ -1,9 +1,13 @@
 package review
 
 import (
+	"encoding/json"
 	"fmt"
+	"slices"
+	"strings"
 	"time"
 
+	"github.com/Code000-211/oath/internal/receipt"
 	"github.com/Code000-211/oath/pkg/oath"
 )
 
@@ -287,4 +291,106 @@ func resolveNoDelta(res *oath.HandoffResolution, parentSpecDigest, actualSpec st
 	res.ReasonCode = oath.ReasonOK
 	res.NeedsSpecChange = false
 	return res
+}
+
+// AssignmentApprovalPayload produces the canonical RFC 8785 JSON payload signed
+// by a human approver's SSHSIG AuthorizationProof (P1-R3).
+func AssignmentApprovalPayload(rec oath.AssignmentRecord) ([]byte, error) {
+	payload := struct {
+		Key                  oath.AssignmentKey   `json:"key"`
+		Scope                string               `json:"scope"`
+		Revision             oath.Counter         `json:"revision"`
+		State                oath.AssignmentState `json:"state"`
+		Actor                string               `json:"actor"`
+		ActorRole            string               `json:"actor_role"`
+		EventID              string               `json:"event_id"`
+		ParentSpecDigest     string               `json:"parent_spec_digest"`
+		ProposalDigest       string               `json:"proposal_digest,omitempty"`
+		CanonicalDeltaDigest string               `json:"canonical_delta_digest,omitempty"`
+		EffectiveSpecDigest  string               `json:"effective_spec_digest,omitempty"`
+		RenderedRevisionHash string               `json:"rendered_revision_hash,omitempty"`
+	}{
+		Key:                  rec.Key,
+		Scope:                rec.Scope,
+		Revision:             rec.Revision,
+		State:                rec.State,
+		Actor:                rec.Actor,
+		ActorRole:            rec.ActorRole,
+		EventID:              rec.EventID,
+		ParentSpecDigest:     rec.ParentSpecDigest,
+		ProposalDigest:       rec.ProposalDigest,
+		CanonicalDeltaDigest: rec.CanonicalDeltaDigest,
+		EffectiveSpecDigest:  rec.EffectiveSpecDigest,
+		RenderedRevisionHash: rec.RenderedRevisionHash,
+	}
+	raw, err := json.Marshal(payload)
+	if err != nil {
+		return nil, err
+	}
+	return receipt.CanonicalizeJSON(raw)
+}
+
+// VerifyAssignmentApprovalProof cryptographically verifies rec.AuthorizationProof
+// against allowed_signers (enforcing global revocation, namespace, validity window,
+// human role allowlist, and principal match with rec.Actor — P1-R3).
+func VerifyAssignmentApprovalProof(rec oath.AssignmentRecord, allowed []oath.SignerIdentity, now time.Time) error {
+	proof := strings.TrimSpace(rec.AuthorizationProof)
+	if proof == "" {
+		return oath.NewGateError(oath.StatusPolicyViolation, oath.ReasonAssignmentInvalid, "missing assignment authorization_proof", false, nil)
+	}
+	if !isAllowedHumanRole(rec.ActorRole) {
+		return oath.NewGateError(oath.StatusPolicyViolation, oath.ReasonAssignmentInvalid, fmt.Sprintf("unauthorized assignment actor_role %q", rec.ActorRole), false, nil)
+	}
+	if now.IsZero() {
+		now = time.Now().UTC()
+	}
+	msg, err := AssignmentApprovalPayload(rec)
+	if err != nil {
+		return oath.NewGateError(oath.StatusPolicyViolation, oath.ReasonAssignmentInvalid, "canonicalize assignment approval payload", false, err)
+	}
+
+	revokedKeys := make(map[string]bool)
+	for _, s := range allowed {
+		if !s.Revoked {
+			continue
+		}
+		if _, keyID, err := receipt.ParseOpenSSHPublicKey(s.PublicKey); err == nil {
+			revokedKeys[keyID] = true
+		}
+	}
+
+	var matchedRevoked bool
+	for _, s := range allowed {
+		pub, keyID, err := receipt.ParseOpenSSHPublicKey(s.PublicKey)
+		if err != nil {
+			continue
+		}
+		if err := receipt.VerifySSHSIG([]byte(proof), pub, oath.SSHSIGNamespaceApproval, msg); err != nil {
+			continue
+		}
+		if s.Revoked || revokedKeys[keyID] {
+			matchedRevoked = true
+			continue
+		}
+		if !isAllowedHumanRole(s.Role) {
+			continue
+		}
+		if len(s.Namespaces) > 0 && !slices.Contains(s.Namespaces, oath.SSHSIGNamespaceApproval) {
+			continue
+		}
+		if s.ValidAfter != nil && now.Before(*s.ValidAfter) {
+			continue
+		}
+		if s.ValidBefore != nil && !now.Before(*s.ValidBefore) {
+			continue
+		}
+		if s.Principal != rec.Actor {
+			continue
+		}
+		return nil
+	}
+	if matchedRevoked {
+		return oath.NewGateError(oath.StatusPolicyViolation, oath.ReasonAssignmentInvalid, "assignment authorization_proof signed by revoked key", false, nil)
+	}
+	return oath.NewGateError(oath.StatusPolicyViolation, oath.ReasonAssignmentInvalid, "assignment authorization_proof failed cryptographic SSHSIG verification against allowed_signers", false, nil)
 }

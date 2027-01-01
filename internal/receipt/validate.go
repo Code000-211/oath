@@ -383,30 +383,58 @@ func ValidateWaiverCryptoContext(
 	if actualSpecDigest != "" && waiver.NewSpecDigest != actualSpecDigest {
 		return oath.NewGateError(oath.StatusPolicyViolation, oath.ReasonWaiverInvalid, "waiver new_spec_digest does not match actual candidate spec digest", false, nil)
 	}
-	if len(verifiedSigners) > 0 {
-		distinct := make(map[string]oath.SignerIdentity, len(verifiedSigners))
-		primaryMatched := false
-		for _, s := range verifiedSigners {
-			if s.Revoked || !AllowedWaiverRoles[strings.ToLower(strings.TrimSpace(s.Role))] {
-				continue
+	// P0-R4: Cryptographic signer verification is MANDATORY (never fail open on empty verifiedSigners).
+	if len(verifiedSigners) == 0 {
+		return oath.NewGateError(oath.StatusPolicyViolation, oath.ReasonWaiverInvalid, "missing cryptographically verified waiver signers", false, nil)
+	}
+	distinctPrincipals := make(map[string]oath.SignerIdentity, len(verifiedSigners))
+	distinctKeys := make(map[string]bool, len(verifiedSigners))
+	primaryMatched := false
+	for _, s := range verifiedSigners {
+		if s.Revoked || !AllowedWaiverRoles[strings.ToLower(strings.TrimSpace(s.Role))] {
+			continue
+		}
+		keyKey := s.KeyID
+		if keyKey == "" {
+			keyKey = s.PublicKey
+		}
+		if keyKey != "" && distinctKeys[keyKey] {
+			continue
+		}
+		if keyKey != "" {
+			distinctKeys[keyKey] = true
+		}
+		distinctPrincipals[s.Principal] = s
+		if s.Principal == waiver.SignerID && strings.EqualFold(s.Role, waiver.SignerRole) {
+			primaryMatched = true
+		}
+	}
+	if !primaryMatched {
+		return oath.NewGateError(oath.StatusPolicyViolation, oath.ReasonWaiverInvalid, fmt.Sprintf("waiver signer_id %q (role %q) not matched by verified cryptographic signer", waiver.SignerID, waiver.SignerRole), false, nil)
+	}
+	minQ := int(pol.RequiredReviewQuorum)
+	if minQ < 1 {
+		minQ = 1
+	}
+	if len(distinctPrincipals) < minQ {
+		return oath.NewGateError(oath.StatusPolicyViolation, oath.ReasonWaiverInvalid, fmt.Sprintf("cryptographically verified waiver signer quorum %d below required %d", len(distinctPrincipals), minQ), false, nil)
+	}
+	// Reconcile verified principals against declared QuorumSigners when quorum is declared.
+	if len(waiver.QuorumSigners) > 0 {
+		declared := make(map[string]bool, len(waiver.QuorumSigners))
+		for _, q := range waiver.QuorumSigners {
+			if trimmed := strings.TrimSpace(q); trimmed != "" {
+				declared[trimmed] = true
 			}
-			distinct[s.Principal] = s
-			if s.Principal == waiver.SignerID && strings.EqualFold(s.Role, waiver.SignerRole) {
-				primaryMatched = true
+		}
+		matchedQuorum := 0
+		for principal := range distinctPrincipals {
+			if declared[principal] {
+				matchedQuorum++
 			}
 		}
-		if !primaryMatched {
-			return oath.NewGateError(oath.StatusPolicyViolation, oath.ReasonWaiverInvalid, fmt.Sprintf("waiver signer_id %q (role %q) not matched by verified cryptographic signer", waiver.SignerID, waiver.SignerRole), false, nil)
-		}
-		minQ := int(pol.RequiredReviewQuorum)
-		if minQ < 1 {
-			minQ = 1
-		}
-		if len(distinct) < minQ {
-			return oath.NewGateError(oath.StatusPolicyViolation, oath.ReasonWaiverInvalid, fmt.Sprintf("cryptographically verified waiver signer quorum %d below required %d", len(distinct), minQ), false, nil)
-		}
-		if pol.RequirePersonalSig && !primaryMatched {
-			return oath.NewGateError(oath.StatusPolicyViolation, oath.ReasonWaiverInvalid, "personal cryptographic signer verification required", false, nil)
+		if matchedQuorum < minQ {
+			return oath.NewGateError(oath.StatusPolicyViolation, oath.ReasonWaiverInvalid, fmt.Sprintf("cryptographically verified signers matching waiver quorum_signers (%d) below required %d", matchedQuorum, minQ), false, nil)
 		}
 	}
 	return nil

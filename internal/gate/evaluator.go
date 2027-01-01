@@ -432,6 +432,56 @@ func (e *Evaluator) Evaluate(in oath.GateInput) *oath.GateOutput {
 		)
 	}
 
+	// 8b. P1-R1: Enforce per-case AssuranceDimensions against the FULL reconciled
+	// ExpectedInventory (which combines AcceptedInventory + SignedRequirements +
+	// AuthorizedRenames + ApprovedAdditions + HardFloors).
+	if !isLocalAdvisory {
+		var downgradeObs []oath.OpenObligation
+		var downgradeFindings []oath.DiagnosticFinding
+		for _, reqCase := range invRes.ExpectedInventory.Cases {
+			if in.Platform != "" && !reqCase.PlatformRule.AppliesTo(in.Platform) {
+				continue
+			}
+			producingOut := val.caseOutcomes[reqCase.ID]
+			if producingOut == nil {
+				continue
+			}
+			obsCase := observedAssuranceFromOutcome(producingOut)
+			if dd := e.polEngine.CheckAssuranceDowngrade(reqCase.Commitment, obsCase, in.Policy.HardFloors); len(dd) > 0 {
+				for _, d := range dd {
+					rc := oath.SafeReasonCode(d.ReasonCode)
+					downgradeObs = append(downgradeObs, oath.OpenObligation{
+						ID:         reqCase.ID,
+						Kind:       "assurance",
+						ReasonCode: rc,
+						Detail:     "reconciled case assurance downgrade: " + d.Path,
+					})
+					downgradeFindings = append(downgradeFindings, oath.DiagnosticFinding{
+						ReasonCode: rc,
+						CaseID:     reqCase.ID,
+						Path:       d.Path,
+					})
+				}
+			}
+		}
+		if len(downgradeFindings) > 0 {
+			return e.buildBlocked(
+				in,
+				oath.StatusFailed,
+				downgradeFindings[0].ReasonCode,
+				false,
+				diffRes,
+				invRes,
+				expectedSpec,
+				actualSpec,
+				existingDigests,
+				downgradeObs,
+				nil,
+				downgradeFindings,
+			)
+		}
+	}
+
 	// 9. Mode A (ModeLocal) NEVER mints a publishable AdmissionReceipt (P0-16).
 	if in.Mode == oath.ModeLocal {
 		summary := oath.CLISummary{
@@ -561,7 +611,12 @@ func (e *Evaluator) validateControlWaivers(in oath.GateInput, treeDigest, diffDi
 			failReason = oath.ReasonWaiverAlreadyConsumed
 			continue
 		}
-		// Enforce full cryptographic signer + quorum + policy/spec digest binding (P0-12).
+		// P0-R4: Fail closed if cryptographically verified waiver signers are missing.
+		if len(in.VerifiedWaiverSigners[w.WaiverID]) == 0 {
+			failReason = oath.ReasonWaiverInvalid
+			continue
+		}
+		// Enforce full cryptographic signer + quorum + policy/spec digest binding (P0-12, P0-R4).
 		if err := receipt.ValidateWaiverCryptoContext(
 			w,
 			in.Policy,
@@ -672,6 +727,7 @@ type outcomeValidationResult struct {
 	findings                []oath.DiagnosticFinding
 	advisoryFindings        []oath.DiagnosticFinding
 	observedCases           []oath.ObservedCase
+	caseOutcomes            map[string]*oath.VerifierOutcome
 	observedByCandidateOnly bool
 	sealedGroupIDs          []string
 	sealedRunIDs            []string
@@ -682,6 +738,7 @@ type outcomeValidationResult struct {
 func (e *Evaluator) validateOutcomes(in oath.GateInput, candTree, manifestDigest, expectedSpec string, isLocalAdvisory bool) outcomeValidationResult {
 	res := outcomeValidationResult{
 		passed:                  true,
+		caseOutcomes:            make(map[string]*oath.VerifierOutcome),
 		observedByCandidateOnly: true,
 	}
 	hasConflict := false
@@ -734,17 +791,6 @@ func (e *Evaluator) validateOutcomes(in oath.GateInput, candTree, manifestDigest
 	if strings.TrimSpace(in.Policy.Digest) == "" {
 		fail(oath.StatusPolicyViolation, oath.ReasonInvalidSignatureOrSchema, "policy", "missing active policy digest", true)
 		return res
-	}
-
-	// Index inventory case commitments from AcceptedInventory and SignedRequirements (P0-03).
-	caseCommitments := make(map[string]oath.AssuranceDimensions, len(in.AcceptedInventory.Cases)+len(in.SignedRequirements.Cases))
-	for _, ic := range in.AcceptedInventory.Cases {
-		caseCommitments[ic.ID] = ic.Commitment
-	}
-	for _, ic := range in.SignedRequirements.Cases {
-		if _, exists := caseCommitments[ic.ID]; !exists {
-			caseCommitments[ic.ID] = ic.Commitment
-		}
 	}
 
 	coveredImplProfiles := make(map[string]bool)
@@ -920,19 +966,34 @@ func (e *Evaluator) validateOutcomes(in oath.GateInput, candTree, manifestDigest
 				fail(oath.StatusFailed, oath.ReasonObservableInputsMismatch, id, "manifest_digest or source_manifest.digest mismatch", false)
 				continue
 			}
-			// R33: pre-declared ExpectedScope must be non-empty and cover observed cases.
+			// R33 & P0-R1: pre-declared ExpectedScope must be non-empty (after trimming)
+			// and complete in BOTH directions: Observed ⊆ ExpectedScope AND ExpectedScope ⊆ Observed!
 			if len(o.Implementation.ExpectedScope) == 0 {
 				fail(oath.StatusInconclusive, oath.ReasonIncompleteExecution, id, "missing pre-declared expected_scope", false)
 				continue
 			}
 			scopeSet := make(map[string]bool, len(o.Implementation.ExpectedScope))
+			var orderedScope []string
 			for _, sc := range o.Implementation.ExpectedScope {
 				if trimmed := strings.TrimSpace(sc); trimmed != "" {
-					scopeSet[trimmed] = true
+					if !scopeSet[trimmed] {
+						scopeSet[trimmed] = true
+						orderedScope = append(orderedScope, trimmed)
+					}
 				}
 			}
+			if len(scopeSet) == 0 {
+				fail(oath.StatusInconclusive, oath.ReasonIncompleteExecution, id, "empty whitespace-only expected_scope", false)
+				continue
+			}
+			observedIDs := make(map[string]bool, len(o.Implementation.ObservedCases))
+			observedPkgs := make(map[string]bool)
 			scopeUncovered := false
 			for _, oc := range o.Implementation.ObservedCases {
+				observedIDs[oc.ID] = true
+				if oc.Package != "" {
+					observedPkgs[oc.Package] = true
+				}
 				if !scopeSet[oc.ID] && (oc.Package == "" || !scopeSet[oc.Package]) {
 					fail(oath.StatusInconclusive, oath.ReasonIncompleteExecution, oc.ID, "observed case not covered by expected_scope", false)
 					scopeUncovered = true
@@ -940,6 +1001,28 @@ func (e *Evaluator) validateOutcomes(in oath.GateInput, candTree, manifestDigest
 				}
 			}
 			if scopeUncovered {
+				continue
+			}
+			// Enforce ExpectedScope ⊆ Observed (P0-R1): every declared case/partition must be observed
+			// unless explicitly platform-excluded or retired!
+			scopeMissing := false
+			for _, sc := range orderedScope {
+				if observedIDs[sc] || observedPkgs[sc] {
+					continue
+				}
+				if in.Platform != "" && in.Policy != nil && in.Policy.PreDeclaredPlatformMap != nil {
+					if rule, ok := in.Policy.PreDeclaredPlatformMap[sc]; ok && !rule.AppliesTo(in.Platform) {
+						continue
+					}
+				}
+				if _, retired := in.AuthorizedRetires[sc]; retired {
+					continue
+				}
+				fail(oath.StatusInconclusive, oath.ReasonIncompleteExecution, sc, "pre-declared expected_scope entry missing from observed_cases", false)
+				scopeMissing = true
+				break
+			}
+			if scopeMissing {
 				continue
 			}
 			// R32: every CaseClaimLink must be Satisfied with a non-empty EventID.
@@ -958,30 +1041,14 @@ func (e *Evaluator) validateOutcomes(in oath.GateInput, candTree, manifestDigest
 			if claimFailed {
 				continue
 			}
-			// P0-03: Check full AssuranceDimensions via CheckAssuranceDowngrade against
-			// HardFloors AND every matched InventoryCase.Commitment.
+			// P0-03 & P1-R2: Check HardFloors via CheckAssuranceDowngrade (per-case commitments
+			// are checked in Step 8b against the full reconciled ExpectedInventory!).
 			if !isLocalAdvisory {
-				obsFloor := observedAssuranceFromOutcome(o, in.Policy.HardFloors)
+				obsFloor := observedAssuranceFromOutcome(o)
 				if dd := e.polEngine.CheckAssuranceDowngrade(in.Policy.HardFloors, obsFloor, in.Policy.HardFloors); len(dd) > 0 {
 					for _, d := range dd {
 						fail(oath.StatusFailed, d.ReasonCode, id, "assurance dimension violation: "+d.Path, false)
 					}
-					continue
-				}
-				caseDowngraded := false
-				for _, oc := range o.Implementation.ObservedCases {
-					if comm, ok := caseCommitments[oc.ID]; ok {
-						obsCase := observedAssuranceFromOutcome(o, comm)
-						if dd := e.polEngine.CheckAssuranceDowngrade(comm, obsCase, in.Policy.HardFloors); len(dd) > 0 {
-							for _, d := range dd {
-								fail(oath.StatusFailed, d.ReasonCode, oc.ID, "case assurance downgrade: "+d.Path, false)
-							}
-							caseDowngraded = true
-							break
-						}
-					}
-				}
-				if caseDowngraded {
 					continue
 				}
 			}
@@ -995,6 +1062,7 @@ func (e *Evaluator) validateOutcomes(in oath.GateInput, candTree, manifestDigest
 					break
 				}
 				seenCaseStatus[oc.ID] = oc.Status
+				res.caseOutcomes[oc.ID] = o
 			}
 			if conflictFound {
 				continue
@@ -1060,13 +1128,15 @@ func (e *Evaluator) validateOutcomes(in oath.GateInput, candTree, manifestDigest
 	return res
 }
 
-func observedAssuranceFromOutcome(o *oath.VerifierOutcome, target oath.AssuranceDimensions) oath.AssuranceDimensions {
+func observedAssuranceFromOutcome(o *oath.VerifierOutcome) oath.AssuranceDimensions {
 	var checkers []string
 	if strings.TrimSpace(o.CheckerID) != "" {
 		checkers = []string{o.CheckerID}
 	}
-	coverageMode := ""
-	if o.Complete && o.Implementation != nil && len(o.Implementation.ExpectedScope) > 0 {
+	// P1-R2: Populate CoverageMode, ToolchainConstraint, and ProofFormat strictly from
+	// the outcome's own attested fields — NEVER echo target commitment fields!
+	coverageMode := strings.TrimSpace(o.CoverageMode)
+	if coverageMode == "" && o.Complete && o.Implementation != nil && len(o.Implementation.ExpectedScope) > 0 && o.EvidenceKind == "go_test_json" {
 		coverageMode = "enumerated"
 	}
 	return oath.AssuranceDimensions{
@@ -1080,8 +1150,8 @@ func observedAssuranceFromOutcome(o *oath.VerifierOutcome, target oath.Assurance
 		AllowedAssumptions:   o.ObservedAssumptions,
 		AllowedAxioms:        o.ObservedAxioms,
 		QualifiedCheckers:    checkers,
-		ToolchainConstraint:  target.ToolchainConstraint,
-		ProofFormat:          target.ProofFormat,
+		ToolchainConstraint:  strings.TrimSpace(o.ToolchainConstraint),
+		ProofFormat:          strings.TrimSpace(o.ProofFormat),
 		ProvenanceRequired:   o.VerifierBinaryDigest != "" && o.CheckerDigest != "" && o.InvocationDigest != "" && o.EnvironmentDigest != "",
 		FreshnessRequired:    o.Salt != "" && o.ObservableInputsDigest != "" && o.DependencyManifestDigest != "",
 		RawDigestsRequired:   o.ManifestDigest != "" && (o.Implementation == nil || (o.Implementation.SourceManifest.Digest != "" && o.Implementation.TestedObjectDigest != "")),

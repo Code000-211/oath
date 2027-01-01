@@ -216,6 +216,7 @@ func VerifyEnvelopeQuorum(env *oath.DSSEEnvelope, namespace string, allowed []oa
 	var sawExpiredSigner bool
 
 	verifiedByPrincipal := make(map[string]oath.SignerIdentity)
+	verifiedByKeyID := make(map[string]bool)
 	var verifiedSigners []oath.SignerIdentity
 
 	for _, sig := range env.Signatures {
@@ -282,8 +283,11 @@ func VerifyEnvelopeQuorum(env *oath.DSSEEnvelope, namespace string, allowed []oa
 			if matched.KeyID == "" {
 				matched.KeyID = ps.derivedKeyID
 			}
-			if _, exists := verifiedByPrincipal[matched.Principal]; !exists {
+			// P2-R1: Deduplicate quorum signers by BOTH Principal and derivedKeyID so one
+			// key assigned to two principals can never satisfy quorum=2 alone.
+			if _, exists := verifiedByPrincipal[matched.Principal]; !exists && !verifiedByKeyID[ps.derivedKeyID] {
 				verifiedByPrincipal[matched.Principal] = matched
+				verifiedByKeyID[ps.derivedKeyID] = true
 				verifiedSigners = append(verifiedSigners, matched)
 			}
 			break

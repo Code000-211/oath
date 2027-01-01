@@ -27,6 +27,8 @@ var policyViolationReasonCodes = map[string]bool{
 	oath.ReasonMissingExecutionErrorField: true,
 	oath.ReasonSubjectKindMismatch:        true,
 	oath.ReasonSpecTrackedDetachedClash:   true,
+	oath.ReasonHardFloorViolation:         true,
+	oath.ReasonCrossJobImportUnsupported:  true,
 }
 
 var (

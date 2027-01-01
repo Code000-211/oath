@@ -531,7 +531,18 @@ func (e *Engine) ClassifyDiff(pol *oath.Policy, diff []oath.GitDiffEntry, manife
 					}
 				} else {
 					srcZone := e.ClassifyZone(pol, d.NewPath)
-					if resolved == "" {
+					// P0-R2: Symlinks are strictly forbidden at control, spec_root, or evidence paths
+					// even when their target stays within the same zone (prevents intra-zone policy symlink bypass).
+					if isControlPath(pol, d.NewPath) || srcZone == oath.ZoneSpecRoot || srcZone == oath.ZoneEvidence {
+						zoneSet[oath.ZoneAmbiguous] = true
+						if !escapeSet[d.NewPath] {
+							escapeSet[d.NewPath] = true
+							res.ProhibitedFindings = append(res.ProhibitedFindings, oath.DiagnosticFinding{
+								ReasonCode: oath.ReasonEscapingSymlinkOrCollision,
+								Path:       d.NewPath,
+							})
+						}
+					} else if resolved == "" {
 						// Symlink pointing directly to repo root from a restricted zone crosses zones.
 						if srcZone != oath.ZoneCodeRoot {
 							zoneSet[oath.ZoneAmbiguous] = true

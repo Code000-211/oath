@@ -5,6 +5,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"flag"
 	"fmt"
 	"io"
@@ -185,10 +186,12 @@ func cmdGate(args []string, stdout, stderr io.Writer) int {
 		)
 	}
 
-	// Parse candidate policy if .oath/policy.json changed on C (P0-12 hard floor protection).
+	// Parse candidate policy if .oath/policy.json changed on C (P0-12 & P0-R2 hard floor protection).
+	// Never swallow ReadBlobAt errors: deleting .oath/policy.json or replacing it with a symlink MUST fail closed!
 	proposedPolicyDigest := pol.Digest
 	var proposedPolicy *oath.Policy
-	if candPolRaw, candPolErr := gp.ReadBlobAt(ctx, candOID, policyRelPath); candPolErr == nil {
+	candPolRaw, candPolErr := gp.ReadBlobAt(ctx, candOID, policyRelPath)
+	if candPolErr == nil {
 		candPol, parseErr := polEngine.ParsePolicy(candPolRaw)
 		if parseErr != nil {
 			st, rc, retry := gateErrDetails(parseErr, oath.StatusPolicyViolation, oath.ReasonInvalidSignatureOrSchema)
@@ -206,6 +209,25 @@ func cmdGate(args []string, stdout, stderr io.Writer) int {
 		if candPol.Digest != pol.Digest {
 			proposedPolicy = candPol
 		}
+	} else if errors.Is(candPolErr, os.ErrNotExist) {
+		if polSource == "base" {
+			return emitGateEarly(
+				*jsonOut, *quiet, stdout, stderr,
+				mode, oath.StatusPolicyViolation, oath.ReasonHardFloorViolation, false,
+				pol.ProjectID, targetRef, baseOID, candOID, candManifest.TreeOID, pol.Digest,
+				*outEval, nil,
+				"candidate deleted protected .oath/policy.json (hard floors cannot be removed)",
+			)
+		}
+	} else {
+		st, rc, retry := gateErrDetails(candPolErr, oath.StatusPolicyViolation, oath.ReasonEscapingSymlinkOrCollision)
+		return emitGateEarly(
+			*jsonOut, *quiet, stdout, stderr,
+			mode, st, rc, retry,
+			pol.ProjectID, targetRef, baseOID, candOID, candManifest.TreeOID, pol.Digest,
+			*outEval, nil,
+			fmt.Sprintf("read candidate .oath/policy.json failed (symlink or invalid object): %v", candPolErr),
+		)
 	}
 
 	parentSpecDigest := computeSpecDigest(polEngine, pol, baseManifest)
@@ -307,6 +329,25 @@ func cmdGate(args []string, stdout, stderr io.Writer) int {
 		}
 		snap = loadedSnap
 		resolver = loadedResolver
+		// P1-R3: In Mode B2, cryptographically verify AuthorizationProof on approved /
+		// lifecycle-transitioned assignments against protected B's allowed_signers.
+		if mode == oath.ModeEnforced {
+			for _, rec := range snap.Assignments {
+				switch rec.State {
+				case oath.AssignmentApproved, oath.AssignmentReturnedToParent, oath.AssignmentWithdrawn, oath.AssignmentSuperseded:
+					if proofErr := review.VerifyAssignmentApprovalProof(rec, allowedSigners, now); proofErr != nil {
+						st, rc, retry := gateErrDetails(proofErr, oath.StatusPolicyViolation, oath.ReasonAssignmentInvalid)
+						return emitGateEarly(
+							*jsonOut, *quiet, stdout, stderr,
+							mode, st, rc, retry,
+							pol.ProjectID, targetRef, baseOID, candOID, candManifest.TreeOID, pol.Digest,
+							*outEval, nil,
+							fmt.Sprintf("verify assignment authorization_proof for %q: %v", rec.Key.ChangeID, proofErr),
+						)
+					}
+				}
+			}
+		}
 	} else {
 		resolver = review.NewResolver(nil)
 	}

@@ -347,6 +347,21 @@ func (p *Publisher) PublishTransition(
 		)
 	}
 
+	// P1-R4: Reject already-consumed one-use waivers BEFORE binding or updating ref.
+	for _, wid := range receipt.WaiverRefs {
+		if wid != "" && p.store.IsWaiverConsumed(wid) {
+			res.Status = oath.StatusPolicyViolation
+			res.ReasonCode = oath.ReasonWaiverAlreadyConsumed
+			return res, oath.NewGateError(
+				oath.StatusPolicyViolation,
+				oath.ReasonWaiverAlreadyConsumed,
+				fmt.Sprintf("waiver %q was already consumed by a previous publication", wid),
+				false,
+				nil,
+			)
+		}
+	}
+
 	// Write-once eligible binding (R50).
 	key := oath.ReceiptBindingKey{
 		ProjectID:       receipt.ProjectID,
