@@ -1,0 +1,15 @@
+[
+  {
+    "OracleID": "gotest-tier2-core",
+    "GoodWitnessPassed": true,
+    "GoodWitnessError": "",
+    "BadVariantPassed": false,
+    "BadVariantFailReason": "required_case_failed",
+    "ExpectedFailReason": "required_case_failed",
+    "BadVariantError": "",
+    "PremisesSatisfiable": true,
+    "EmptyDomainApproved": false,
+    "ExposedToAgent": true,
+    "IsHeldOut": false
+  }
+]

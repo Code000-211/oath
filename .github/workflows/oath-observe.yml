@@ -1,0 +1,86 @@
+name: oath-observe
+
+on:
+  pull_request:
+    branches: [main]
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  # Non-cancellable fast pre-flight classification (docs/SPEC.md §3, R52).
+  # Exempt from cancel-in-progress: true so policy violations & mandatory
+  # observations complete even when newer pushes supersede expensive runs.
+  preflight:
+    name: oath-preflight (non-cancellable)
+    runs-on: ubuntu-latest
+    concurrency:
+      group: oath-preflight-${{ github.ref }}-${{ github.sha }}
+      cancel-in-progress: false
+    steps:
+      - name: Checkout full history
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Setup Go (no default cache)
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: false
+
+      - name: Build static oath binary
+        run: CGO_ENABLED=0 GOTOOLCHAIN=local go build -trimpath -o bin/oath ./cmd/oath
+
+      - name: Classify transition (B1 observation)
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha || github.event.before }}
+          CAND_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
+        run: |
+          if [ -z "$BASE_SHA" ] || [ "$BASE_SHA" = "0000000000000000000000000000000000000000" ]; then
+            echo "Initial push; skipping diff classification"
+            exit 0
+          fi
+          ./bin/oath probe --repo . --ref "refs/heads/${GITHUB_BASE_REF:-main}" --json
+
+  # Isolated candidate observation run (ZERO id-token: write, ZERO signing/publish creds!).
+  observe:
+    name: oath-observe (B1, no publish authority)
+    runs-on: ubuntu-latest
+    concurrency:
+      group: oath-observe-${{ github.ref }}
+      cancel-in-progress: true
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout candidate
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Setup Go (cache disabled per R62)
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: false
+
+      - name: Build static oath binary
+        run: CGO_ENABLED=0 GOTOOLCHAIN=local go build -trimpath -o bin/oath ./cmd/oath
+
+      - name: Fresh Go test observation (-json -count=1)
+        run: |
+          set -o pipefail
+          CGO_ENABLED=0 GOTOOLCHAIN=local go test -json -count=1 ./... | tee go-test-output.jsonl
+
+      - name: Upload observation stream artifact
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: oath-observe-stream-${{ github.sha }}
+          path: go-test-output.jsonl
+          if-no-files-found: warn
+          retention-days: 7

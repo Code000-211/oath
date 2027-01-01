@@ -1,0 +1,65 @@
+{
+  "schema_version": "oath.policy/v1",
+  "project_id": "github.com/Code000-211/oath",
+  "target_ref": "refs/heads/main",
+  "mode": "B1",
+  "strict_mode": false,
+  "trust_epoch": "1",
+  "salt": "salt-oath-selfhost-b1-v1",
+  "spec_root_prefixes": [
+    ".oath/spec-chain",
+    ".oath/policy.json",
+    ".oath/allowed_signers",
+    ".oath/revocations"
+  ],
+  "evidence_prefixes": [
+    ".oath/evidence",
+    ".oath/receipts",
+    ".oath/audit"
+  ],
+  "allow_submodules": false,
+  "allow_lfs": false,
+  "allow_multi_assignment": false,
+  "allow_cross_job_import": false,
+  "allow_selective_reuse": false,
+  "default_profile": "go-core",
+  "required_profiles": [
+    "go-core"
+  ],
+  "required_verifiers": [
+    "gotest-tier2"
+  ],
+  "hard_floors": {
+    "min_isolation_tier": 2,
+    "require_verified_tier2": true,
+    "oracle_independence": "protected_blackbox",
+    "evidence_kind": "go_test_json",
+    "coverage_mode": "enumerated",
+    "min_bound": "1",
+    "replay_required": false,
+    "allowed_assumptions": [],
+    "allowed_axioms": [],
+    "provenance_required": false,
+    "freshness_required": true,
+    "raw_digests_required": true
+  },
+  "default_new_case_floor": {
+    "min_isolation_tier": 2,
+    "require_verified_tier2": true,
+    "oracle_independence": "protected_blackbox",
+    "evidence_kind": "go_test_json",
+    "coverage_mode": "enumerated",
+    "min_bound": "1",
+    "replay_required": false,
+    "allowed_assumptions": [],
+    "allowed_axioms": [],
+    "provenance_required": false,
+    "freshness_required": true,
+    "raw_digests_required": false
+  },
+  "required_review_quorum": "1",
+  "require_personal_sig": true,
+  "max_infra_retries": "1",
+  "global_worker_budget": "4",
+  "allow_solo_maintainer": false
+}

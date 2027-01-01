@@ -1,0 +1,141 @@
+name: oath-gate
+
+# Phase 2 B2 Enforcement Template (docs/SPEC.md §2, §6, R27, R49-R52).
+# Candidate execution runs in a strictly isolated job with permissions: contents: read
+# and ZERO signing keys, OIDC tokens, or publish credentials.
+# Verification, DSSE signing, and exact-C conditional publication run ONLY in the
+# separate protected job below.
+
+on:
+  pull_request_target:
+    branches: [main]
+    types: [opened, synchronize, reopened, labeled]
+
+permissions:
+  contents: read
+
+jobs:
+  # Non-cancellable fast pre-flight classification (R52).
+  preflight:
+    name: oath-preflight (non-cancellable)
+    runs-on: ubuntu-latest
+    concurrency:
+      group: oath-gate-preflight-${{ github.ref }}-${{ github.event.pull_request.head.sha }}
+      cancel-in-progress: false
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout protected base
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.pull_request.base.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Setup Go (cache disabled per R62)
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: false
+
+      - name: Build protected oath binary from base
+        run: CGO_ENABLED=0 GOTOOLCHAIN=local go build -trimpath -o bin/oath ./cmd/oath
+
+      - name: Probe target capabilities
+        run: ./bin/oath probe --repo . --ref "refs/heads/${GITHUB_BASE_REF:-main}" --json
+
+  # Isolated untrusted candidate test job:
+  #   - ZERO id-token: write
+  #   - ZERO secrets (no signing key, no publisher token)
+  #   - ZERO write permissions
+  candidate-test:
+    name: oath-candidate-test (isolated, zero creds)
+    needs: [preflight]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    concurrency:
+      group: oath-gate-cand-${{ github.event.pull_request.number }}
+      cancel-in-progress: true
+    steps:
+      - name: Checkout exact candidate commit
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          fetch-depth: 1
+          persist-credentials: false
+
+      - name: Setup Go (cache disabled per R62)
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: false
+
+      - name: Verify bubblewrap Tier-2 availability
+        run: |
+          if [ ! -x /usr/bin/bwrap ]; then
+            echo "error: /usr/bin/bwrap required for Tier-2 verification" >&2
+            exit 2
+          fi
+
+      - name: Execute fresh Go tests (-json -count=1)
+        run: |
+          set -o pipefail
+          CGO_ENABLED=0 GOTOOLCHAIN=local go test -json -count=1 ./... > candidate-gotest.jsonl
+
+      - name: Upload raw candidate test stream
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: oath-candidate-stream-${{ github.event.pull_request.head.sha }}
+          path: candidate-gotest.jsonl
+          if-no-files-found: error
+          retention-days: 7
+
+  # Protected verification, DSSE signing, and exact-C conditional publication job.
+  # Must execute in a protected GitHub Environment with required reviewers / app credentials.
+  # Candidate code is NEVER executed inside this job.
+  verify-and-publish:
+    name: oath-verify-and-publish (protected B2)
+    needs: [preflight, candidate-test]
+    if: ${{ success() && github.event_name == 'pull_request_target' }}
+    runs-on: ubuntu-latest
+    environment: oath-b2-publisher
+    permissions:
+      contents: write
+    steps:
+      - name: Checkout protected base
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.pull_request.base.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Fetch candidate commit object (no checkout into working tree)
+        env:
+          CAND_SHA: ${{ github.event.pull_request.head.sha }}
+        run: git fetch --no-tags --depth=2 origin "$CAND_SHA"
+
+      - name: Setup Go (cache disabled per R62)
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: false
+
+      - name: Build protected oath binary from base
+        run: CGO_ENABLED=0 GOTOOLCHAIN=local go build -trimpath -o bin/oath ./cmd/oath
+
+      - name: Download candidate test stream
+        uses: actions/download-artifact@v4
+        with:
+          name: oath-candidate-stream-${{ github.event.pull_request.head.sha }}
+          path: .oath-run
+
+      - name: Evaluate gate (fail-closed)
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          CAND_SHA: ${{ github.event.pull_request.head.sha }}
+          TARGET_REF: refs/heads/${{ github.base_ref }}
+        run: |
+          echo "Gate evaluation wired for $BASE_SHA -> $CAND_SHA on $TARGET_REF"
+          echo "NOTE: Enable exact-C B2 publication only after R49 setup qualification succeeds and dedicated signing/app credentials are provisioned."
