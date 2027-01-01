@@ -1,0 +1,223 @@
+package review
+
+import (
+	"fmt"
+	"time"
+
+	"github.com/Code000-211/oath/pkg/oath"
+)
+
+// Resolver evaluates protected assignment snapshots against candidate specs
+// following R37, R38, R40, R41, and R42.
+type Resolver struct {
+	store *Store
+}
+
+// NewResolver constructs a Resolver optionally backed by a Store.
+func NewResolver(store *Store) *Resolver {
+	return &Resolver{store: store}
+}
+
+// Store returns the backing Store, or nil if stateless.
+func (r *Resolver) Store() *Store {
+	if r == nil {
+		return nil
+	}
+	return r.store
+}
+
+// ResolveHandoff resolves the authoritative assignment snapshot against the
+// parent spec and candidate (tracked and/or detached) spec representations.
+func (r *Resolver) ResolveHandoff(
+	pol *oath.Policy,
+	snap oath.AssignmentSnapshot,
+	parentSpecDigest string,
+	candidateSpecDigest string,
+	detachedSpecDigest string,
+	now time.Time,
+) (*oath.HandoffResolution, error) {
+	res := &oath.HandoffResolution{
+		Snapshot: snap,
+	}
+
+	// Tracked vs detached candidate conflict halts admission immediately (R40, §2.4).
+	if candidateSpecDigest != "" && detachedSpecDigest != "" && candidateSpecDigest != detachedSpecDigest {
+		res.Status = oath.StatusPolicyViolation
+		res.ReasonCode = oath.ReasonSpecTrackedDetachedClash
+		res.ExpectedSpecDigest = parentSpecDigest
+		res.ActualSpecDigest = candidateSpecDigest
+		return res, nil
+	}
+
+	actualSpec := candidateSpecDigest
+	if actualSpec == "" {
+		actualSpec = detachedSpecDigest
+	}
+	res.ActualSpecDigest = actualSpec
+
+	// Non-authoritative lookup NEVER infers an ordinary fix (R38).
+	if !snap.AuthoritativeLookup {
+		res.Status = oath.StatusInconclusive
+		res.ReasonCode = oath.ReasonAssignmentMissing
+		res.ExpectedSpecDigest = parentSpecDigest
+		return res, nil
+	}
+
+	// Contradictory snapshot flags fail closed.
+	if snap.AuthoritativeAbsent && len(snap.Assignments) > 0 {
+		res.Status = oath.StatusInconclusive
+		res.ReasonCode = oath.ReasonAuthoritativeConflict
+		res.ExpectedSpecDigest = parentSpecDigest
+		return res, nil
+	}
+
+	// Multi-assignment rejection in Core (R40).
+	if len(snap.Assignments) > 1 {
+		if pol == nil || !pol.AllowMultiAssignment {
+			res.Status = oath.StatusInconclusive
+			res.ReasonCode = oath.ReasonMultiAssignmentUnsupported
+			res.ExpectedSpecDigest = parentSpecDigest
+			return res, nil
+		}
+		// Even when policy enables multi-assignment, Core does not yet implement
+		// authorized joint delta composition; reject conflicting or unsupported combos.
+		res.Status = oath.StatusInconclusive
+		res.ReasonCode = oath.ReasonMultiAssignmentUnsupported
+		res.ExpectedSpecDigest = parentSpecDigest
+		return res, nil
+	}
+
+	// Confirmed authoritative absence (R38).
+	if len(snap.Assignments) == 0 {
+		if !snap.AuthoritativeAbsent {
+			res.Status = oath.StatusInconclusive
+			res.ReasonCode = oath.ReasonAssignmentMissing
+			res.ExpectedSpecDigest = parentSpecDigest
+			return res, nil
+		}
+		return resolveNoDelta(res, parentSpecDigest, actualSpec), nil
+	}
+
+	rec := snap.Assignments[0]
+
+	switch rec.State {
+	case oath.AssignmentNone:
+		return resolveNoDelta(res, parentSpecDigest, actualSpec), nil
+
+	case oath.AssignmentReturnedToParent:
+		if rec.AuthorizationProof == "" || rec.ActorRole == "agent" {
+			res.Status = oath.StatusFailed
+			res.ReasonCode = oath.ReasonAssignmentInvalid
+			res.ExpectedSpecDigest = parentSpecDigest
+			return res, nil
+		}
+		// Returned to parent contributes no spec delta and NEVER resurrects an earlier approval (R41).
+		return resolveNoDelta(res, parentSpecDigest, actualSpec), nil
+
+	case oath.AssignmentPending:
+		expected := rec.EffectiveSpecDigest
+		if expected == "" {
+			expected = rec.ProposalDigest
+		}
+		res.Status = oath.StatusReviewRequired
+		res.ReasonCode = oath.ReasonAssignmentPending
+		res.ExpectedSpecDigest = expected
+		res.NeedsSpecChange = true
+		res.OpenDecisions = []oath.OpenDecision{
+			{
+				ID:         fmt.Sprintf("assignment-pending:%s", rec.Key.ChangeID),
+				Kind:       "meaning",
+				Summary:    fmt.Sprintf("protected assignment %s (rev %d) is pending approval", rec.Key.ChangeID, rec.Revision),
+				Scope:      rec.Scope,
+				ReasonCode: oath.ReasonAssignmentPending,
+			},
+		}
+		return res, nil
+
+	case oath.AssignmentWithdrawn, oath.AssignmentSuperseded:
+		res.Status = oath.StatusFailed
+		res.ReasonCode = oath.ReasonAssignmentInvalid
+		res.ExpectedSpecDigest = parentSpecDigest
+		return res, nil
+
+	case oath.AssignmentApproved:
+		if rec.Revoked {
+			res.Status = oath.StatusFailed
+			res.ReasonCode = oath.ReasonAssignmentInvalid
+			res.ExpectedSpecDigest = parentSpecDigest
+			return res, nil
+		}
+		if rec.ExpiresAt != nil && !now.IsZero() && !now.Before(*rec.ExpiresAt) {
+			res.Status = oath.StatusFailed
+			res.ReasonCode = oath.ReasonWaiverExpired
+			res.ExpectedSpecDigest = rec.EffectiveSpecDigest
+			return res, nil
+		}
+		if rec.ActorRole == "agent" || rec.AuthorizationProof == "" {
+			res.Status = oath.StatusFailed
+			res.ReasonCode = oath.ReasonAssignmentInvalid
+			res.ExpectedSpecDigest = rec.EffectiveSpecDigest
+			return res, nil
+		}
+		if rec.EffectiveSpecDigest == "" {
+			res.Status = oath.StatusInconclusive
+			res.ReasonCode = oath.ReasonAssignmentInvalid
+			res.ExpectedSpecDigest = parentSpecDigest
+			return res, nil
+		}
+		// Parent spec drift invalidates prior approval binding (R37, R42).
+		if rec.ParentSpecDigest != parentSpecDigest {
+			res.Status = oath.StatusStale
+			res.ReasonCode = oath.ReasonSpecAdvanced
+			res.ExpectedSpecDigest = rec.EffectiveSpecDigest
+			res.NeedsSpecChange = true
+			return res, nil
+		}
+		// Candidate must match the exact approved effective spec (R37).
+		if actualSpec != rec.EffectiveSpecDigest {
+			res.Status = oath.StatusFailed
+			res.ReasonCode = oath.ReasonSpecMismatch
+			res.ExpectedSpecDigest = rec.EffectiveSpecDigest
+			res.NeedsSpecChange = true
+			return res, nil
+		}
+		res.Status = oath.StatusEligible
+		res.ReasonCode = oath.ReasonOK
+		res.ExpectedSpecDigest = rec.EffectiveSpecDigest
+		res.NeedsSpecChange = rec.EffectiveSpecDigest != parentSpecDigest
+		res.SpecApproved = true
+		res.ApprovalRefs = []string{
+			fmt.Sprintf("assignment:%s:%s:rev=%d:event=%s", rec.Key.Provider, rec.Key.ChangeID, rec.Revision, rec.EventID),
+		}
+		return res, nil
+
+	default:
+		res.Status = oath.StatusInconclusive
+		res.ReasonCode = oath.ReasonAssignmentInvalid
+		res.ExpectedSpecDigest = parentSpecDigest
+		return res, nil
+	}
+}
+
+func resolveNoDelta(res *oath.HandoffResolution, parentSpecDigest, actualSpec string) *oath.HandoffResolution {
+	res.ExpectedSpecDigest = parentSpecDigest
+	res.SpecApproved = false
+	if actualSpec != parentSpecDigest {
+		res.Status = oath.StatusReviewRequired
+		res.ReasonCode = oath.ReasonSpecUnapprovedEdit
+		res.NeedsSpecChange = true
+		res.OpenDecisions = []oath.OpenDecision{
+			{
+				ID:         "spec-unapproved-edit",
+				Kind:       "meaning",
+				Summary:    "candidate spec differs from protected parent without an approved assignment",
+				ReasonCode: oath.ReasonSpecUnapprovedEdit,
+			},
+		}
+		return res
+	}
+	res.Status = oath.StatusEligible
+	res.ReasonCode = oath.ReasonOK
+	res.NeedsSpecChange = false
+	return res
+}
