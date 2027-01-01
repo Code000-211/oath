@@ -23,8 +23,9 @@ import (
 )
 
 const (
-	bindingStoreSchemaVersion = "oath.binding-store/v1"
-	maxBindingStoreFileBytes  = 64 << 20
+	bindingStoreSchemaVersion          = "oath.binding-store/v1"
+	maxBindingStoreFileBytes           = 64 << 20
+	maxEvaluationJournalTailCheckBytes = 256 << 10
 )
 
 // BindingKeyString returns an unambiguous canonical string key for a ReceiptBindingKey.
@@ -265,6 +266,15 @@ func readEvaluationJournal(storePath string) (map[string][]oath.GateEvaluation, 
 		return nil, false, err
 	}
 	recordEvalJournalRead()
+	if len(data) > 0 && data[len(data)-1] != '\n' {
+		return nil, true, oath.NewGateError(
+			oath.StatusPolicyViolation,
+			oath.ReasonInvalidSignatureOrSchema,
+			fmt.Sprintf("evaluation journal %q has incomplete trailing record (missing trailing newline)", journalPath),
+			false,
+			nil,
+		)
+	}
 	out := make(map[string][]oath.GateEvaluation)
 	lines := bytes.Split(data, []byte{'\n'})
 	for idx, rawLine := range lines {
@@ -290,6 +300,92 @@ func readEvaluationJournal(storePath string) (map[string][]oath.GateEvaluation, 
 		out[kStr] = append(out[kStr], sanitized)
 	}
 	return out, true, nil
+}
+
+// validateEvaluationJournalTail performs an O(1) bounded tail check (at most
+// maxEvaluationJournalTailCheckBytes via ReadAt) on an already-open journal fd
+// under the exclusive store lock BEFORE appending a new record. It verifies that
+// the journal ends on a complete newline-delimited, schema-valid non-eligible
+// GateEvaluation record, preserving any valid prefix untouched if an interrupted
+// write left an incomplete or corrupt tail.
+func validateEvaluationJournalTail(f *os.File, size int64, journalPath string) error {
+	if size == 0 {
+		return nil
+	}
+	winSize := int64(maxEvaluationJournalTailCheckBytes)
+	offset := int64(0)
+	if size > winSize {
+		offset = size - winSize
+	} else {
+		winSize = size
+	}
+	buf := make([]byte, winSize)
+	n, err := f.ReadAt(buf, offset)
+	if err != nil && !errors.Is(err, io.EOF) {
+		return err
+	}
+	buf = buf[:n]
+	if len(buf) == 0 {
+		return nil
+	}
+	if buf[len(buf)-1] != '\n' {
+		return oath.NewGateError(
+			oath.StatusPolicyViolation,
+			oath.ReasonInvalidSignatureOrSchema,
+			fmt.Sprintf("evaluation journal %q has incomplete trailing record (missing trailing newline); refusing append to preserve valid prefix", journalPath),
+			false,
+			nil,
+		)
+	}
+	// Strip trailing newlines to inspect the final non-empty record boundary.
+	trimmed := bytes.TrimRight(buf, "\r\n")
+	if len(trimmed) == 0 {
+		if offset == 0 {
+			return nil
+		}
+		return oath.NewGateError(
+			oath.StatusPolicyViolation,
+			oath.ReasonInvalidSignatureOrSchema,
+			fmt.Sprintf("evaluation journal %q trailing window contains no complete record boundary", journalPath),
+			false,
+			nil,
+		)
+	}
+	prevNL := bytes.LastIndexByte(trimmed, '\n')
+	var lastLine []byte
+	if prevNL >= 0 {
+		lastLine = bytes.TrimSpace(trimmed[prevNL+1:])
+	} else if offset == 0 {
+		lastLine = bytes.TrimSpace(trimmed)
+	} else {
+		return oath.NewGateError(
+			oath.StatusPolicyViolation,
+			oath.ReasonInvalidSignatureOrSchema,
+			fmt.Sprintf("evaluation journal %q trailing record exceeds %d-byte bounded tail check", journalPath, maxEvaluationJournalTailCheckBytes),
+			false,
+			nil,
+		)
+	}
+	var tailEv oath.GateEvaluation
+	if decErr := receipt.DecodeStrictJSON(lastLine, &tailEv); decErr != nil {
+		return oath.NewGateError(
+			oath.StatusPolicyViolation,
+			oath.ReasonInvalidSignatureOrSchema,
+			fmt.Sprintf("evaluation journal %q has incomplete or corrupt trailing record: %v; refusing append to preserve valid prefix", journalPath, decErr),
+			false,
+			decErr,
+		)
+	}
+	if tailEv.Status == "" || tailEv.Status == oath.StatusEligible || tailEv.Status == oath.StatusLanded || strings.TrimSpace(tailEv.ProjectID) == "" {
+		return oath.NewGateError(
+			oath.StatusPolicyViolation,
+			oath.ReasonInvalidSignatureOrSchema,
+			fmt.Sprintf("evaluation journal %q trailing record contains invalid status %q or missing project_id", journalPath, tailEv.Status),
+			false,
+			nil,
+		)
+	}
+	return nil
 }
 
 func appendEvaluationJournalLine(storePath string, eval oath.GateEvaluation) error {
@@ -318,22 +414,57 @@ func appendEvaluationJournalLine(storePath string, eval oath.GateEvaluation) err
 	}
 	line = append(line, '\n')
 
-	f, err := os.OpenFile(journalPath, os.O_CREATE|os.O_WRONLY|os.O_APPEND|syscall.O_NOFOLLOW, 0o600)
+	f, err := os.OpenFile(journalPath, os.O_CREATE|os.O_RDWR|os.O_APPEND|syscall.O_NOFOLLOW, 0o600)
 	if err != nil {
 		if errors.Is(err, syscall.ELOOP) {
 			return oath.NewGateError(oath.StatusPolicyViolation, oath.ReasonEscapingSymlinkOrCollision, fmt.Sprintf("refusing symlink evaluation journal %q", journalPath), false, err)
 		}
 		return err
 	}
-	if _, err := f.Write(line); err != nil {
-		_ = f.Close()
+	defer f.Close()
+
+	fi, err := f.Stat()
+	if err != nil {
 		return err
+	}
+	if !fi.Mode().IsRegular() {
+		return oath.NewGateError(oath.StatusPolicyViolation, oath.ReasonPolicyViolation, fmt.Sprintf("evaluation journal %q must be a regular file", journalPath), false, nil)
+	}
+	origSize := fi.Size()
+
+	// Check projected file size under the exclusive store lock BEFORE writing a
+	// single byte so an append can never cross maxBindingStoreFileBytes (64 MiB)
+	// and render prior history unreadable.
+	if origSize > maxBindingStoreFileBytes || int64(len(line)) > maxBindingStoreFileBytes-origSize {
+		return oath.NewGateError(
+			oath.StatusPolicyViolation,
+			oath.ReasonPolicyViolation,
+			fmt.Sprintf("appending %d bytes to evaluation journal %q (current size %d) would exceed %d-byte limit", len(line), journalPath, origSize, maxBindingStoreFileBytes),
+			false,
+			nil,
+		)
+	}
+
+	// Verify the last complete record boundary in O(1) bounded tail reads BEFORE
+	// appending so an interrupted prior write is reported explicitly and the valid
+	// prefix is preserved untouched.
+	if err := validateEvaluationJournalTail(f, origSize, journalPath); err != nil {
+		return err
+	}
+
+	n, err := f.Write(line)
+	if err != nil || n != len(line) {
+		_ = f.Truncate(origSize)
+		if err != nil {
+			return err
+		}
+		return io.ErrShortWrite
 	}
 	if err := f.Sync(); err != nil {
-		_ = f.Close()
+		_ = f.Truncate(origSize)
 		return err
 	}
-	return f.Close()
+	return nil
 }
 
 func mergeEvaluationMaps(legacy, journal map[string][]oath.GateEvaluation) map[string][]oath.GateEvaluation {
@@ -545,6 +676,8 @@ func (s *BindingStore) refreshMainForRead() {
 
 // refreshWithJournalForRead reloads both main binding-store.json and the full
 // .evals.jsonl evaluation history journal under a shared cross-process lock.
+// If journal validation fails (e.g., incomplete/corrupt tail), in-memory
+// evaluations are cleared so readers never observe misleading partial state.
 func (s *BindingStore) refreshWithJournalForRead() {
 	if s.path == "" {
 		return
@@ -553,10 +686,17 @@ func (s *BindingStore) refreshWithJournalForRead() {
 	defer s.writeMu.Unlock()
 	unlock, err := lockFileShared(s.path + ".lock")
 	if err != nil {
+		s.mu.Lock()
+		s.evaluations = make(map[string][]oath.GateEvaluation)
+		s.mu.Unlock()
 		return
 	}
 	defer unlock()
-	_ = s.reloadWithJournalLocked()
+	if err := s.reloadWithJournalLocked(); err != nil {
+		s.mu.Lock()
+		s.evaluations = make(map[string][]oath.GateEvaluation)
+		s.mu.Unlock()
+	}
 }
 
 // validateEligibleReceipt verifies AdmissionReceipt schema/completeness AND

@@ -1,7 +1,9 @@
 package publish
 
 import (
+	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"os"
@@ -995,4 +997,284 @@ func TestBindingStore_NoRedundantJournalReadsOnGateAndPublishPaths(t *testing.T)
 	if journalReads != 0 {
 		t.Fatalf("symlink journal rejection should not scan journal bytes, got journalReads=%d", journalReads)
 	}
+}
+
+func TestBindingStore_InterruptedTailAndProjected64MiBSizeLimit(t *testing.T) {
+	baseT := time.Date(2027, 1, 1, 12, 0, 0, 0, time.UTC)
+
+	// 1. Interrupted append leaving the 2nd record half-written:
+	//    - Reopen + RecordEvaluation(3rd) MUST reject explicitly with StatusPolicyViolation/ReasonInvalidSignatureOrSchema
+	//      WITHOUT rescanning the full journal (journalReads == 0) AND WITHOUT modifying the journal bytes (preserving valid prefix!).
+	//    - LoadBindingStoreSnapshot MUST report explicit incomplete-tail error.
+	//    - AllEvaluations MUST NOT return a misleading partial in-memory 3rd entry!
+	t.Run("InterruptedHalfWrittenTailRejectedAndValidPrefixPreserved", func(t *testing.T) {
+		dir := t.TempDir()
+		storePath := filepath.Join(dir, "bindings.json")
+		store, err := NewBindingStore(storePath)
+		if err != nil {
+			t.Fatalf("NewBindingStore: %v", err)
+		}
+		ev1 := &oath.GateEvaluation{
+			ProjectID:       "proj-oath",
+			TargetRef:       "refs/heads/main",
+			BaseCommit:      "base-0",
+			CandidateCommit: "cand-1",
+			Status:          oath.StatusFailed,
+			ReasonCode:      oath.ReasonRequiredCaseFailed,
+			EvaluatedAt:     baseT,
+		}
+		if err := store.RecordEvaluation(ev1); err != nil {
+			t.Fatalf("RecordEvaluation #1: %v", err)
+		}
+		// Simulate an interrupted 2nd append leaving a half-written JSON line without trailing newline.
+		jPath := EvaluationJournalPath(storePath)
+		validPrefix, err := os.ReadFile(jPath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		halfLine := []byte(`{"schema_version":"oath.gate-evaluation/v1","eval_id":"eval-half","project_id":"proj-oath"`)
+		corruptBytes := append(append([]byte(nil), validPrefix...), halfLine...)
+		if err := os.WriteFile(jPath, corruptBytes, 0o600); err != nil {
+			t.Fatal(err)
+		}
+
+		// Reopen store (constant-cost main load) and attempt to record a 3rd evaluation.
+		bindingReadHooksMu.Lock()
+		bindingReadHooksEnabled = true
+		bindingJournalReadsForTest = 0
+		bindingReadHooksMu.Unlock()
+		defer func() {
+			bindingReadHooksMu.Lock()
+			bindingReadHooksEnabled = false
+			bindingReadHooksMu.Unlock()
+		}()
+
+		reopened, err := NewBindingStore(storePath)
+		if err != nil {
+			t.Fatalf("reopen store: %v", err)
+		}
+		ev3 := &oath.GateEvaluation{
+			ProjectID:       "proj-oath",
+			TargetRef:       "refs/heads/main",
+			BaseCommit:      "base-0",
+			CandidateCommit: "cand-3",
+			Status:          oath.StatusFailed,
+			ReasonCode:      oath.ReasonRequiredCaseFailed,
+			EvaluatedAt:     baseT.Add(2 * time.Second),
+		}
+		recErr := reopened.RecordEvaluation(ev3)
+		var ge *oath.GateError
+		if !errors.As(recErr, &ge) || ge.Status != oath.StatusPolicyViolation || ge.ReasonCode != oath.ReasonInvalidSignatureOrSchema {
+			t.Fatalf("expected StatusPolicyViolation/invalid_signature_or_schema on incomplete tail append, got %v", recErr)
+		}
+		if !strings.Contains(recErr.Error(), "incomplete trailing record") {
+			t.Fatalf("expected explicit incomplete trailing record diagnostic, got %v", recErr)
+		}
+
+		// Bounded tail check MUST NOT have performed a full journal scan.
+		bindingReadHooksMu.Lock()
+		jReads := bindingJournalReadsForTest
+		bindingReadHooksMu.Unlock()
+		if jReads != 0 {
+			t.Fatalf("expected 0 full journal scans during bounded tail check, got %d", jReads)
+		}
+
+		// Journal bytes on disk MUST remain byte-for-byte unchanged (valid prefix preserved, ev3 NOT appended!).
+		afterBytes, err := os.ReadFile(jPath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !bytes.Equal(afterBytes, corruptBytes) {
+			t.Fatalf("rejected append mutated journal on disk (before=%d bytes, after=%d bytes)", len(corruptBytes), len(afterBytes))
+		}
+		if !bytes.HasPrefix(afterBytes, validPrefix) {
+			t.Fatal("valid prefix was not preserved")
+		}
+
+		// AllEvaluations MUST NOT return a misleading in-memory ev3!
+		if got := reopened.AllEvaluations(); len(got) != 0 {
+			t.Fatalf("expected AllEvaluations to return empty on corrupt journal (never misleading in-memory ev3), got %d entries", len(got))
+		}
+		// LoadBindingStoreSnapshot MUST also reject explicitly with incomplete-tail diagnostic.
+		if _, _, snapErr := LoadBindingStoreSnapshot(storePath); snapErr == nil || !strings.Contains(snapErr.Error(), "incomplete trailing record") {
+			t.Fatalf("expected LoadBindingStoreSnapshot incomplete trailing record error, got %v", snapErr)
+		}
+	})
+
+	// 2. Corrupt JSON final line WITH trailing newline MUST also be caught by bounded tail check!
+	t.Run("CorruptFinalLineWithNewlineRejected", func(t *testing.T) {
+		dir := t.TempDir()
+		storePath := filepath.Join(dir, "bindings.json")
+		store, err := NewBindingStore(storePath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := store.RecordEvaluation(&oath.GateEvaluation{
+			ProjectID: "proj-oath", TargetRef: "refs/heads/main", BaseCommit: "b0", CandidateCommit: "c1",
+			Status: oath.StatusFailed, ReasonCode: oath.ReasonRequiredCaseFailed, EvaluatedAt: baseT,
+		}); err != nil {
+			t.Fatal(err)
+		}
+		jPath := EvaluationJournalPath(storePath)
+		orig, err := os.ReadFile(jPath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		bad := append(append([]byte(nil), orig...), []byte(`{"status":"eligible"}`+"\n")...)
+		if err := os.WriteFile(jPath, bad, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		recErr := store.RecordEvaluation(&oath.GateEvaluation{
+			ProjectID: "proj-oath", TargetRef: "refs/heads/main", BaseCommit: "b0", CandidateCommit: "c2",
+			Status: oath.StatusFailed, ReasonCode: oath.ReasonRequiredCaseFailed, EvaluatedAt: baseT.Add(time.Second),
+		})
+		var ge *oath.GateError
+		if !errors.As(recErr, &ge) || ge.Status != oath.StatusPolicyViolation || ge.ReasonCode != oath.ReasonInvalidSignatureOrSchema {
+			t.Fatalf("expected StatusPolicyViolation on corrupt final line, got %v", recErr)
+		}
+		after, _ := os.ReadFile(jPath)
+		if !bytes.Equal(after, bad) {
+			t.Fatal("rejected append modified journal")
+		}
+	})
+
+	// 3. Projected 64 MiB limit check under store lock BEFORE writing:
+	//    Build a real valid ~64 MiB journal right below 67,108,864 bytes, attempt an append that would
+	//    cross 64 MiB -> MUST fail closed BEFORE writing, leaving the store openable and prior history 100% readable!
+	t.Run("Projected64MiBLimitPreventsCrossingAndKeepsHistoryReadable", func(t *testing.T) {
+		dir := t.TempDir()
+		storePath := filepath.Join(dir, "bindings.json")
+		store, err := NewBindingStore(storePath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		// Initialize main binding-store.json.
+		if err := store.RecordEvaluation(&oath.GateEvaluation{
+			ProjectID: "proj-oath", TargetRef: "refs/heads/main", BaseCommit: "b0", CandidateCommit: "seed",
+			Status: oath.StatusFailed, ReasonCode: oath.ReasonRequiredCaseFailed, EvaluatedAt: baseT,
+		}); err != nil {
+			t.Fatal(err)
+		}
+
+		// Build a valid ~160 KiB GateEvaluation line with few JSON tokens (within the 256 KiB
+		// tail check window, ~415 lines to reach exact 64 MiB = 67,108,864 bytes in ~1-2s under -race).
+		padHex := strings.Repeat("a", 4000)
+		digests := make([]string, 40)
+		for i := range digests {
+			digests[i] = fmt.Sprintf("%04x%s", i, padHex)
+		}
+		bigEval := receipt.SanitizeGateEvaluation(oath.GateEvaluation{
+			SchemaVersion:          oath.SchemaVersionGateEvaluation,
+			EvalID:                 "eval-64mib-pad",
+			ProjectID:              "proj-oath",
+			TargetRef:              "refs/heads/main",
+			BaseCommit:             "base-64m",
+			CandidateCommit:        "cand-64m",
+			Status:                 oath.StatusFailed,
+			ReasonCode:             oath.ReasonRequiredCaseFailed,
+			ExistingOutcomeDigests: digests,
+			EvaluatedAt:            baseT,
+		})
+		bigLine, err := json.Marshal(bigEval)
+		if err != nil {
+			t.Fatal(err)
+		}
+		bigLine = append(bigLine, '\n')
+
+		// Small ~300-byte line to pack tightly within < 400 bytes of exact 64 MiB (67,108,864).
+		smallEval := receipt.SanitizeGateEvaluation(oath.GateEvaluation{
+			SchemaVersion:   oath.SchemaVersionGateEvaluation,
+			EvalID:          "eval-64mib-small",
+			ProjectID:       "proj-oath",
+			TargetRef:       "refs/heads/main",
+			BaseCommit:      "base-64m",
+			CandidateCommit: "cand-small",
+			Status:          oath.StatusFailed,
+			ReasonCode:      oath.ReasonRequiredCaseFailed,
+			EvaluatedAt:     baseT.Add(time.Second),
+		})
+		smallLine, err := json.Marshal(smallEval)
+		if err != nil {
+			t.Fatal(err)
+		}
+		smallLine = append(smallLine, '\n')
+
+		// Next append (~500 bytes) must push projected size over 64 MiB!
+		overflowEval := &oath.GateEvaluation{
+			ProjectID:       "proj-oath",
+			TargetRef:       "refs/heads/main",
+			BaseCommit:      "base-64m",
+			CandidateCommit: "cand-overflow",
+			Status:          oath.StatusFailed,
+			ReasonCode:      oath.ReasonRequiredCaseFailed,
+			Findings: []oath.DiagnosticFinding{{
+				ReasonCode:     oath.ReasonRequiredCaseFailed,
+				CaseID:         "pkg/TestOverflow",
+				Counterexample: strings.Repeat("y", 250),
+			}},
+			EvaluatedAt: baseT.Add(2 * time.Second),
+		}
+
+		// Pack valid records up to within len(smallLine) of 64 MiB.
+		jPath := EvaluationJournalPath(storePath)
+		jf, err := os.OpenFile(jPath, os.O_CREATE|os.O_TRUNC|os.O_WRONLY, 0o600)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var written int64
+		bigCount := int((maxBindingStoreFileBytes - int64(len(smallLine))) / int64(len(bigLine)))
+		for i := 0; i < bigCount; i++ {
+			n, wErr := jf.Write(bigLine)
+			if wErr != nil {
+				_ = jf.Close()
+				t.Fatal(wErr)
+			}
+			written += int64(n)
+		}
+		smallCount := 0
+		for written+int64(len(smallLine)) <= maxBindingStoreFileBytes {
+			n, wErr := jf.Write(smallLine)
+			if wErr != nil {
+				_ = jf.Close()
+				t.Fatal(wErr)
+			}
+			written += int64(n)
+			smallCount++
+		}
+		if err := jf.Close(); err != nil {
+			t.Fatal(err)
+		}
+		wantTotalRecords := bigCount + smallCount
+		if written > maxBindingStoreFileBytes || maxBindingStoreFileBytes-written >= int64(len(smallLine)) {
+			t.Fatalf("test setup error: written=%d limit=%d smallLine=%d", written, maxBindingStoreFileBytes, len(smallLine))
+		}
+
+		// Attempt append that would cross 64 MiB -> MUST fail closed BEFORE writing!
+		ovErr := store.RecordEvaluation(overflowEval)
+		var ge *oath.GateError
+		if !errors.As(ovErr, &ge) || ge.Status != oath.StatusPolicyViolation || ge.ReasonCode != oath.ReasonPolicyViolation {
+			t.Fatalf("expected StatusPolicyViolation/policy_violation on projected 64 MiB overflow, got %v", ovErr)
+		}
+		// File size MUST remain untouched at written (<= 64 MiB).
+		fi, err := os.Stat(jPath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if fi.Size() != written {
+			t.Fatalf("overflowing append modified file size: got %d, want %d", fi.Size(), written)
+		}
+		// Store MUST still reopen cleanly AND prior history MUST remain 100% readable!
+		reopened, err := NewBindingStore(storePath)
+		if err != nil {
+			t.Fatalf("reopening store after rejected 64 MiB append failed: %v", err)
+		}
+		_ = reopened
+		evals, _, err := LoadBindingStoreSnapshot(storePath)
+		if err != nil {
+			t.Fatalf("LoadBindingStoreSnapshot after rejected 64 MiB append failed: %v", err)
+		}
+		if len(evals) != wantTotalRecords {
+			t.Fatalf("expected all %d prior records readable after rejected overflow, got %d", wantTotalRecords, len(evals))
+		}
+	})
 }
