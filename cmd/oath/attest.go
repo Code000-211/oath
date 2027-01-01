@@ -789,8 +789,7 @@ func cmdAttest(args []string, stdout, stderr io.Writer) int {
 	// bound retries across processes.
 	var sched *runner.GroupScheduler
 	var schedKey runner.GroupKey
-	var schedPlannedRunID string
-	alreadySucceeded := false
+	isReverifyAfterPass := false
 	reuseCacheDir := validResultCacheDir
 	schedOutcomesDir := ""
 	runStoreDir := ""
@@ -1279,6 +1278,7 @@ func cmdAttest(args []string, stdout, stderr io.Writer) int {
 			return reconciledTotal, nil
 		}
 
+		schedLoop:
 		for {
 			// Step 1: If the active attempt is already in AttemptInfraFailed, try to
 			// atomically claim the single bounded RetryInfraFault with our per-run flock.
@@ -1315,7 +1315,7 @@ func cmdAttest(args []string, stdout, stderr io.Writer) int {
 					if rErr == nil {
 						releaseRunLock = tryLock
 						attestCfg.Run.RunID = runID
-						break
+						break schedLoop
 					}
 					tryLock()
 					// If another waiter won the atomic retry race, loop to observe the new active owner!
@@ -1461,7 +1461,7 @@ func cmdAttest(args []string, stdout, stderr io.Writer) int {
 					// We are the sole registered OWNER for this group attempt.
 					releaseRunLock = tryLock
 					attestCfg.Run.RunID = runID
-					break
+					break schedLoop
 				}
 
 				// We are a WAITER (dup == true): release our unused lock immediately and
@@ -1576,8 +1576,10 @@ func cmdAttest(args []string, stdout, stderr io.Writer) int {
 				}
 				// Attempt was already AttemptSucceeded before we arrived: close any micro-race
 				// after pre-Plan cache check when !*noCache; fail closed on filesystem isolation
-				// violations (fsErr), while treating content/tamper mismatches (verifyErr) as a
-				// cache miss that falls through to cold verification (preserving P2-P1-1 & R62).
+				// violations (fsErr), while treating cache miss / tamper / explicit --no-cache
+				// as a budgeted re-verification that claims ONE owner slot via
+				// PlanReverifyAfterSealedPass so concurrent callers coalesce onto it and
+				// GlobalWorkerBudget + authoritative conflict detection are strictly enforced!
 				if !*noCache && reuseCacheDir != "" && reuseKeyDigest != "" {
 					outObj, outEnv, fsErr, verifyErr := loadVerifiedStoredDSSE(reuseCacheDir, reuseKeyDigest+".dsse.json", oath.VerdictPass, "")
 					if fsErr == nil && verifyErr == nil && outObj != nil && outEnv != nil {
@@ -1598,10 +1600,92 @@ func cmdAttest(args []string, stdout, stderr io.Writer) int {
 						})
 					}
 				}
-				alreadySucceeded = true
-				schedPlannedRunID = activeAtt.RunID
-				// Break out of scheduler loop for cold verification / P2-P1-1 check.
-				goto executeAttest
+				// Claim ONE budgeted owner slot for fresh re-verification using activeAtt.RunID
+				// as CAS guard so concurrent cache misses / cold runs coalesce onto a single execution.
+				if runID == activeAtt.RunID {
+					runID = newAttestRunID(candOID)
+				}
+				tryLock, lErr := runner.AcquireRunExecutionLock(*schedulerStatePath, runID)
+				if lErr != nil {
+					st, rc, retry := gateErrDetails(lErr, oath.StatusInconclusive, oath.ReasonInfraFault)
+					logDiag(stderr, *quiet, "acquire run execution lock for re-verification: %v", lErr)
+					return emitAttestResult(*jsonOut, *quiet, stdout, stderr, attestSummary{
+						Scope:      "attest",
+						Mode:       oath.ModeEnforced,
+						Status:     st,
+						Reason:     rc,
+						Retryable:  retry,
+						ProjectID:  pol.ProjectID,
+						BaseCommit: baseOID,
+						Candidate:  candOID,
+						RunID:      runID,
+						NoCache:    *noCache,
+					})
+				}
+				reverifyRunID, reverifyDup, rErr := sched.PlanReverifyAfterSealedPass(schedKey, activeAtt.RunID, runID, vid, localHostID, true)
+				if rErr != nil {
+					tryLock()
+					var ge *oath.GateError
+					if errors.As(rErr, &ge) {
+						if ge.Status == oath.StatusFailed && ge.ReasonCode == oath.ReasonRequiredCaseFailed {
+							return emitPersistentDomainFailure(reverifyRunID)
+						}
+						if ge.ReasonCode == oath.ReasonInfraFault && strings.Contains(ge.Error(), "RetryInfraFault") {
+							observedInFlight = true
+							runID = newAttestRunID(candOID)
+							continue
+						}
+						if ge.ReasonCode == oath.ReasonInfraFault && strings.Contains(ge.Error(), "global worker budget exhausted") {
+							reconciledN, sweepErr := reconcileDeadOwnersOnLocalHost()
+							if sweepErr != nil {
+								st, rc, retry := gateErrDetails(sweepErr, oath.StatusInconclusive, oath.ReasonInfraFault)
+								return emitAttestResult(*jsonOut, *quiet, stdout, stderr, attestSummary{
+									Scope:      "attest",
+									Mode:       oath.ModeEnforced,
+									Status:     st,
+									Reason:     rc,
+									Retryable:  retry,
+									ProjectID:  pol.ProjectID,
+									BaseCommit: baseOID,
+									Candidate:  candOID,
+									RunID:      runID,
+									NoCache:    *noCache,
+								})
+							}
+							if reconciledN > 0 {
+								runID = newAttestRunID(candOID)
+								continue
+							}
+						}
+					}
+					st, rc, retry := gateErrDetails(rErr, oath.StatusInconclusive, oath.ReasonAuthoritativeConflict)
+					logDiag(stderr, *quiet, "scheduler re-verification plan rejected: %v", rErr)
+					return emitAttestResult(*jsonOut, *quiet, stdout, stderr, attestSummary{
+						Scope:      "attest",
+						Mode:       oath.ModeEnforced,
+						Status:     st,
+						Reason:     rc,
+						Retryable:  retry,
+						ProjectID:  pol.ProjectID,
+						BaseCommit: baseOID,
+						Candidate:  candOID,
+						RunID:      runID,
+						NoCache:    *noCache,
+					})
+				}
+				if !reverifyDup {
+					// We won the single budgeted re-verification owner slot!
+					releaseRunLock = tryLock
+					attestCfg.Run.RunID = runID
+					isReverifyAfterPass = true
+					break schedLoop
+				}
+				// Another caller concurrently claimed or completed the successor re-verification:
+				// release our unused lock and observe the active successor run!
+				tryLock()
+				observedInFlight = true
+				runID = newAttestRunID(candOID)
+				continue
 
 			case runner.AttemptDomainFailed:
 				return emitPersistentDomainFailure(activeAtt.RunID)
@@ -1734,11 +1818,10 @@ func cmdAttest(args []string, stdout, stderr io.Writer) int {
 		}
 	}
 
-executeAttest:
 	runAttestLaunchHook(attestCfg.Run.RunID)
 	outcome, env, err := launcher.AttestRun(ctx, attestCfg)
 	if err != nil {
-		if sched != nil && !alreadySucceeded {
+		if sched != nil {
 			_, rc, _ := gateErrDetails(err, oath.StatusInconclusive, oath.ReasonInfraFault)
 			schedRes := &oath.RunResult{
 				RunID:            runID,
@@ -1807,7 +1890,7 @@ executeAttest:
 	// persisting caches or sealing the scheduler attempt so overlapping waiters only
 	// ever observe validated, verified Tier-2 DSSE outcomes.
 	sealInconclusiveOnAbort := func() {
-		if sched != nil && !alreadySucceeded {
+		if sched != nil {
 			_ = sched.CompleteAttemptWithFailureMeta(schedKey, runID, &oath.RunResult{
 				RunID:          runID,
 				ExecutionError: oath.SomeExecutionError(oath.ReasonIncompleteExecution),
@@ -1916,7 +1999,7 @@ executeAttest:
 	if envRaw, mErr := json.MarshalIndent(env, "", "  "); mErr == nil {
 		envBytes := append(envRaw, '\n')
 		if status == oath.StatusEligible {
-			if sched != nil && !alreadySucceeded && runStoreDir != "" {
+			if sched != nil && runStoreDir != "" {
 				if cErr := receipt.WritePrivateJSONFile(runStoreDir, runStoreFilename(validated.RunID), envBytes); cErr != nil {
 					logDiag(stderr, *quiet, "store verified run handoff outcome: %v", cErr)
 					var ge *oath.GateError
@@ -1957,7 +2040,7 @@ executeAttest:
 					}
 				}
 			}
-		} else if status == oath.StatusFailed && failStoreDir != "" && reuseKeyDigest != "" {
+		} else if status == oath.StatusFailed && !isReverifyAfterPass && failStoreDir != "" && reuseKeyDigest != "" {
 			if cErr := receipt.WritePrivateJSONFile(failStoreDir, reuseKeyDigest+".dsse.json", envBytes); cErr != nil {
 				logDiag(stderr, *quiet, "store verified failing outcome entry: %v", cErr)
 				var ge *oath.GateError
@@ -1980,24 +2063,24 @@ executeAttest:
 	}
 
 	if sched != nil {
-		if alreadySucceeded {
-			// P2-P1-1: Re-running attest on an already-sealed passing commit must succeed
-			// idempotently when the re-run confirms VerdictPass, while freezing as
-			// AuthoritativeConflict if a non-deterministic re-run contradicts with VerdictFail!
-			if validated.DomainVerdict == oath.VerdictFail {
-				caseVerdicts := make(map[string]oath.CaseOutcomeStatus)
-				if validated.Implementation != nil {
-					for _, oc := range validated.Implementation.ObservedCases {
-						caseVerdicts[oc.ID] = oc.Status
-					}
-				}
-				targetRunID := schedPlannedRunID
-				if targetRunID == "" {
-					targetRunID = runID
-				}
-				cErr := sched.RecordAuthoritativeOutcome(schedKey, targetRunID, oath.VerdictFail, caseVerdicts)
-				st, rc, retry := gateErrDetails(cErr, oath.StatusInconclusive, oath.ReasonAuthoritativeConflict)
-				logDiag(stderr, *quiet, "re-run contradicted previously succeeded attempt %q: %v", runID, cErr)
+		schedRes := &oath.RunResult{
+			RunID:               runID,
+			DomainVerdict:       validated.DomainVerdict,
+			ExecutionError:      validated.ExecutionError,
+			StreamClosedCleanly: validated.Complete,
+		}
+		if validated.Implementation != nil {
+			scrubbed := make([]oath.ObservedCase, len(validated.Implementation.ObservedCases))
+			for i, oc := range validated.Implementation.ObservedCases {
+				oc.Diagnostic = "" // R52: raw diagnostics belong strictly in --audit-dir
+				scrubbed[i] = oc
+			}
+			schedRes.ObservedCases = scrubbed
+		}
+		if cErr := sched.CompleteAttemptWithFailureMeta(schedKey, runID, schedRes, &failMeta); cErr != nil {
+			st, rc, retry := gateErrDetails(cErr, oath.StatusInconclusive, oath.ReasonInfraFault)
+			logDiag(stderr, *quiet, "record scheduler attempt completion: %v", cErr)
+			if st == oath.StatusPolicyViolation || rc == oath.ReasonAuthoritativeConflict || validated.DomainVerdict == oath.VerdictFail {
 				return emitAttestResult(*jsonOut, *quiet, stdout, stderr, attestSummary{
 					Scope:         "attest",
 					Mode:          oath.ModeEnforced,
@@ -2008,42 +2091,9 @@ executeAttest:
 					BaseCommit:    baseOID,
 					Candidate:     candOID,
 					RunID:         runID,
-					DomainVerdict: oath.VerdictFail,
+					DomainVerdict: validated.DomainVerdict,
 					NoCache:       *noCache,
 				})
-			}
-		} else {
-			schedRes := &oath.RunResult{
-				RunID:               runID,
-				DomainVerdict:       validated.DomainVerdict,
-				ExecutionError:      validated.ExecutionError,
-				StreamClosedCleanly: validated.Complete,
-			}
-			if validated.Implementation != nil {
-				scrubbed := make([]oath.ObservedCase, len(validated.Implementation.ObservedCases))
-				for i, oc := range validated.Implementation.ObservedCases {
-					oc.Diagnostic = "" // R52: raw diagnostics belong strictly in --audit-dir
-					scrubbed[i] = oc
-				}
-				schedRes.ObservedCases = scrubbed
-			}
-			if cErr := sched.CompleteAttemptWithFailureMeta(schedKey, runID, schedRes, &failMeta); cErr != nil {
-				st, rc, retry := gateErrDetails(cErr, oath.StatusInconclusive, oath.ReasonInfraFault)
-				logDiag(stderr, *quiet, "record scheduler attempt completion: %v", cErr)
-				if st == oath.StatusPolicyViolation || validated.DomainVerdict == oath.VerdictFail {
-					return emitAttestResult(*jsonOut, *quiet, stdout, stderr, attestSummary{
-						Scope:      "attest",
-						Mode:       oath.ModeEnforced,
-						Status:     st,
-						Reason:     rc,
-						Retryable:  retry,
-						ProjectID:  pol.ProjectID,
-						BaseCommit: baseOID,
-						Candidate:  candOID,
-						RunID:      runID,
-						NoCache:    *noCache,
-					})
-				}
 			}
 		}
 	}

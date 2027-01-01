@@ -17,12 +17,13 @@ const (
 )
 
 type historyPersistentFailure struct {
-	ProjectID            string `json:"project_id"`
-	EffectiveInputDigest string `json:"effective_input_digest"`
-	OriginatingRunID     string `json:"originating_run_id"`
-	DigestVersion        int    `json:"digest_version,omitempty"`
-	OriginatingCommit    string `json:"originating_commit,omitempty"`
-	MigratedFromDigest   string `json:"migrated_from_digest,omitempty"`
+	ProjectID            string   `json:"project_id"`
+	EffectiveInputDigest string   `json:"effective_input_digest"`
+	OriginatingRunID     string   `json:"originating_run_id"`
+	RelatedRunIDs        []string `json:"related_run_ids,omitempty"`
+	DigestVersion        int      `json:"digest_version,omitempty"`
+	OriginatingCommit    string   `json:"originating_commit,omitempty"`
+	MigratedFromDigest   string   `json:"migrated_from_digest,omitempty"`
 }
 
 // historyAttemptSummary carries strictly bounded, non-sensitive execution attempt
@@ -159,6 +160,7 @@ func cmdHistory(args []string, stdout, stderr io.Writer) int {
 				ProjectID:            pf.ProjectID,
 				EffectiveInputDigest: pf.EffectiveInputDigest,
 				OriginatingRunID:     pf.OriginatingRunID,
+				RelatedRunIDs:        append([]string(nil), pf.RelatedRunIDs...),
 				DigestVersion:        pf.DigestVersion,
 				OriginatingCommit:    pf.OriginatingCommit,
 				MigratedFromDigest:   pf.MigratedFromDigest,

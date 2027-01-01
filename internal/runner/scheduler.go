@@ -169,19 +169,20 @@ type persistedSchedulerState struct {
 }
 
 type persistedDomainFailureRec struct {
-	ProjectID            string `json:"project_id"`
-	EffectiveInputDigest string `json:"effective_input_digest"`
-	RunID                string `json:"run_id"`
-	DigestVersion        int    `json:"digest_version,omitempty"`
-	MigratedFromDigest   string `json:"migrated_from_digest,omitempty"`
-	TreeContentDigest    string `json:"tree_content_digest,omitempty"`
-	OriginatingCommit    string `json:"originating_commit,omitempty"`
-	PolicyDigest         string `json:"policy_digest,omitempty"`
-	SpecIdentity         string `json:"spec_identity,omitempty"`
-	Platform             string `json:"platform,omitempty"`
-	Profile              string `json:"profile,omitempty"`
-	Purpose              string `json:"purpose,omitempty"`
-	VerifierID           string `json:"verifier_id,omitempty"`
+	ProjectID            string   `json:"project_id"`
+	EffectiveInputDigest string   `json:"effective_input_digest"`
+	RunID                string   `json:"run_id"`
+	RelatedRunIDs        []string `json:"related_run_ids,omitempty"`
+	DigestVersion        int      `json:"digest_version,omitempty"`
+	MigratedFromDigest   string   `json:"migrated_from_digest,omitempty"`
+	TreeContentDigest    string   `json:"tree_content_digest,omitempty"`
+	OriginatingCommit    string   `json:"originating_commit,omitempty"`
+	PolicyDigest         string   `json:"policy_digest,omitempty"`
+	SpecIdentity         string   `json:"spec_identity,omitempty"`
+	Platform             string   `json:"platform,omitempty"`
+	Profile              string   `json:"profile,omitempty"`
+	Purpose              string   `json:"purpose,omitempty"`
+	VerifierID           string   `json:"verifier_id,omitempty"`
 }
 
 type persistedGroupRecord struct {
@@ -578,6 +579,7 @@ type PersistentFailureRecord struct {
 	ProjectID            string
 	EffectiveInputDigest string
 	OriginatingRunID     string
+	RelatedRunIDs        []string
 	DigestVersion        int
 	MigratedFromDigest   string
 	TreeContentDigest    string
@@ -728,6 +730,7 @@ func decodePersistedSchedulerState(st persistedSchedulerState) (map[GroupKey]*Gr
 			ProjectID:            pf.ProjectID,
 			EffectiveInputDigest: pf.EffectiveInputDigest,
 			OriginatingRunID:     pf.RunID,
+			RelatedRunIDs:        append([]string(nil), pf.RelatedRunIDs...),
 			DigestVersion:        dv,
 			MigratedFromDigest:   pf.MigratedFromDigest,
 			TreeContentDigest:    pf.TreeContentDigest,
@@ -880,6 +883,7 @@ func (s *GroupScheduler) saveLocked() error {
 			ProjectID:            rec.ProjectID,
 			EffectiveInputDigest: rec.EffectiveInputDigest,
 			RunID:                rec.OriginatingRunID,
+			RelatedRunIDs:        append([]string(nil), rec.RelatedRunIDs...),
 			DigestVersion:        dv,
 			MigratedFromDigest:   rec.MigratedFromDigest,
 			TreeContentDigest:    rec.TreeContentDigest,
@@ -897,6 +901,7 @@ func (s *GroupScheduler) saveLocked() error {
 			ProjectID:            rec.ProjectID,
 			EffectiveInputDigest: rec.EffectiveInputDigest,
 			RunID:                rec.OriginatingRunID,
+			RelatedRunIDs:        append([]string(nil), rec.RelatedRunIDs...),
 			DigestVersion:        1,
 			MigratedFromDigest:   rec.MigratedFromDigest,
 			TreeContentDigest:    rec.TreeContentDigest,
@@ -1616,6 +1621,161 @@ func (s *GroupScheduler) RetryInfraFaultWithOwnerMeta(key GroupKey, failedRunID,
 	return retErr
 }
 
+// PlanReverifyAfterSealedPass atomically claims ONE budgeted owner slot for fresh
+// verification (cache miss or explicit --no-cache) after a prior AttemptSucceeded on key.
+//   - Enforces GlobalWorkerBudget so concurrent cache misses cannot bypass worker limits.
+//   - Uses expectedPrevRunID as a compare-and-swap guard: if another caller already claimed
+//     or completed a successor re-verification attempt (ActiveRunID != expectedPrevRunID),
+//     this call returns (rec.ActiveRunID, true, nil) so waiters coalesce onto the single owner.
+//   - Preserves rec.AuthoritativeVerdict and rec.AuthoritativeCases so any contradicting
+//     VerdictFail from the fresh run freezes the group with ReasonAuthoritativeConflict.
+func (s *GroupScheduler) PlanReverifyAfterSealedPass(key GroupKey, expectedPrevRunID, runID, owner, hostID string, hasOwnerLock bool) (string, bool, error) {
+	if key.ProjectID == "" || key.EffectiveInputDigest == "" || runID == "" {
+		return "", false, oath.NewGateError(oath.StatusInconclusive, oath.ReasonIncompleteExecution, "projectID, effectiveInputDigest, and runID are required", false, nil)
+	}
+	if expectedPrevRunID != "" && runID == expectedPrevRunID {
+		return "", false, oath.NewGateError(oath.StatusInconclusive, oath.ReasonIncompleteExecution, "re-verification requires a distinct runID", false, nil)
+	}
+
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	var (
+		retRunID string
+		retDup   bool
+		retErr   error
+	)
+	lockErr := s.withFileLock(true, func() error {
+		if err := s.loadLocked(); err != nil {
+			return err
+		}
+
+		rec, exists := s.groups[key]
+		if exists && rec.Frozen {
+			retRunID, retDup = rec.ActiveRunID, true
+			retErr = oath.NewGateError(
+				oath.StatusInconclusive,
+				oath.ReasonAuthoritativeConflict,
+				fmt.Sprintf("execution group is frozen due to %s", rec.FreezeReason),
+				false,
+				nil,
+			)
+			return nil
+		}
+
+		pk := persistKey(key.ProjectID, key.EffectiveInputDigest)
+		if pfRec, failed := s.persistentFailures[pk]; failed {
+			retRunID, retDup = pfRec.OriginatingRunID, true
+			retErr = oath.NewGateError(
+				oath.StatusFailed,
+				oath.ReasonRequiredCaseFailed,
+				fmt.Sprintf("genuine domain failure persists for identical effective input digest (originating run %q)", pfRec.OriginatingRunID),
+				false,
+				nil,
+			)
+			return nil
+		}
+		if legacyRec, failed := s.unresolvedLegacyFailures[pk]; failed {
+			retRunID, retDup = legacyRec.OriginatingRunID, true
+			retErr = oath.NewGateError(
+				oath.StatusFailed,
+				oath.ReasonRequiredCaseFailed,
+				fmt.Sprintf("legacy v1 domain failure persists for effective input digest (originating run %q)", legacyRec.OriginatingRunID),
+				false,
+				nil,
+			)
+			return nil
+		}
+		if unres, hasUnres := s.firstUnresolvedLegacyLocked(key.ProjectID); hasUnres {
+			retRunID, retDup = unres.OriginatingRunID, true
+			retErr = oath.NewGateError(
+				oath.StatusInconclusive,
+				oath.ReasonIncompleteExecution,
+				fmt.Sprintf("unresolved legacy v1 persistent failure (originating run %q) requires reconciliation before scheduling new runs", unres.OriginatingRunID),
+				false,
+				nil,
+			)
+			return nil
+		}
+
+		if exists && rec.ActiveRunID != "" {
+			active := findAttempt(rec, rec.ActiveRunID)
+			if active != nil {
+				switch active.State {
+				case AttemptPlanned, AttemptRunning:
+					// Another owner is ALREADY running fresh verification — coalesce!
+					retRunID, retDup = rec.ActiveRunID, true
+					return nil
+				case AttemptSucceeded:
+					// CAS guard: if another concurrent caller already started AND completed a
+					// successor re-verification since we saw expectedPrevRunID, coalesce onto it!
+					if expectedPrevRunID != "" && rec.ActiveRunID != expectedPrevRunID {
+						retRunID, retDup = rec.ActiveRunID, true
+						return nil
+					}
+				case AttemptDomainFailed:
+					retRunID, retDup = rec.ActiveRunID, true
+					retErr = oath.NewGateError(oath.StatusFailed, oath.ReasonRequiredCaseFailed, "genuine domain failure persists for execution group", false, nil)
+					return nil
+				case AttemptInfraFailed:
+					retRunID, retDup = rec.ActiveRunID, true
+					retErr = oath.NewGateError(oath.StatusInconclusive, oath.ReasonInfraFault, "previous attempt failed due to infrastructure fault; use RetryInfraFault", true, nil)
+					return nil
+				case AttemptInconclusive:
+					retRunID, retDup = rec.ActiveRunID, true
+					retErr = oath.NewGateError(oath.StatusInconclusive, oath.ReasonIncompleteExecution, "previous attempt ended inconclusive; automatic retry forbidden", false, nil)
+					return nil
+				case AttemptFrozenConflict:
+					retRunID, retDup = rec.ActiveRunID, true
+					retErr = oath.NewGateError(oath.StatusInconclusive, oath.ReasonAuthoritativeConflict, "execution group is frozen due to authoritative conflict", false, nil)
+					return nil
+				}
+			}
+		}
+
+		if activeWorkers := s.activeWorkersLocked(); s.globalWorkerBudget > 0 && activeWorkers >= s.globalWorkerBudget {
+			retErr = oath.NewGateError(
+				oath.StatusInconclusive,
+				oath.ReasonInfraFault,
+				fmt.Sprintf("global worker budget exhausted (%d/%d active)", activeWorkers, s.globalWorkerBudget),
+				true,
+				nil,
+			)
+			return nil
+		}
+
+		if !exists {
+			rec = &GroupRecord{
+				Key:                key,
+				AuthoritativeCases: make(map[string]oath.CaseOutcomeStatus),
+				SupersededRunIDs:   make(map[string]bool),
+			}
+			s.groups[key] = rec
+		}
+
+		attempt := &ExecutionAttempt{
+			RunID:         runID,
+			AttemptNumber: len(rec.Attempts) + 1,
+			Owner:         owner,
+			HostID:        hostID,
+			HasOwnerLock:  hasOwnerLock,
+			State:         AttemptPlanned,
+			Events:        make(map[string]string),
+			CaseEvents:    make(map[string]string),
+			CaseVerdicts:  make(map[string]oath.CaseOutcomeStatus),
+		}
+		rec.Attempts = append(rec.Attempts, attempt)
+		rec.ActiveRunID = runID
+		s.totalWorkersUsed++
+		retRunID, retDup = runID, false
+		return s.saveLocked()
+	})
+	if lockErr != nil {
+		return "", false, lockErr
+	}
+	return retRunID, retDup, retErr
+}
+
 func (s *GroupScheduler) firstUnresolvedLegacyLocked(projectID string) (PersistentFailureRecord, bool) {
 	var best PersistentFailureRecord
 	found := false
@@ -1632,10 +1792,95 @@ func (s *GroupScheduler) firstUnresolvedLegacyLocked(projectID string) (Persiste
 	return best, found
 }
 
+// deriveOriginatingCommitLocked determines the true originating commit SHA for a
+// migrated persistent failure without ever fabricating amended C' as the origin of C's failure:
+//  1. If any recorded GroupRecord for projectID has Group == "commit:<oid>" containing
+//     one of runIDs, return <oid>.
+//  2. Else if matchedLegacyV1 is true (the commit-bound b27f332 V1 digest matched),
+//     return fallbackCommit (mathematically proven to be the originating commit).
+//  3. Otherwise leave unknown ("").
+func (s *GroupScheduler) deriveOriginatingCommitLocked(projectID string, runIDs []string, matchedLegacyV1 bool, fallbackCommit string) string {
+	wantRuns := make(map[string]bool, len(runIDs))
+	for _, id := range runIDs {
+		if trimmed := strings.TrimSpace(id); trimmed != "" {
+			wantRuns[trimmed] = true
+		}
+	}
+	if len(wantRuns) > 0 {
+		// Deterministic scan over groups so multiple matching records yield a stable origin.
+		keys := make([]GroupKey, 0, len(s.groups))
+		for k := range s.groups {
+			keys = append(keys, k)
+		}
+		sort.Slice(keys, func(i, j int) bool {
+			if keys[i].ProjectID != keys[j].ProjectID {
+				return keys[i].ProjectID < keys[j].ProjectID
+			}
+			if keys[i].Group != keys[j].Group {
+				return keys[i].Group < keys[j].Group
+			}
+			if keys[i].Profile != keys[j].Profile {
+				return keys[i].Profile < keys[j].Profile
+			}
+			if keys[i].Purpose != keys[j].Purpose {
+				return keys[i].Purpose < keys[j].Purpose
+			}
+			return keys[i].EffectiveInputDigest < keys[j].EffectiveInputDigest
+		})
+		for _, k := range keys {
+			rec := s.groups[k]
+			if rec == nil || rec.Key.ProjectID != projectID || !strings.HasPrefix(rec.Key.Group, "commit:") {
+				continue
+			}
+			commitOID := strings.TrimSpace(strings.TrimPrefix(rec.Key.Group, "commit:"))
+			if commitOID == "" {
+				continue
+			}
+			if wantRuns[rec.ActiveRunID] {
+				return commitOID
+			}
+			for _, att := range rec.Attempts {
+				if att != nil && wantRuns[att.RunID] {
+					return commitOID
+				}
+			}
+		}
+	}
+	if matchedLegacyV1 {
+		return strings.TrimSpace(fallbackCommit)
+	}
+	return ""
+}
+
+func mergeRunIDs(primary string, extra ...string) (string, []string) {
+	seen := make(map[string]bool)
+	var all []string
+	add := func(id string) {
+		trimmed := strings.TrimSpace(id)
+		if trimmed == "" || seen[trimmed] {
+			return
+		}
+		seen[trimmed] = true
+		all = append(all, trimmed)
+	}
+	add(primary)
+	for _, id := range extra {
+		add(id)
+	}
+	if len(all) == 0 {
+		return "", nil
+	}
+	if len(all) == 1 {
+		return all[0], nil
+	}
+	return all[0], all[1:]
+}
+
 // CheckOrMigratePersistentFailure checks V2 persistent failures for (projectID, v2Digest),
-// atomically migrates a matching legacy V1 (b27f332 / schema_version 1) failure to V2 with
-// provenance when legacyV1Digest (or v2Digest) matches, and otherwise reports whether any
-// unresolved legacy V1 failure still exists for projectID (requiring fail-closed blocking).
+// atomically reconciles ALL proven matching legacy entries (both v2Digest and legacyV1Digest
+// when a mixed b27f332 + 3264f44 upgrade history exists, retaining all originating run IDs),
+// derives OriginatingCommit strictly from recorded runs or proven V1 matches (never fabricating
+// amended C'), and reports any remaining unresolved legacy V1 failure for projectID.
 func (s *GroupScheduler) CheckOrMigratePersistentFailure(
 	projectID, v2Digest, legacyV1Digest string,
 	meta PersistentFailureRecord,
@@ -1651,57 +1896,99 @@ func (s *GroupScheduler) CheckOrMigratePersistentFailure(
 			return err
 		}
 		v2PK := persistKey(projectID, v2Digest)
-		if pfRec, ok := s.persistentFailures[v2PK]; ok {
-			matchedRunID = pfRec.OriginatingRunID
-			return nil
-		}
-		// Check if an upgraded schema_version 1 file already stored v2Digest directly.
-		if legRec, ok := s.unresolvedLegacyFailures[v2PK]; ok {
-			promoted := PersistentFailureRecord{
-				ProjectID:            projectID,
-				EffectiveInputDigest: v2Digest,
-				OriginatingRunID:     legRec.OriginatingRunID,
-				DigestVersion:        2,
-				MigratedFromDigest:   legRec.EffectiveInputDigest,
-				TreeContentDigest:    meta.TreeContentDigest,
-				OriginatingCommit:    meta.OriginatingCommit,
-				PolicyDigest:         meta.PolicyDigest,
-				SpecIdentity:         meta.SpecIdentity,
-				Platform:             meta.Platform,
-				Profile:              meta.Profile,
-				Purpose:              meta.Purpose,
-				VerifierID:           meta.VerifierID,
-			}
-			s.persistentFailures[v2PK] = promoted
-			delete(s.unresolvedLegacyFailures, v2PK)
-			matchedRunID = legRec.OriginatingRunID
-			return s.saveLocked()
-		}
-		// Check exact legacy V1 (b27f332) commit-bound digest match -> promote to V2 with provenance!
+		existingV2, hasV2 := s.persistentFailures[v2PK]
+		legV2, hasLegV2 := s.unresolvedLegacyFailures[v2PK]
+		v1PK := ""
 		if strings.TrimSpace(legacyV1Digest) != "" {
-			v1PK := persistKey(projectID, legacyV1Digest)
-			if legRec, ok := s.unresolvedLegacyFailures[v1PK]; ok {
-				promoted := PersistentFailureRecord{
-					ProjectID:            projectID,
-					EffectiveInputDigest: v2Digest,
-					OriginatingRunID:     legRec.OriginatingRunID,
-					DigestVersion:        2,
-					MigratedFromDigest:   legacyV1Digest,
-					TreeContentDigest:    meta.TreeContentDigest,
-					OriginatingCommit:    meta.OriginatingCommit,
-					PolicyDigest:         meta.PolicyDigest,
-					SpecIdentity:         meta.SpecIdentity,
-					Platform:             meta.Platform,
-					Profile:              meta.Profile,
-					Purpose:              meta.Purpose,
-					VerifierID:           meta.VerifierID,
+			v1PK = persistKey(projectID, legacyV1Digest)
+		}
+		var (
+			legV1    PersistentFailureRecord
+			hasLegV1 bool
+		)
+		if v1PK != "" && v1PK != v2PK {
+			legV1, hasLegV1 = s.unresolvedLegacyFailures[v1PK]
+		}
+
+		if hasV2 || hasLegV2 || hasLegV1 {
+			var (
+				primary string
+				extras  []string
+			)
+			if hasV2 {
+				primary = existingV2.OriginatingRunID
+				extras = append(extras, existingV2.RelatedRunIDs...)
+			}
+			if hasLegV2 {
+				if primary == "" {
+					primary = legV2.OriginatingRunID
+				} else {
+					extras = append(extras, legV2.OriginatingRunID)
 				}
-				s.persistentFailures[v2PK] = promoted
+				extras = append(extras, legV2.RelatedRunIDs...)
+			}
+			if hasLegV1 {
+				if primary == "" {
+					primary = legV1.OriginatingRunID
+				} else {
+					extras = append(extras, legV1.OriginatingRunID)
+				}
+				extras = append(extras, legV1.RelatedRunIDs...)
+			}
+			primaryRun, relatedRuns := mergeRunIDs(primary, extras...)
+			allRuns := append([]string{primaryRun}, relatedRuns...)
+
+			merged := existingV2
+			merged.ProjectID = projectID
+			merged.EffectiveInputDigest = v2Digest
+			merged.OriginatingRunID = primaryRun
+			merged.RelatedRunIDs = relatedRuns
+			merged.DigestVersion = 2
+
+			if hasLegV1 {
+				merged.MigratedFromDigest = legacyV1Digest
+			} else if merged.MigratedFromDigest == "" && hasLegV2 {
+				merged.MigratedFromDigest = legV2.EffectiveInputDigest
+			}
+			if merged.TreeContentDigest == "" {
+				merged.TreeContentDigest = meta.TreeContentDigest
+			}
+			if merged.OriginatingCommit == "" {
+				merged.OriginatingCommit = s.deriveOriginatingCommitLocked(projectID, allRuns, hasLegV1, meta.OriginatingCommit)
+			}
+			if merged.PolicyDigest == "" {
+				merged.PolicyDigest = meta.PolicyDigest
+			}
+			if merged.SpecIdentity == "" {
+				merged.SpecIdentity = meta.SpecIdentity
+			}
+			if merged.Platform == "" {
+				merged.Platform = meta.Platform
+			}
+			if merged.Profile == "" {
+				merged.Profile = meta.Profile
+			}
+			if merged.Purpose == "" {
+				merged.Purpose = meta.Purpose
+			}
+			if merged.VerifierID == "" {
+				merged.VerifierID = meta.VerifierID
+			}
+
+			s.persistentFailures[v2PK] = merged
+			if hasLegV2 {
+				delete(s.unresolvedLegacyFailures, v2PK)
+			}
+			if hasLegV1 {
 				delete(s.unresolvedLegacyFailures, v1PK)
-				matchedRunID = legRec.OriginatingRunID
+			}
+			matchedRunID = merged.OriginatingRunID
+			if hasLegV2 || hasLegV1 {
 				return s.saveLocked()
 			}
+			return nil
 		}
+
 		// If ANY unresolved legacy V1 failure remains for this project (e.g., first post-upgrade
 		// request is already amended C' so V1(C') cannot match V1(C)), keep blocked fail-closed!
 		if unres, hasUnres := s.firstUnresolvedLegacyLocked(projectID); hasUnres {
@@ -1717,7 +2004,8 @@ func (s *GroupScheduler) CheckOrMigratePersistentFailure(
 }
 
 // ReconcileLegacyFailure explicitly migrates an unresolved legacy V1 failure record
-// (projectID, legacyV1Digest) to a V2 record (v2Digest) with provenance and metadata.
+// (projectID, legacyV1Digest) to a V2 record (v2Digest) with provenance and metadata,
+// merging cleanly with any existing V2 failure for v2Digest while retaining both runs.
 func (s *GroupScheduler) ReconcileLegacyFailure(projectID, legacyV1Digest, v2Digest string, meta PersistentFailureRecord) error {
 	if strings.TrimSpace(projectID) == "" || strings.TrimSpace(legacyV1Digest) == "" || strings.TrimSpace(v2Digest) == "" {
 		return oath.NewGateError(oath.StatusInconclusive, oath.ReasonInvalidSignatureOrSchema, "projectID, legacyV1Digest, and v2Digest are required", false, nil)
@@ -1737,21 +2025,50 @@ func (s *GroupScheduler) ReconcileLegacyFailure(projectID, legacyV1Digest, v2Dig
 			return nil
 		}
 		v2PK := persistKey(projectID, v2Digest)
-		s.persistentFailures[v2PK] = PersistentFailureRecord{
-			ProjectID:            projectID,
-			EffectiveInputDigest: v2Digest,
-			OriginatingRunID:     legRec.OriginatingRunID,
-			DigestVersion:        2,
-			MigratedFromDigest:   legacyV1Digest,
-			TreeContentDigest:    meta.TreeContentDigest,
-			OriginatingCommit:    meta.OriginatingCommit,
-			PolicyDigest:         meta.PolicyDigest,
-			SpecIdentity:         meta.SpecIdentity,
-			Platform:             meta.Platform,
-			Profile:              meta.Profile,
-			Purpose:              meta.Purpose,
-			VerifierID:           meta.VerifierID,
+		existingV2, hasV2 := s.persistentFailures[v2PK]
+		primary := legRec.OriginatingRunID
+		var extras []string
+		if hasV2 {
+			primary = existingV2.OriginatingRunID
+			extras = append(extras, existingV2.RelatedRunIDs...)
+			extras = append(extras, legRec.OriginatingRunID)
 		}
+		extras = append(extras, legRec.RelatedRunIDs...)
+		primaryRun, relatedRuns := mergeRunIDs(primary, extras...)
+		allRuns := append([]string{primaryRun}, relatedRuns...)
+
+		merged := existingV2
+		merged.ProjectID = projectID
+		merged.EffectiveInputDigest = v2Digest
+		merged.OriginatingRunID = primaryRun
+		merged.RelatedRunIDs = relatedRuns
+		merged.DigestVersion = 2
+		merged.MigratedFromDigest = legacyV1Digest
+		if merged.TreeContentDigest == "" {
+			merged.TreeContentDigest = meta.TreeContentDigest
+		}
+		if merged.OriginatingCommit == "" {
+			merged.OriginatingCommit = s.deriveOriginatingCommitLocked(projectID, allRuns, true, meta.OriginatingCommit)
+		}
+		if merged.PolicyDigest == "" {
+			merged.PolicyDigest = meta.PolicyDigest
+		}
+		if merged.SpecIdentity == "" {
+			merged.SpecIdentity = meta.SpecIdentity
+		}
+		if merged.Platform == "" {
+			merged.Platform = meta.Platform
+		}
+		if merged.Profile == "" {
+			merged.Profile = meta.Profile
+		}
+		if merged.Purpose == "" {
+			merged.Purpose = meta.Purpose
+		}
+		if merged.VerifierID == "" {
+			merged.VerifierID = meta.VerifierID
+		}
+		s.persistentFailures[v2PK] = merged
 		delete(s.unresolvedLegacyFailures, v1PK)
 		return s.saveLocked()
 	})

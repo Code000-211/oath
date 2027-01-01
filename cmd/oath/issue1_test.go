@@ -667,6 +667,162 @@ func TestIssue1_Item1_OverlappingCoalesceTimeoutAndDeadOwnerRecovery(t *testing.
 			t.Fatalf("remote-runner unknown liveness MUST NOT release worker slot, got ActiveWorkers=%d", psRem.ActiveWorkers())
 		}
 	}
+
+	// 6. Blocker 1 regression: after a sealed pass on C1 (GlobalWorkerBudget=1), TWO overlapping
+	//    callers pointed at the SAME new empty external --result-cache MUST coalesce onto ONE
+	//    budgeted re-verification owner (launches == 1, same fresh RunID distinct from original,
+	//    both outputs pass B2 gate, scheduler records attempt #2), and subsequent sequential
+	//    --no-cache still performs an explicit cold run (attempt #3, Reused=false)!
+	{
+		schedPath := filepath.Join(fx.extDir, "sched-reverify-coalesce.json")
+		initCache := filepath.Join(fx.extDir, "reverify-init-cache")
+		initOut := filepath.Join(fx.extDir, "reverify-init.dsse.json")
+		var origRunID string
+		{
+			var out, errBuf bytes.Buffer
+			code := run([]string{
+				"attest", "--json",
+				"--repo", fx.repoDir, "--base", fx.baseOID, "--candidate", c1,
+				"--key", fx.verKeyPath, "--key-id", fx.verKeyID,
+				"--scheduler-state", schedPath,
+				"--result-cache", initCache,
+				"--out", initOut,
+				"--", "./...",
+			}, nil, &out, &errBuf)
+			if code != int(oath.ExitSuccess) {
+				t.Fatalf("reverify setup attest expected exit 0, got %d out=%s err=%s", code, out.String(), errBuf.String())
+			}
+			var sum attestSummary
+			mustDecodeSingleJSON(t, out.Bytes(), &sum)
+			origRunID = sum.RunID
+		}
+
+		// Point TWO overlapping callers at a BRAND-NEW empty external --result-cache!
+		emptyCache := filepath.Join(fx.extDir, "reverify-empty-cache")
+		outA := filepath.Join(fx.extDir, "reverify-a", "outA.dsse.json")
+		outB := filepath.Join(fx.extDir, "reverify-b", "outB.dsse.json")
+		var launches atomic.Int32
+		ownerEntered := make(chan struct{})
+		releaseOwner := make(chan struct{})
+		restore := setAttestLaunchHook(func(runID string) {
+			if launches.Add(1) == 1 {
+				close(ownerEntered)
+				<-releaseOwner
+			}
+		})
+		defer restore()
+
+		var (
+			wg           sync.WaitGroup
+			codeA, codeB int
+			bufA, errA   bytes.Buffer
+			bufB, errB   bytes.Buffer
+		)
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			codeA = run([]string{
+				"attest", "--json",
+				"--repo", fx.repoDir, "--base", fx.baseOID, "--candidate", c1,
+				"--key", fx.verKeyPath, "--key-id", fx.verKeyID,
+				"--scheduler-state", schedPath,
+				"--result-cache", emptyCache,
+				"--wait-timeout", "30s",
+				"--out", outA,
+				"--", "./...",
+			}, nil, &bufA, &errA)
+		}()
+		<-ownerEntered
+
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			codeB = run([]string{
+				"attest", "--json",
+				"--repo", fx.repoDir, "--base", fx.baseOID, "--candidate", c1,
+				"--key", fx.verKeyPath, "--key-id", fx.verKeyID,
+				"--scheduler-state", schedPath,
+				"--result-cache", emptyCache,
+				"--wait-timeout", "30s",
+				"--out", outB,
+				"--", "./...",
+			}, nil, &bufB, &errB)
+		}()
+		time.Sleep(150 * time.Millisecond)
+		close(releaseOwner)
+		wg.Wait()
+		restore()
+
+		if codeA != int(oath.ExitSuccess) || codeB != int(oath.ExitSuccess) {
+			t.Fatalf("overlapping cache-miss reverify failed: codeA=%d outA=%s errA=%s | codeB=%d outB=%s errB=%s",
+				codeA, bufA.String(), errA.String(), codeB, bufB.String(), errB.String())
+		}
+		if launches.Load() != 1 {
+			t.Fatalf("Blocker 1 REGRESSION: expected EXACTLY 1 launch for overlapping cache-miss re-verification after sealed pass, got %d", launches.Load())
+		}
+		var sumA, sumB attestSummary
+		mustDecodeSingleJSON(t, bufA.Bytes(), &sumA)
+		mustDecodeSingleJSON(t, bufB.Bytes(), &sumB)
+		if sumA.RunID == "" || sumA.RunID == origRunID || sumA.RunID != sumB.RunID {
+			t.Fatalf("expected both callers to share ONE fresh reverify RunID != %q, got A=%q B=%q", origRunID, sumA.RunID, sumB.RunID)
+		}
+		if sumA.Reused || !sumB.Reused {
+			t.Fatalf("expected reverify owner Reused=false and waiter Reused=true, got A=%v B=%v", sumA.Reused, sumB.Reused)
+		}
+		// Scheduler must now record BOTH the original pass and the re-verification attempt, with ActiveWorkers==0.
+		effV2, _, pol, _, _ := computeV2EffDigestForTest(t, fx.repoDir, fx.baseOID, c1, "go-core", "contract", "gotest-tier2", []string{"./..."}, []string{"example.com/item1"}, []string{"example.com/item1/TestOK"})
+		keyC1 := runner.GroupKey{ProjectID: pol.ProjectID, EffectiveInputDigest: effV2, Profile: "go-core", Purpose: "contract", Group: "commit:" + c1}
+		psCheck, err := runner.NewPersistentGroupScheduler(schedPath, 2, 1)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if psCheck.ActiveWorkers() != 0 {
+			t.Fatalf("expected ActiveWorkers=0 after reverify completion, got %d", psCheck.ActiveWorkers())
+		}
+		snap, ok := psCheck.Snapshot(keyC1)
+		if !ok || len(snap.Attempts) != 2 || snap.ActiveRunID != sumA.RunID {
+			t.Fatalf("expected scheduler to record 2 attempts ending at %q, got ok=%v snap=%+v", sumA.RunID, ok, snap)
+		}
+		// Both outputs pass B2 gate cleanly.
+		absentAssign := filepath.Join(fx.extDir, "absent-assign-reverify.json")
+		writeFile(t, absentAssign, []byte(`{"snapshot_id":"s-rev","authoritative_lookup":true,"authoritative_absent":true}`))
+		for i, outDir := range []string{filepath.Dir(outA), filepath.Dir(outB)} {
+			var gOut, gErr bytes.Buffer
+			gCode := run([]string{
+				"gate", "--mode", "B2", "--json",
+				"--repo", fx.repoDir, "--base", fx.baseOID, "--candidate", c1,
+				"--assignments", absentAssign,
+				"--outcomes-dir", outDir,
+				"--scheduler-state", schedPath,
+			}, nil, &gOut, &gErr)
+			if gCode != int(oath.ExitSuccess) {
+				t.Fatalf("gate check for reverify caller #%d failed: exit=%d out=%s err=%s", i+1, gCode, gOut.String(), gErr.String())
+			}
+		}
+		// Explicit sequential --no-cache still performs a fresh cold run (attempt #3, Reused=false).
+		var coldLaunches atomic.Int32
+		restoreCold := setAttestLaunchHook(func(runID string) { coldLaunches.Add(1) })
+		defer restoreCold()
+		var coldOut, coldErr bytes.Buffer
+		coldCode := run([]string{
+			"attest", "--json",
+			"--repo", fx.repoDir, "--base", fx.baseOID, "--candidate", c1,
+			"--key", fx.verKeyPath, "--key-id", fx.verKeyID,
+			"--scheduler-state", schedPath,
+			"--result-cache", emptyCache,
+			"--no-cache",
+			"--", "./...",
+		}, nil, &coldOut, &coldErr)
+		restoreCold()
+		if coldCode != int(oath.ExitSuccess) || coldLaunches.Load() != 1 {
+			t.Fatalf("explicit --no-cache cold reverify failed: code=%d launches=%d out=%s err=%s", coldCode, coldLaunches.Load(), coldOut.String(), coldErr.String())
+		}
+		var coldSum attestSummary
+		mustDecodeSingleJSON(t, coldOut.Bytes(), &coldSum)
+		if coldSum.Reused || coldSum.RunID == sumA.RunID {
+			t.Fatalf("explicit --no-cache must produce fresh non-reused runID, got %+v", coldSum)
+		}
+	}
 }
 
 // TestIssue1_Item2_PersistentFailurePreservationGateBlockingAndB27f332Upgrade verifies:
@@ -1087,6 +1243,184 @@ func TestIssue1_Item2_PersistentFailurePreservationGateBlockingAndB27f332Upgrade
 			t.Fatalf("b27f332 Path B gate with unresolved legacy failure MUST block admission (exit 2), got %d out=%s err=%s", code, out.String(), errBuf.String())
 		}
 	}
+
+	// 6. Blocker 2 regression: mixed b27f332 + 3264f44 history on the same scheduler!
+	//    Fail C on b27f332 (v1DigestC -> runB27), then on 3264f44 (v2DigestC -> run326) in one schema_version 1 file.
+	//    Check C twice on current CLI -> BOTH proven matches reconciled atomically retaining BOTH runs,
+	//    and then a corrected passing tree (passC) MUST succeed (exit 0) in BOTH attest and gate!
+	v2DigestC, _, _, _, _ := computeV2EffDigestForTest(t, fx.repoDir, fx.baseOID, failC, "go-core", "contract", "gotest-tier2", []string{"./..."}, []string{"example.com/item2"}, []string{"example.com/item2/TestCase"})
+	const (
+		mixedB27Run = "attest-mixed-b27f332-1"
+		mixed326Run = "attest-mixed-3264f44-2"
+	)
+	mixedState := fmt.Sprintf(`{
+  "schema_version": 1,
+  "total_workers_used": 2,
+  "groups": [
+    {
+      "key": {"ProjectID":%q,"EffectiveInputDigest":%q,"Profile":"go-core","Purpose":"contract","Group":"grp-main"},
+      "active_run_id": %q,
+      "attempts": [{"run_id":%q,"attempt_number":1,"owner":"gotest-tier2","state":"domain_failed","events":{},"case_events":{},"case_verdicts":{}}],
+      "persistent_domain_fail": true,
+      "authoritative_verdict": "fail",
+      "authoritative_cases": {},
+      "superseded_run_ids": {}
+    },
+    {
+      "key": {"ProjectID":%q,"EffectiveInputDigest":%q,"Profile":"go-core","Purpose":"contract","Group":"commit:%s"},
+      "active_run_id": %q,
+      "attempts": [{"run_id":%q,"attempt_number":1,"owner":"gotest-tier2","state":"domain_failed","events":{},"case_events":{},"case_verdicts":{}}],
+      "persistent_domain_fail": true,
+      "authoritative_verdict": "fail",
+      "authoritative_cases": {},
+      "superseded_run_ids": {}
+    }
+  ],
+  "persistent_failures": [
+    {"project_id":%q,"effective_input_digest":%q,"run_id":%q},
+    {"project_id":%q,"effective_input_digest":%q,"run_id":%q}
+  ]
+}`, polLoaded.ProjectID, v1DigestC, mixedB27Run, mixedB27Run,
+		polLoaded.ProjectID, v2DigestC, failC, mixed326Run, mixed326Run,
+		polLoaded.ProjectID, v1DigestC, mixedB27Run,
+		polLoaded.ProjectID, v2DigestC, mixed326Run)
+
+	mixedSchedPath := filepath.Join(fx.extDir, "mixed-b27-326.json")
+	writeFile(t, mixedSchedPath, []byte(mixedState))
+	launchesBeforeMixed := launches.Load()
+	for checkNum := 1; checkNum <= 2; checkNum++ {
+		var out, errBuf bytes.Buffer
+		code := run([]string{
+			"attest", "--json",
+			"--repo", fx.repoDir, "--base", fx.baseOID, "--candidate", failC,
+			"--key", fx.verKeyPath, "--key-id", fx.verKeyID,
+			"--scheduler-state", mixedSchedPath,
+			"--", "./...",
+		}, nil, &out, &errBuf)
+		if code != int(oath.ExitFailed) {
+			t.Fatalf("mixed upgrade check #%d on C expected exit 1, got %d out=%s err=%s", checkNum, code, out.String(), errBuf.String())
+		}
+		if launches.Load() != launchesBeforeMixed {
+			t.Fatalf("mixed upgrade check #%d on C must not execute tests", checkNum)
+		}
+	}
+	// Verify unified V2 record retains BOTH runs, true originating_commit=failC, and ZERO unresolved legacy entries.
+	_, mixedPFs, err := runner.LoadSchedulerSnapshot(mixedSchedPath)
+	if err != nil || len(mixedPFs) != 1 || mixedPFs[0].DigestVersion != 2 || mixedPFs[0].OriginatingCommit != failC {
+		t.Fatalf("expected 1 reconciled V2 failure with OriginatingCommit=%q, got %+v err=%v", failC, mixedPFs, err)
+	}
+	retainedRuns := append([]string{mixedPFs[0].OriginatingRunID}, mixedPFs[0].RelatedRunIDs...)
+	hasM1, hasM2 := false, false
+	for _, r := range retainedRuns {
+		if r == mixedB27Run {
+			hasM1 = true
+		}
+		if r == mixed326Run {
+			hasM2 = true
+		}
+	}
+	if !hasM1 || !hasM2 {
+		t.Fatalf("mixed upgrade MUST retain both %q and %q, got %v", mixedB27Run, mixed326Run, retainedRuns)
+	}
+	// Corrected passing tree (passC) MUST now pass BOTH attest and gate with exit 0 (no exit-2 stall)!
+	fixedOutDir := filepath.Join(fx.extDir, "mixed-fixed-outcomes")
+	if err := os.MkdirAll(fixedOutDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	{
+		var out, errBuf bytes.Buffer
+		code := run([]string{
+			"attest", "--json",
+			"--repo", fx.repoDir, "--base", fx.baseOID, "--candidate", passC,
+			"--key", fx.verKeyPath, "--key-id", fx.verKeyID,
+			"--scheduler-state", mixedSchedPath,
+			"--out", filepath.Join(fixedOutDir, "fixed.dsse.json"),
+			"--", "./...",
+		}, nil, &out, &errBuf)
+		if code != int(oath.ExitSuccess) {
+			t.Fatalf("Blocker 2 REGRESSION: corrected tree attest after mixed upgrade stalled with exit=%d out=%s err=%s", code, out.String(), errBuf.String())
+		}
+	}
+	{
+		var out, errBuf bytes.Buffer
+		code := run([]string{
+			"gate", "--mode", "B2", "--json",
+			"--repo", fx.repoDir, "--base", fx.baseOID, "--candidate", passC,
+			"--assignments", absentAssign,
+			"--outcomes-dir", fixedOutDir,
+			"--scheduler-state", mixedSchedPath,
+		}, nil, &out, &errBuf)
+		if code != int(oath.ExitSuccess) {
+			t.Fatalf("Blocker 2 REGRESSION: corrected tree gate after mixed upgrade stalled with exit=%d out=%s err=%s", code, out.String(), errBuf.String())
+		}
+	}
+
+	// 7. Blocker 2b regression: upgrading 3264f44 directly on metadata-only C' MUST derive OriginatingCommit=failC
+	//    from the recorded group (or leave it "" when absent) — NEVER recording failCPrime as origin!
+	{
+		s326WithGroup := fmt.Sprintf(`{
+  "schema_version": 1,
+  "total_workers_used": 1,
+  "groups": [
+    {
+      "key": {"ProjectID":%q,"EffectiveInputDigest":%q,"Profile":"go-core","Purpose":"contract","Group":"commit:%s"},
+      "active_run_id": %q,
+      "attempts": [{"run_id":%q,"attempt_number":1,"owner":"gotest-tier2","state":"domain_failed","events":{},"case_events":{},"case_verdicts":{}}],
+      "persistent_domain_fail": true,
+      "authoritative_verdict": "fail",
+      "authoritative_cases": {},
+      "superseded_run_ids": {}
+    }
+  ],
+  "persistent_failures": [
+    {"project_id":%q,"effective_input_digest":%q,"run_id":%q}
+  ]
+}`, polLoaded.ProjectID, v2DigestC, failC, mixed326Run, mixed326Run, polLoaded.ProjectID, v2DigestC, mixed326Run)
+		pWith := filepath.Join(fx.extDir, "s326-direct-cprime-with-group.json")
+		writeFile(t, pWith, []byte(s326WithGroup))
+		var out, errBuf bytes.Buffer
+		code := run([]string{
+			"attest", "--json",
+			"--repo", fx.repoDir, "--base", fx.baseOID, "--candidate", failCPrime,
+			"--key", fx.verKeyPath, "--key-id", fx.verKeyID,
+			"--scheduler-state", pWith,
+			"--", "./...",
+		}, nil, &out, &errBuf)
+		if code != int(oath.ExitFailed) {
+			t.Fatalf("3264f44 direct C' upgrade expected exit 1, got %d out=%s", code, out.String())
+		}
+		_, pfs, err := runner.LoadSchedulerSnapshot(pWith)
+		if err != nil || len(pfs) != 1 || pfs[0].OriginatingCommit != failC {
+			t.Fatalf("Blocker 2b REGRESSION: expected OriginatingCommit=%q derived from recorded group, got %+v err=%v", failC, pfs, err)
+		}
+
+		s326NoGroup := fmt.Sprintf(`{
+  "schema_version": 1,
+  "total_workers_used": 1,
+  "groups": [],
+  "persistent_failures": [
+    {"project_id":%q,"effective_input_digest":%q,"run_id":%q}
+  ]
+}`, polLoaded.ProjectID, v2DigestC, mixed326Run)
+		pWithout := filepath.Join(fx.extDir, "s326-direct-cprime-no-group.json")
+		writeFile(t, pWithout, []byte(s326NoGroup))
+		out.Reset()
+		errBuf.Reset()
+		code2 := run([]string{
+			"attest", "--json",
+			"--repo", fx.repoDir, "--base", fx.baseOID, "--candidate", failCPrime,
+			"--key", fx.verKeyPath, "--key-id", fx.verKeyID,
+			"--scheduler-state", pWithout,
+			"--", "./...",
+		}, nil, &out, &errBuf)
+		if code2 != int(oath.ExitFailed) {
+			t.Fatalf("3264f44 no-group direct C' upgrade expected exit 1, got %d out=%s", code2, out.String())
+		}
+		_, pfs2, err := runner.LoadSchedulerSnapshot(pWithout)
+		if err != nil || len(pfs2) != 1 || pfs2[0].OriginatingCommit != "" {
+			t.Fatalf("Blocker 2b REGRESSION: without recorded group OriginatingCommit MUST remain unknown (\"\"), got %+v err=%v", pfs2, err)
+		}
+	}
 }
 
 // TestIssue1_Item3_ApprovalDeliveryDuplicateOneStartAndChangedBaseHead_R43 verifies:
@@ -1397,32 +1731,34 @@ func TestIssue1_Item3_ApprovalDeliveryDuplicateOneStartAndChangedBaseHead_R43(t 
 	}
 
 	// Step 5: Changed head (C2 != C1) on PR #11:
-	//   - Old approval on C1 does NOT authorize C2 -> gate exits 3 (review_required)!
-	//   - Both groups MUST run fresh for C2 (reused=false per R45), NEVER reusing C1's positive evidence!
-	//   - Once fresh approval for C2 arrives -> gate on (B1, C2) exits 0 (eligible) separately!
+	//   - Independent group `go-indep` runs fresh for C2 (reused=false per R45, no reuse from C1).
+	//   - Dependent group `go-dep` MUST NOT start (0 launches for C2) while only stale C1 approval exists!
+	//   - Gate on (B1, C2) exits 3 (review_required).
+	//   - Once valid signed approval specifically for C2 arrives, resume reuses `go-indep` (0 extra launches),
+	//     starts `go-dep` EXACTLY ONCE for C2 (depLaunches 1 -> 2), and admits eligible (exit 0).
+	//   - Duplicate approval delivery for C2 starts ZERO extra runs for either group (indep=2, dep=2)!
 	prMu.Lock()
 	prHeadSHA = c2
 	// approvedCommit STILL points to old c1 (NOT c2)!
 	prMu.Unlock()
 
-	c2Outcomes := filepath.Join(fx.extDir, "step5-c2-outcomes")
-	if err := os.MkdirAll(c2Outcomes, 0o700); err != nil {
+	c2WaitOutcomes := filepath.Join(fx.extDir, "step5-c2-wait-outcomes")
+	if err := os.MkdirAll(c2WaitOutcomes, 0o700); err != nil {
 		t.Fatal(err)
 	}
-	code, sumIndepC2 := runGroupAttest(c2, "go-indep", "./pkg_indep", filepath.Join(c2Outcomes, "indep.dsse.json"))
+	code, sumIndepC2 := runGroupAttest(c2, "go-indep", "./pkg_indep", filepath.Join(c2WaitOutcomes, "indep.dsse.json"))
 	if code != int(oath.ExitSuccess) || sumIndepC2.Reused || indepLaunches.Load() != 2 {
 		t.Fatalf("Step 5 changed head C2 must run fresh go-indep (no R45 reuse from C1): code=%d reused=%v indepLaunches=%d", code, sumIndepC2.Reused, indepLaunches.Load())
 	}
-	code, sumDepC2 := runGroupAttest(c2, "go-dep", "./pkg_dep", filepath.Join(c2Outcomes, "dep.dsse.json"))
-	if code != int(oath.ExitSuccess) || sumDepC2.Reused || depLaunches.Load() != 2 {
-		t.Fatalf("Step 5 changed head C2 must run fresh go-dep (no R45 reuse from C1): code=%d reused=%v depLaunches=%d", code, sumDepC2.Reused, depLaunches.Load())
+	if depLaunches.Load() != 1 {
+		t.Fatalf("Step 5 MUST have ZERO go-dep starts for C2 before valid C2 approval; got depLaunches=%d", depLaunches.Load())
 	}
 	{
 		var out, errBuf bytes.Buffer
 		gCode := run([]string{
 			"gate", "--mode", "B2", "--json",
 			"--repo", fx.repoDir, "--base", fx.baseOID, "--candidate", c2,
-			"--outcomes-dir", c2Outcomes,
+			"--outcomes-dir", c2WaitOutcomes,
 			"--github-owner", "acme", "--github-repo", "item3", "--github-pr", "11", "--github-api-url", ghSrv.URL,
 			"--scheduler-state", schedPath,
 			"--binding-store", bindStorePath,
@@ -1430,26 +1766,78 @@ func TestIssue1_Item3_ApprovalDeliveryDuplicateOneStartAndChangedBaseHead_R43(t 
 		if gCode != int(oath.ExitReviewRequired) {
 			t.Fatalf("Step 5 changed head C2 with stale C1 approval MUST exit 3 (review_required), got %d out=%s err=%s", gCode, out.String(), errBuf.String())
 		}
+		if depLaunches.Load() != 1 {
+			t.Fatalf("Step 5 go-dep must remain unstarted for C2 while blocked; got depLaunches=%d", depLaunches.Load())
+		}
 	}
 
-	// Deliver fresh approval specifically for C2 -> gate admits (B1, C2) eligible (exit 0)!
+	// Deliver valid signed approval specifically for C2 -> reuse go-indep (0 extra launches),
+	// start go-dep EXACTLY ONCE for C2 (depLaunches 1 -> 2), and admit (B1, C2) eligible (exit 0)!
 	prMu.Lock()
 	approvedCommit = c2
 	approvedSpecDigest = c2SpecDig
 	reviewEventSeq = 301
 	prMu.Unlock()
+
+	c2ApprovedOutcomes := filepath.Join(fx.extDir, "step5-c2-approved-outcomes")
+	if err := os.MkdirAll(c2ApprovedOutcomes, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	code, sumIndepC2Reuse := runGroupAttest(c2, "go-indep", "./pkg_indep", filepath.Join(c2ApprovedOutcomes, "indep.dsse.json"))
+	if code != int(oath.ExitSuccess) || !sumIndepC2Reuse.Reused || indepLaunches.Load() != 2 {
+		t.Fatalf("Step 5 post-C2-approval must reuse go-indep with 0 extra launches: code=%d reused=%v indepLaunches=%d", code, sumIndepC2Reuse.Reused, indepLaunches.Load())
+	}
+	code, sumDepC2 := runGroupAttest(c2, "go-dep", "./pkg_dep", filepath.Join(c2ApprovedOutcomes, "dep.dsse.json"))
+	if code != int(oath.ExitSuccess) || sumDepC2.Reused || depLaunches.Load() != 2 {
+		t.Fatalf("Step 5 post-C2-approval must start go-dep EXACTLY ONCE for C2: code=%d reused=%v depLaunches=%d", code, sumDepC2.Reused, depLaunches.Load())
+	}
 	{
 		var out, errBuf bytes.Buffer
 		gCode := run([]string{
 			"gate", "--mode", "B2", "--json",
 			"--repo", fx.repoDir, "--base", fx.baseOID, "--candidate", c2,
-			"--outcomes-dir", c2Outcomes,
+			"--outcomes-dir", c2ApprovedOutcomes,
 			"--github-owner", "acme", "--github-repo", "item3", "--github-pr", "11", "--github-api-url", ghSrv.URL,
 			"--scheduler-state", schedPath,
 			"--binding-store", bindStorePath,
 		}, nil, &out, &errBuf)
 		if gCode != int(oath.ExitSuccess) {
 			t.Fatalf("Step 5 freshly approved C2 expected exit 0 (eligible), got %d out=%s err=%s", gCode, out.String(), errBuf.String())
+		}
+	}
+
+	// Duplicate approval delivery for C2 -> ZERO extra launches for EITHER group (indep=2, dep=2)!
+	prMu.Lock()
+	reviewEventSeq = 302
+	prMu.Unlock()
+
+	c2DupOutcomes := filepath.Join(fx.extDir, "step5-c2-dup-outcomes")
+	if err := os.MkdirAll(c2DupOutcomes, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	code, sumIndepC2Dup := runGroupAttest(c2, "go-indep", "./pkg_indep", filepath.Join(c2DupOutcomes, "indep.dsse.json"))
+	if code != int(oath.ExitSuccess) || !sumIndepC2Dup.Reused || indepLaunches.Load() != 2 {
+		t.Fatalf("Step 5 duplicate C2 approval must reuse go-indep (0 extra launches): code=%d reused=%v indepLaunches=%d", code, sumIndepC2Dup.Reused, indepLaunches.Load())
+	}
+	code, sumDepC2Dup := runGroupAttest(c2, "go-dep", "./pkg_dep", filepath.Join(c2DupOutcomes, "dep.dsse.json"))
+	if code != int(oath.ExitSuccess) || !sumDepC2Dup.Reused || depLaunches.Load() != 2 {
+		t.Fatalf("Step 5 duplicate C2 approval must reuse go-dep (0 extra launches): code=%d reused=%v depLaunches=%d", code, sumDepC2Dup.Reused, depLaunches.Load())
+	}
+	if totalLaunches.Load() != 4 {
+		t.Fatalf("Step 5 expected total launches == 4 (C1: 1+1, C2: 1+1), got %d", totalLaunches.Load())
+	}
+	{
+		var out, errBuf bytes.Buffer
+		gCode := run([]string{
+			"gate", "--mode", "B2", "--json",
+			"--repo", fx.repoDir, "--base", fx.baseOID, "--candidate", c2,
+			"--outcomes-dir", c2DupOutcomes,
+			"--github-owner", "acme", "--github-repo", "item3", "--github-pr", "11", "--github-api-url", ghSrv.URL,
+			"--scheduler-state", schedPath,
+			"--binding-store", bindStorePath,
+		}, nil, &out, &errBuf)
+		if gCode != int(oath.ExitSuccess) {
+			t.Fatalf("Step 5 duplicate C2 approval gate expected exit 0, got %d out=%s err=%s", gCode, out.String(), errBuf.String())
 		}
 	}
 }

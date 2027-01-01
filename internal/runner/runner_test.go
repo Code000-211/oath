@@ -1244,3 +1244,305 @@ func TestGroupScheduler_LegacyV1ToV2MigrationAndUnresolvedBlock(t *testing.T) {
 		t.Fatalf("after ReconcileLegacyFailure expected V2 hit %q, got matched=%q unres=%v err=%v", origRunID, matchedAfterRec, unresAfterRec, err)
 	}
 }
+
+func TestGroupScheduler_PlanReverifyAfterSealedPassCoalescesAndDetectsConflict(t *testing.T) {
+	statePath := filepath.Join(t.TempDir(), "scheduler.json")
+	ps, err := NewPersistentGroupScheduler(statePath, 2, 1)
+	if err != nil {
+		t.Fatalf("NewPersistentGroupScheduler: %v", err)
+	}
+	key := GroupKey{
+		ProjectID:            "proj-reverify",
+		EffectiveInputDigest: "sha256:reverify-1",
+		Profile:              "go-core",
+		Purpose:              "contract",
+		Group:                "commit:ccc111",
+	}
+	// Initial sealed passing attempt.
+	if _, dup, err := ps.PlanWithOwnerMeta(key, "run-pass-1", "verifier", LocalHostID(), true); err != nil || dup {
+		t.Fatalf("initial Plan: dup=%v err=%v", dup, err)
+	}
+	if err := ps.CompleteAttempt(key, "run-pass-1", &oath.RunResult{
+		RunID:               "run-pass-1",
+		DomainVerdict:       oath.VerdictPass,
+		StreamClosedCleanly: true,
+		ExecutionError:      oath.NullExecutionError(),
+		ObservedCases:       []oath.ObservedCase{{ID: "pkg/TestA", Status: oath.CasePass}},
+	}); err != nil {
+		t.Fatalf("initial CompleteAttempt: %v", err)
+	}
+
+	// 1. Race 8 concurrent callers trying PlanReverifyAfterSealedPass with expectedPrevRunID="run-pass-1":
+	//    EXACTLY ONE caller MUST win (dup==false) and hold the sole GlobalWorkerBudget=1 slot!
+	var (
+		wins       atomic.Int32
+		dups       atomic.Int32
+		winningRun atomic.Value
+		wg         sync.WaitGroup
+	)
+	for i := 0; i < 8; i++ {
+		wg.Add(1)
+		idx := i
+		go func() {
+			defer wg.Done()
+			rid := fmt.Sprintf("run-reverify-%d", idx)
+			assigned, dup, pErr := ps.PlanReverifyAfterSealedPass(key, "run-pass-1", rid, "verifier", LocalHostID(), true)
+			if pErr != nil {
+				t.Errorf("concurrent PlanReverifyAfterSealedPass #%d unexpected err: %v", idx, pErr)
+				return
+			}
+			if !dup {
+				wins.Add(1)
+				winningRun.Store(assigned)
+			} else {
+				dups.Add(1)
+			}
+		}()
+	}
+	wg.Wait()
+	if wins.Load() != 1 || dups.Load() != 7 {
+		t.Fatalf("expected 1 reverify owner and 7 coalesced waiters, got wins=%d dups=%d", wins.Load(), dups.Load())
+	}
+	if ps.ActiveWorkers() != 1 {
+		t.Fatalf("expected ActiveWorkers=1 during active re-verification, got %d", ps.ActiveWorkers())
+	}
+
+	// Unrelated group MUST be blocked by GlobalWorkerBudget=1 while re-verification runs!
+	otherKey := GroupKey{
+		ProjectID:            "proj-reverify",
+		EffectiveInputDigest: "sha256:other-2",
+		Profile:              "go-core",
+		Purpose:              "contract",
+		Group:                "commit:ddd222",
+	}
+	if _, _, err := ps.Plan(otherKey, "run-other-1", "verifier"); err == nil {
+		t.Fatal("expected unrelated group to be blocked by GlobalWorkerBudget=1 during re-verification")
+	}
+
+	// Complete winning re-verification as VerdictPass -> releases worker slot!
+	winID := winningRun.Load().(string)
+	if err := ps.CompleteAttempt(key, winID, &oath.RunResult{
+		RunID:               winID,
+		DomainVerdict:       oath.VerdictPass,
+		StreamClosedCleanly: true,
+		ExecutionError:      oath.NullExecutionError(),
+		ObservedCases:       []oath.ObservedCase{{ID: "pkg/TestA", Status: oath.CasePass}},
+	}); err != nil {
+		t.Fatalf("complete reverify pass: %v", err)
+	}
+	if ps.ActiveWorkers() != 0 {
+		t.Fatalf("expected ActiveWorkers=0 after reverify pass, got %d", ps.ActiveWorkers())
+	}
+
+	// 2. CAS guard: delayed caller still holding stale expectedPrevRunID="run-pass-1" MUST coalesce onto winID!
+	assignedLate, dupLate, err := ps.PlanReverifyAfterSealedPass(key, "run-pass-1", "run-reverify-late", "verifier", LocalHostID(), true)
+	if err != nil || !dupLate || assignedLate != winID {
+		t.Fatalf("CAS guard failed: expected (winID=%q, dup=true, nil), got (%q, %v, %v)", winID, assignedLate, dupLate, err)
+	}
+
+	// 3. Explicit cold re-run with current expectedPrevRunID=winID that contradicts with VerdictFail
+	//    MUST freeze the group with ReasonAuthoritativeConflict!
+	if assigned3, dup3, err := ps.PlanReverifyAfterSealedPass(key, winID, "run-reverify-conflict", "verifier", LocalHostID(), true); err != nil || dup3 || assigned3 != "run-reverify-conflict" {
+		t.Fatalf("cold reverify plan failed: assigned=%q dup=%v err=%v", assigned3, dup3, err)
+	}
+	cErr := ps.CompleteAttempt(key, "run-reverify-conflict", &oath.RunResult{
+		RunID:               "run-reverify-conflict",
+		DomainVerdict:       oath.VerdictFail,
+		StreamClosedCleanly: true,
+		ExecutionError:      oath.NullExecutionError(),
+		ObservedCases:       []oath.ObservedCase{{ID: "pkg/TestA", Status: oath.CaseFail}},
+	})
+	if cErr == nil {
+		t.Fatal("expected contradicting re-verification VerdictFail to return authoritative conflict")
+	}
+	var ge *oath.GateError
+	if !errors.As(cErr, &ge) || ge.ReasonCode != oath.ReasonAuthoritativeConflict {
+		t.Fatalf("expected ReasonAuthoritativeConflict, got %v", cErr)
+	}
+	if frozen, _ := ps.IsFrozen(key); !frozen {
+		t.Fatal("expected group to be frozen after contradicting re-verification")
+	}
+}
+
+func TestGroupScheduler_MixedB27f332And3264f44UpgradeAndOriginatingCommit(t *testing.T) {
+	const (
+		proj          = "github.com/acme/mixed-upgrade"
+		commitC       = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+		commitCPrime  = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+		v1DigestC     = "1111111111111111111111111111111111111111111111111111111111111111"
+		v2DigestTree  = "2222222222222222222222222222222222222222222222222222222222222222"
+		v2DigestFixed = "3333333333333333333333333333333333333333333333333333333333333333"
+		runB27        = "attest-b27f332-run-1"
+		run326        = "attest-3264f44-run-2"
+	)
+
+	// 1. Mixed schema_version 1 state: C failed on b27f332 (v1DigestC -> runB27) AND on 3264f44 (v2DigestTree -> run326).
+	mixedJSON := fmt.Sprintf(`{
+  "schema_version": 1,
+  "total_workers_used": 2,
+  "groups": [
+    {
+      "key": {"ProjectID":%q,"EffectiveInputDigest":%q,"Profile":"go-core","Purpose":"contract","Group":"grp-main"},
+      "active_run_id": %q,
+      "attempts": [{"run_id":%q,"attempt_number":1,"owner":"gotest-tier2","state":"domain_failed","events":{},"case_events":{},"case_verdicts":{}}],
+      "persistent_domain_fail": true,
+      "authoritative_verdict": "fail",
+      "authoritative_cases": {},
+      "superseded_run_ids": {}
+    },
+    {
+      "key": {"ProjectID":%q,"EffectiveInputDigest":%q,"Profile":"go-core","Purpose":"contract","Group":"commit:%s"},
+      "active_run_id": %q,
+      "attempts": [{"run_id":%q,"attempt_number":1,"owner":"gotest-tier2","state":"domain_failed","events":{},"case_events":{},"case_verdicts":{}}],
+      "persistent_domain_fail": true,
+      "authoritative_verdict": "fail",
+      "authoritative_cases": {},
+      "superseded_run_ids": {}
+    }
+  ],
+  "persistent_failures": [
+    {"project_id":%q,"effective_input_digest":%q,"run_id":%q},
+    {"project_id":%q,"effective_input_digest":%q,"run_id":%q}
+  ]
+}`, proj, v1DigestC, runB27, runB27, proj, v2DigestTree, commitC, run326, run326, proj, v1DigestC, runB27, proj, v2DigestTree, run326)
+
+	pathMixed := filepath.Join(t.TempDir(), "mixed.json")
+	if err := os.WriteFile(pathMixed, []byte(mixedJSON), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	schedMixed, err := NewPersistentGroupScheduler(pathMixed, 1, 4)
+	if err != nil {
+		t.Fatal(err)
+	}
+	metaC := PersistentFailureRecord{
+		ProjectID:         proj,
+		TreeContentDigest: "tree-c",
+		OriginatingCommit: commitC,
+		PolicyDigest:      "pol-1",
+		SpecIdentity:      "spec-1",
+		Platform:          "linux/amd64",
+		Profile:           "go-core",
+		Purpose:           "contract",
+		VerifierID:        "gotest-tier2",
+	}
+	// First check on C MUST reconcile BOTH v2DigestTree AND v1DigestC atomically, retaining BOTH runs!
+	matchedRun, unres, _, err := schedMixed.CheckOrMigratePersistentFailure(proj, v2DigestTree, v1DigestC, metaC)
+	if err != nil || unres || matchedRun == "" {
+		t.Fatalf("mixed CheckOrMigrate on C failed: matched=%q unres=%v err=%v", matchedRun, unres, err)
+	}
+	_, pfs, err := LoadSchedulerSnapshot(pathMixed)
+	if err != nil || len(pfs) != 1 {
+		t.Fatalf("expected 1 unified V2 record and 0 unresolved legacy records, got len=%d pfs=%+v err=%v", len(pfs), pfs, err)
+	}
+	if pfs[0].DigestVersion != 2 || pfs[0].MigratedFromDigest != v1DigestC || pfs[0].OriginatingCommit != commitC {
+		t.Fatalf("unexpected unified V2 record: %+v", pfs[0])
+	}
+	allRetained := append([]string{pfs[0].OriginatingRunID}, pfs[0].RelatedRunIDs...)
+	hasB27, has326 := false, false
+	for _, id := range allRetained {
+		if id == runB27 {
+			hasB27 = true
+		}
+		if id == run326 {
+			has326 = true
+		}
+	}
+	if !hasB27 || !has326 {
+		t.Fatalf("expected BOTH %q and %q retained, got %v", runB27, run326, allRetained)
+	}
+	// Corrected tree MUST NOT be stalled by any leftover unresolved legacy entry!
+	matchedFix, unresFix, _, err := schedMixed.CheckOrMigratePersistentFailure(proj, v2DigestFixed, "v1-fixed", metaC)
+	if err != nil || unresFix || matchedFix != "" {
+		t.Fatalf("corrected tree MUST NOT stall after mixed upgrade: matched=%q unres=%v err=%v", matchedFix, unresFix, err)
+	}
+
+	// 2. Self-healing: an already-half-migrated schema_version 2 file (V2 run326 + unresolved V1 runB27)
+	//    MUST ALSO reconcile runB27 when C is checked instead of returning early on V2!
+	halfMigJSON := fmt.Sprintf(`{
+  "schema_version": 2,
+  "total_workers_used": 2,
+  "groups": [],
+  "persistent_failures": [
+    {"project_id":%q,"effective_input_digest":%q,"run_id":%q,"digest_version":2,"tree_content_digest":"tree-c","policy_digest":"pol-1","spec_identity":"spec-1"},
+    {"project_id":%q,"effective_input_digest":%q,"run_id":%q,"digest_version":1}
+  ]
+}`, proj, v2DigestTree, run326, proj, v1DigestC, runB27)
+	pathHalf := filepath.Join(t.TempDir(), "half-migrated.json")
+	if err := os.WriteFile(pathHalf, []byte(halfMigJSON), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	schedHalf, err := NewPersistentGroupScheduler(pathHalf, 1, 4)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if matched, unres, _, err := schedHalf.CheckOrMigratePersistentFailure(proj, v2DigestTree, v1DigestC, metaC); err != nil || unres || matched != run326 {
+		t.Fatalf("half-migrated self-heal failed: matched=%q unres=%v err=%v", matched, unres, err)
+	}
+	_, pfsHalf, err := LoadSchedulerSnapshot(pathHalf)
+	if err != nil || len(pfsHalf) != 1 || pfsHalf[0].DigestVersion != 2 || len(pfsHalf[0].RelatedRunIDs) != 1 || pfsHalf[0].RelatedRunIDs[0] != runB27 {
+		t.Fatalf("expected half-migrated file to reconcile both runs cleanly, got pfs=%+v err=%v", pfsHalf, err)
+	}
+
+	// 3. Upgrading 3264f44 directly on metadata-only C':
+	//    (a) WITH recorded commit:<C> group -> OriginatingCommit MUST be derived as commitC (NEVER commitCPrime)!
+	state326WithGroup := fmt.Sprintf(`{
+  "schema_version": 1,
+  "total_workers_used": 1,
+  "groups": [
+    {
+      "key": {"ProjectID":%q,"EffectiveInputDigest":%q,"Profile":"go-core","Purpose":"contract","Group":"commit:%s"},
+      "active_run_id": %q,
+      "attempts": [{"run_id":%q,"attempt_number":1,"owner":"gotest-tier2","state":"domain_failed","events":{},"case_events":{},"case_verdicts":{}}],
+      "persistent_domain_fail": true,
+      "authoritative_verdict": "fail",
+      "authoritative_cases": {},
+      "superseded_run_ids": {}
+    }
+  ],
+  "persistent_failures": [
+    {"project_id":%q,"effective_input_digest":%q,"run_id":%q}
+  ]
+}`, proj, v2DigestTree, commitC, run326, run326, proj, v2DigestTree, run326)
+	path326A := filepath.Join(t.TempDir(), "s326-with-group.json")
+	if err := os.WriteFile(path326A, []byte(state326WithGroup), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	sched326A, err := NewPersistentGroupScheduler(path326A, 1, 4)
+	if err != nil {
+		t.Fatal(err)
+	}
+	metaCPrime := metaC
+	metaCPrime.OriginatingCommit = commitCPrime
+	if matched, unres, _, err := sched326A.CheckOrMigratePersistentFailure(proj, v2DigestTree, "v1-cprime", metaCPrime); err != nil || unres || matched != run326 {
+		t.Fatalf("3264f44 direct C' upgrade failed: matched=%q unres=%v err=%v", matched, unres, err)
+	}
+	_, pfs326A, err := LoadSchedulerSnapshot(path326A)
+	if err != nil || len(pfs326A) != 1 || pfs326A[0].OriginatingCommit != commitC {
+		t.Fatalf("expected OriginatingCommit derived from recorded run as %q (NOT %q), got %+v", commitC, commitCPrime, pfs326A)
+	}
+
+	//    (b) WITHOUT recorded commit:<C> group -> OriginatingCommit MUST remain unknown ("", NEVER commitCPrime)!
+	state326NoGroup := fmt.Sprintf(`{
+  "schema_version": 1,
+  "total_workers_used": 1,
+  "groups": [],
+  "persistent_failures": [
+    {"project_id":%q,"effective_input_digest":%q,"run_id":%q}
+  ]
+}`, proj, v2DigestTree, run326)
+	path326B := filepath.Join(t.TempDir(), "s326-no-group.json")
+	if err := os.WriteFile(path326B, []byte(state326NoGroup), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	sched326B, err := NewPersistentGroupScheduler(path326B, 1, 4)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if matched, unres, _, err := sched326B.CheckOrMigratePersistentFailure(proj, v2DigestTree, "v1-cprime", metaCPrime); err != nil || unres || matched != run326 {
+		t.Fatalf("3264f44 no-group direct C' upgrade failed: matched=%q unres=%v err=%v", matched, unres, err)
+	}
+	_, pfs326B, err := LoadSchedulerSnapshot(path326B)
+	if err != nil || len(pfs326B) != 1 || pfs326B[0].OriginatingCommit != "" {
+		t.Fatalf("expected unknown OriginatingCommit (\"\") when group absent (NEVER %q), got %+v", commitCPrime, pfs326B)
+	}
+}
