@@ -7,17 +7,16 @@ import (
 	"unicode/utf8"
 )
 
+const maxSymlinkHops = 40
+
 // isEscapingRelPath reports whether rawPath is empty, absolute, contains NUL,
-// contains Windows drive letters or backslashes, or has "." / ".." / empty segments.
+// contains invalid UTF-8, Windows drive letters or backslashes, or has "." / ".." / empty segments.
 func isEscapingRelPath(rawPath string) bool {
 	if rawPath == "" {
 		return true
 	}
 	if !utf8.ValidString(rawPath) {
-		// Reject invalid UTF-8 only if it contains NUL or slash tricks; allow raw bytes otherwise.
-		if strings.IndexByte(rawPath, 0) >= 0 {
-			return true
-		}
+		return true
 	}
 	if strings.IndexByte(rawPath, 0) >= 0 {
 		return true
@@ -87,6 +86,104 @@ func isEscapingSymlinkTarget(relPath, target string) bool {
 	return false
 }
 
+// validateSymlinkTree performs tree-wide iterative symlink resolution across all
+// symlinks in the tree (max 40 hops, cycle detection, escaping-root rejection).
+func validateSymlinkTree(symlinks map[string]string) (badPath, badTarget, detail string, ok bool) {
+	if len(symlinks) == 0 {
+		return "", "", "", true
+	}
+	byFold := make(map[string]string, len(symlinks))
+	paths := make([]string, 0, len(symlinks))
+	for p, tgt := range symlinks {
+		paths = append(paths, p)
+		byFold[canonicalCollisionKey(p)] = tgt
+		if isEscapingSymlinkTarget(p, tgt) {
+			return p, tgt, "escaping symlink target", false
+		}
+	}
+	// Deterministic check order without importing sort (simple insertion sort? No, let's sort via helper).
+	sortStrings(paths)
+
+	for _, startPath := range paths {
+		startTarget := symlinks[startPath]
+		var cur []string
+		baseDir := path.Dir(startPath)
+		if baseDir != "." && baseDir != "" {
+			for _, seg := range strings.Split(baseDir, "/") {
+				if seg != "" && seg != "." {
+					cur = append(cur, seg)
+				}
+			}
+		}
+		rem := make([]string, 0, 8)
+		for _, seg := range strings.Split(startTarget, "/") {
+			if seg != "" && seg != "." {
+				rem = append(rem, seg)
+			}
+		}
+		hops := 0
+		for len(rem) > 0 {
+			seg := rem[0]
+			rem = rem[1:]
+			switch seg {
+			case "", ".":
+				continue
+			case "..":
+				if len(cur) == 0 {
+					return startPath, startTarget, "chained symlink escapes repository root", false
+				}
+				cur = cur[:len(cur)-1]
+			default:
+				cur = append(cur, seg)
+				cand := strings.Join(cur, "/")
+				if tgt, isLink := byFold[canonicalCollisionKey(cand)]; isLink {
+					hops++
+					if hops > maxSymlinkHops {
+						return startPath, startTarget, "symlink chain exceeded maximum hop limit (cycle or excessive depth)", false
+					}
+					if isEscapingSymlinkTarget(cand, tgt) {
+						return startPath, startTarget, "chained symlink references escaping target", false
+					}
+					cur = cur[:len(cur)-1]
+					tSegs := strings.Split(tgt, "/")
+					next := make([]string, 0, len(tSegs)+len(rem))
+					for _, ts := range tSegs {
+						if ts != "" && ts != "." {
+							next = append(next, ts)
+						}
+					}
+					next = append(next, rem...)
+					if len(next) > 4096 {
+						return startPath, startTarget, "symlink expansion exceeded maximum path length", false
+					}
+					rem = next
+				}
+			}
+		}
+	}
+	return "", "", "", true
+}
+
+func sortStrings(s []string) {
+	for i := 1; i < len(s); i++ {
+		key := s[i]
+		j := i - 1
+		for j >= 0 && s[j] > key {
+			s[j+1] = s[j]
+			j--
+		}
+		s[j+1] = key
+	}
+}
+
+func trimTrailingDotsSpacesPath(rawPath string) string {
+	segs := strings.Split(rawPath, "/")
+	for i, seg := range segs {
+		segs[i] = strings.TrimRight(seg, ". ")
+	}
+	return strings.Join(segs, "/")
+}
+
 func hasDriveLetter(s string) bool {
 	if len(s) < 2 {
 		return false
@@ -95,10 +192,12 @@ func hasDriveLetter(s string) bool {
 	return ((c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z')) && s[1] == ':'
 }
 
-// canonicalCollisionKey normalizes a path for cross-platform case-folding and
-// Unicode NFC/NFD collision detection using pure Go stdlib.
+// canonicalCollisionKey normalizes a path for cross-platform case-folding,
+// Windows trailing dot/space equivalence, and Unicode NFC/NFD collision detection
+// using pure Go stdlib.
 func canonicalCollisionKey(rawPath string) string {
-	nfd := toNFD(rawPath)
+	norm := trimTrailingDotsSpacesPath(rawPath)
+	nfd := toNFD(norm)
 	var b strings.Builder
 	b.Grow(len(nfd))
 	for _, r := range nfd {

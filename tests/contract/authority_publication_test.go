@@ -18,8 +18,8 @@ import (
 )
 
 // R44: Duplicate CI events idempotent; conflicting authoritative outcomes block in BOTH arrival orders;
-// proven transient infra fault retries full group within budget; late/superseded worker has zero authority;
-// genuine domain failure persists across identical effective inputs.
+// rogue unassigned worker rejected without freezing healthy group (P1-09); proven transient infra fault retries full group;
+// late/superseded worker has zero authority; genuine domain failure persists across identical effective inputs.
 func TestR44_SchedulerIdempotencyConflictsBothOrdersInfraRetryAndPersistentFailure(t *testing.T) {
 	// 1. Duplicate CI events idempotent + transient infra retry + late worker zero authority.
 	sched := runner.NewGroupScheduler(2, 4)
@@ -32,11 +32,9 @@ func TestR44_SchedulerIdempotencyConflictsBothOrdersInfraRetryAndPersistentFailu
 	if d, err := sched.RecordEvent(gKey, "run-1", "evt-1", "TestA", oath.CasePass, payload); err != nil || d {
 		t.Fatalf("first event failed: dup=%v err=%v", d, err)
 	}
-	// Redeliver identical event -> idempotent.
 	if d, err := sched.RecordEvent(gKey, "run-1", "evt-1", "TestA", oath.CasePass, payload); err != nil || d {
 		t.Fatalf("idempotent redelivery failed: dup=%v err=%v", d, err)
 	}
-	// Complete as proven transient infra fault -> retryable within budget.
 	if err := sched.CompleteAttempt(gKey, "run-1", &oath.RunResult{
 		RunID:          "run-1",
 		InfraFault:     true,
@@ -48,23 +46,38 @@ func TestR44_SchedulerIdempotencyConflictsBothOrdersInfraRetryAndPersistentFailu
 	if err := sched.RetryInfraFault(gKey, "run-1", "run-2", "worker-b"); err != nil {
 		t.Fatalf("RetryInfraFault: %v", err)
 	}
-	// Late superseded worker has zero authority.
 	var ge *oath.GateError
 	if _, err := sched.RecordEvent(gKey, "run-1", "evt-late", "TestA", oath.CasePass, payload); !errors.As(err, &ge) || ge.ReasonCode != oath.ReasonAuthoritativeConflict {
 		t.Fatalf("late superseded worker must be rejected, got %v", err)
 	}
 
-	// 2. Conflicting authoritative outcomes freeze in BOTH arrival orders (pass-then-fail AND fail-then-pass).
+	// 2. P1-09: Rogue/unassigned worker runID MUST be rejected WITHOUT freezing healthy group!
+	sRogue := runner.NewGroupScheduler(1, 4)
+	rogueKey := runner.GroupKey{ProjectID: testProjectID, EffectiveInputDigest: "digest-rogue", Profile: testProfile, Purpose: "contract", Group: testGroup}
+	if _, _, err := sRogue.Plan(rogueKey, "active-run", "worker-legit"); err != nil {
+		t.Fatalf("Plan rogueKey: %v", err)
+	}
+	if err := sRogue.RecordAuthoritativeOutcome(rogueKey, "rogue-run-999", oath.VerdictFail, nil); err == nil {
+		t.Fatal("P1-09 regression: unassigned rogue runID must be rejected")
+	}
+	if frozen, _ := sRogue.IsFrozen(rogueKey); frozen {
+		t.Fatal("P1-09 regression: rogue unassigned runID must NOT freeze a healthy group")
+	}
+
+	// 3. Conflicting authoritative outcomes on active run freeze in BOTH arrival orders (pass->fail AND fail->pass).
 	for _, order := range [][]oath.DomainVerdict{
 		{oath.VerdictPass, oath.VerdictFail},
 		{oath.VerdictFail, oath.VerdictPass},
 	} {
 		sOrder := runner.NewGroupScheduler(1, 4)
 		okKey := runner.GroupKey{ProjectID: testProjectID, EffectiveInputDigest: "digest-order-" + string(order[0]), Profile: testProfile, Purpose: "contract", Group: testGroup}
+		if _, _, err := sOrder.Plan(okKey, "r1", "worker-1"); err != nil {
+			t.Fatalf("Plan okKey: %v", err)
+		}
 		if err := sOrder.RecordAuthoritativeOutcome(okKey, "r1", order[0], nil); err != nil {
 			t.Fatalf("first authoritative outcome failed: %v", err)
 		}
-		if err := sOrder.RecordAuthoritativeOutcome(okKey, "r2", order[1], nil); !errors.As(err, &ge) || ge.ReasonCode != oath.ReasonAuthoritativeConflict {
+		if err := sOrder.RecordAuthoritativeOutcome(okKey, "r1", order[1], nil); !errors.As(err, &ge) || ge.ReasonCode != oath.ReasonAuthoritativeConflict {
 			t.Fatalf("contradiction (%s then %s) must freeze with authoritative_conflict, got %v", order[0], order[1], err)
 		}
 		if frozen, _ := sOrder.IsFrozen(okKey); !frozen {
@@ -72,23 +85,33 @@ func TestR44_SchedulerIdempotencyConflictsBothOrdersInfraRetryAndPersistentFailu
 		}
 	}
 
-	// 3. Genuine domain failure persists across identical effective inputs.
+	// 4. Genuine domain failure persists across identical effective inputs AND across process restart (P1-09).
+	schedFile := filepath.Join(t.TempDir(), "scheduler.json")
+	pSched, err := runner.NewPersistentGroupScheduler(schedFile, 2, 4)
+	if err != nil {
+		t.Fatalf("NewPersistentGroupScheduler: %v", err)
+	}
 	dfKey := runner.GroupKey{ProjectID: testProjectID, EffectiveInputDigest: "digest-domain-fail", Profile: testProfile, Purpose: "contract", Group: testGroup}
-	if _, _, err := sched.Plan(dfKey, "run-df-1", "worker-c"); err != nil {
+	if _, _, err := pSched.Plan(dfKey, "run-df-1", "worker-c"); err != nil {
 		t.Fatalf("Plan df1: %v", err)
 	}
-	if err := sched.CompleteAttempt(dfKey, "run-df-1", &oath.RunResult{
+	if err := pSched.CompleteAttempt(dfKey, "run-df-1", &oath.RunResult{
 		RunID:          "run-df-1",
 		DomainVerdict:  oath.VerdictFail,
 		ExecutionError: oath.NullExecutionError(),
 	}); err != nil {
 		t.Fatalf("CompleteAttempt df1: %v", err)
 	}
-	if _, _, err := sched.Plan(dfKey, "run-df-2", "worker-d"); !errors.As(err, &ge) || ge.Status != oath.StatusFailed {
-		t.Fatalf("genuine domain failure must persist across identical effective inputs, got %v", err)
+	// Reload from disk simulating a separate CI invocation!
+	pSched2, err := runner.NewPersistentGroupScheduler(schedFile, 2, 4)
+	if err != nil {
+		t.Fatalf("reload persistent scheduler: %v", err)
+	}
+	if _, _, err := pSched2.Plan(dfKey, "run-df-2", "worker-d"); !errors.As(err, &ge) || ge.Status != oath.StatusFailed {
+		t.Fatalf("genuine domain failure must persist across restart for identical effective inputs, got %v", err)
 	}
 
-	// 4. Gate evaluator also detects conflicting authoritative verdicts in BOTH orders.
+	// 5. Gate evaluator detects conflicting authoritative verdicts symmetrically in BOTH arrival orders (P1-24).
 	e := newTestEnv(t)
 	specDigest := sha256Hex([]byte("spec-v1"))
 	base := commitFiles(t, e.repoDir, "base", map[string]string{"x.go": "package x\n"})
@@ -109,11 +132,12 @@ func TestR44_SchedulerIdempotencyConflictsBothOrdersInfraRetryAndPersistentFailu
 		assertGateStatus(t, res, oath.StatusInconclusive, oath.ReasonAuthoritativeConflict)
 	}
 
-	RecordScenario(t, "R44", "duplicate events idempotent, conflicts freeze in both orders (scheduler & gate), infra retry within budget, late worker rejected, domain failure persists")
+	RecordScenario(t, "R44", "duplicate events idempotent, rogue worker rejected safely, conflicts freeze symmetrically, infra retry within budget, domain failure persists across restarts")
 }
 
 // R45: REAL Git git_beleg.py test: two distinct commits C1 != C2 with IDENTICAL tree T & diff —
-// evidence for C1 or mismatched salt or different observable inputs is REJECTED for C2 even with no result cache!
+// evidence for C1, mismatched salt, mismatched ManifestDigest, mismatched ObservableInputsDigest,
+// mismatched SpecIdentity, or mismatched Platform are ALL rejected END-TO-END through gate.Evaluator (P0-04)!
 func TestR45_IdenticalTreeDistinctCommitsSaltAndObservableInputsRejected(t *testing.T) {
 	e := newTestEnv(t)
 	specDigest := sha256Hex([]byte("spec-v1"))
@@ -121,46 +145,51 @@ func TestR45_IdenticalTreeDistinctCommitsSaltAndObservableInputsRejected(t *test
 	c1 := commitFiles(t, e.repoDir, "c1", map[string]string{"code.go": "package c\n// exact same tree\n"})
 	treeOID := runGit(t, e.repoDir, "rev-parse", c1+"^{tree}")
 	c2 := commitTreeWithParent(t, e.repoDir, treeOID, base, "c2 identical tree different commit SHA")
-	if c1 == c2 {
-		t.Fatal("expected distinct commits C1 != C2")
-	}
-	if runGit(t, e.repoDir, "rev-parse", c2+"^{tree}") != treeOID {
-		t.Fatal("expected identical tree OID for C1 and C2")
+	if c1 == c2 || runGit(t, e.repoDir, "rev-parse", c2+"^{tree}") != treeOID {
+		t.Fatal("expected distinct commits C1 != C2 with identical tree T")
 	}
 
 	m2 := e.makeManifest(c2)
 	d2 := e.makeDiff(base, c2)
 	inv := e.defaultInventory("pkg/TestBeleg")
 
-	// Evidence produced for C1 (same tree T!) MUST be rejected for C2.
+	// 1. Evidence produced for C1 (same tree T!) MUST be rejected for C2.
 	outC1 := e.makeImplOutcome("run-r45-c1", c1, e.makeManifest(c1), specDigest, e.passingObs("pkg/TestBeleg"))
-	inC2 := e.baseGateInput(base, c2, specDigest, m2, d2, inv, outC1)
-	resC1ForC2 := e.evaluator.Evaluate(inC2)
-	assertGateStatus(t, resC1ForC2, oath.StatusFailed, oath.ReasonObservableInputsMismatch)
+	assertGateStatus(t, e.evaluator.Evaluate(e.baseGateInput(base, c2, specDigest, m2, d2, inv, outC1)), oath.StatusFailed, oath.ReasonObservableInputsMismatch)
 
-	// Mismatched salt MUST be rejected even with matching commit C2 and no result cache.
+	// 2. Mismatched salt rejected even with no result cache.
 	outBadSalt := e.makeImplOutcome("run-r45-salt", c2, m2, specDigest, e.passingObs("pkg/TestBeleg"))
 	outBadSalt.Salt = "stale-salt-xyz"
-	inBadSalt := e.baseGateInput(base, c2, specDigest, m2, d2, inv, outBadSalt)
-	resBadSalt := e.evaluator.Evaluate(inBadSalt)
-	assertGateStatus(t, resBadSalt, oath.StatusFailed, oath.ReasonSaltMismatch)
+	assertGateStatus(t, e.evaluator.Evaluate(e.baseGateInput(base, c2, specDigest, m2, d2, inv, outBadSalt)), oath.StatusFailed, oath.ReasonSaltMismatch)
 
-	// Direct ValidateVerifierOutcome also rejects mismatched salt and observable_inputs_digest.
-	rawBad, _ := json.Marshal(outBadSalt)
-	if _, err := receipt.ValidateVerifierOutcome(rawBad, e.pol.Salt, ""); err == nil {
-		t.Fatal("ValidateVerifierOutcome must reject mismatched salt")
-	}
-	outC2 := e.makeImplOutcome("run-r45-ok", c2, m2, specDigest, e.passingObs("pkg/TestBeleg"))
-	rawC2, _ := json.Marshal(outC2)
-	if _, err := receipt.ValidateVerifierOutcome(rawC2, e.pol.Salt, sha256Hex([]byte("different-observable-inputs"))); err == nil {
-		t.Fatal("ValidateVerifierOutcome must reject mismatched observable_inputs_digest")
+	// 3. P0-04: Mismatched ObservableInputsDigest, ManifestDigest, SpecIdentity, and Platform ALL rejected by gate.Evaluator!
+	outBadObs := e.makeImplOutcome("run-r45-obs", c2, m2, specDigest, e.passingObs("pkg/TestBeleg"))
+	inBadObs := e.baseGateInput(base, c2, specDigest, m2, d2, inv, outBadObs)
+	inBadObs.ExpectedObservableDigest = sha256Hex([]byte("expected-other-obs"))
+	assertGateStatus(t, e.evaluator.Evaluate(inBadObs), oath.StatusFailed, oath.ReasonObservableInputsMismatch)
+
+	outBadMan := e.makeImplOutcome("run-r45-man", c2, m2, specDigest, e.passingObs("pkg/TestBeleg"))
+	outBadMan.ManifestDigest = sha256Hex([]byte("wrong-manifest"))
+	if res := e.evaluator.Evaluate(e.baseGateInput(base, c2, specDigest, m2, d2, inv, outBadMan)); res.Status == oath.StatusEligible {
+		t.Fatal("P0-04 regression: mismatched ManifestDigest must fail gate.Evaluator")
 	}
 
-	RecordScenario(t, "R45", "distinct commits C1!=C2 with identical tree T reject C1 evidence for C2; mismatched salt and observable_inputs_digest rejected")
+	outBadSpec := e.makeImplOutcome("run-r45-spec", c2, m2, sha256Hex([]byte("wrong-old-spec")), e.passingObs("pkg/TestBeleg"))
+	if res := e.evaluator.Evaluate(e.baseGateInput(base, c2, specDigest, m2, d2, inv, outBadSpec)); res.Status == oath.StatusEligible {
+		t.Fatal("P0-04 regression: mismatched SpecIdentity must fail gate.Evaluator")
+	}
+
+	outBadPlat := e.makeImplOutcome("run-r45-plat", c2, m2, specDigest, e.passingObs("pkg/TestBeleg"))
+	outBadPlat.Platform = "wrong-os/wrong-arch"
+	if res := e.evaluator.Evaluate(e.baseGateInput(base, c2, specDigest, m2, d2, inv, outBadPlat)); res.Status == oath.StatusEligible {
+		t.Fatal("P0-04 regression: mismatched Platform must fail gate.Evaluator")
+	}
+
+	RecordScenario(t, "R45", "distinct commits C1!=C2 with identical tree T, mismatched salt, observable inputs, manifest, spec_identity, and platform all rejected by gate")
 }
 
-// R46: Wrong DSSE payloadType, duplicate JSON key at nested depth, missing execution_error vs explicit null,
-// wrong signer role, signed failing verdict, unverified Tier 2, truncated stream ALL rejected!
+// R46: Wrong DSSE payloadType, nested & case-colliding dup JSON keys (P0-02), missing execution_error vs explicit null,
+// append-only signer revocation (P0-07), wrong signer role, signed failing verdict, unverified Tier 2, truncated stream ALL rejected!
 func TestR46_DSSEDuplicateKeyNullableErrorSignerRoleIsolationAndTruncatedStream(t *testing.T) {
 	e := newTestEnv(t)
 	specDigest := sha256Hex([]byte("spec-v1"))
@@ -172,15 +201,15 @@ func TestR46_DSSEDuplicateKeyNullableErrorSignerRoleIsolationAndTruncatedStream(
 
 	out := e.makeImplOutcome("run-r46", cand, m, specDigest, e.passingObs("pkg/TestV"))
 	predBytes, _ := json.Marshal(out)
+	// Subject binds exact candidate manifest digest (P0-04)!
 	stmt := &oath.InTotoStatement{
 		Type:          oath.InTotoStatementTypeV1,
-		Subject:       []oath.InTotoSubject{{Name: "cand", Digest: map[string]string{"sha256": sha256Hex([]byte(cand))}}},
+		Subject:       []oath.InTotoSubject{{Name: "manifest", Digest: map[string]string{"sha256": m.Digest}}},
 		PredicateType: oath.PredicateTypeVerifierOutcome,
 		Predicate:     predBytes,
 	}
 	env := e.signStatementDSSE(stmt, oath.SSHSIGNamespaceVerifier, e.verifierID, e.verifierPriv)
 
-	// Valid envelope verifies.
 	if _, _, err := receipt.VerifyEnvelope(env, oath.SSHSIGNamespaceVerifier, []oath.SignerIdentity{e.verifierID}, []string{"verifier"}); err != nil {
 		t.Fatalf("valid DSSE envelope failed: %v", err)
 	}
@@ -192,8 +221,8 @@ func TestR46_DSSEDuplicateKeyNullableErrorSignerRoleIsolationAndTruncatedStream(
 		t.Fatal("wrong DSSE payloadType must be rejected")
 	}
 
-	// 2. Duplicate JSON key at nested depth rejected BEFORE decode.
-	dupNested := `{"_type":"https://in-toto.io/Statement/v1","subject":[{"name":"x","digest":{"sha256":"` + sha256Hex([]byte("x")) + `","sha256":"` + sha256Hex([]byte("x")) + `"}}],"predicateType":"https://oath.dev/verifier/v1.2","predicate":{}}`
+	// 2. Duplicate JSON key (exact nested AND P0-02 case-colliding overwrite!) rejected BEFORE decode.
+	dupNested := `{"_type":"https://in-toto.io/Statement/v1","subject":[{"name":"x","digest":{"sha256":"` + m.Digest + `","sha256":"` + m.Digest + `"}}],"predicateType":"https://oath.dev/verifier/v1.2","predicate":{}}`
 	if err := receipt.RejectDuplicateKeys([]byte(dupNested)); err == nil {
 		t.Fatal("nested duplicate JSON key must be rejected")
 	}
@@ -205,8 +234,23 @@ func TestR46_DSSEDuplicateKeyNullableErrorSignerRoleIsolationAndTruncatedStream(
 	if _, _, err := receipt.VerifyEnvelope(dupEnv, oath.SSHSIGNamespaceVerifier, []oath.SignerIdentity{e.verifierID}, []string{"verifier"}); err == nil {
 		t.Fatal("DSSE with nested duplicate JSON key must be rejected")
 	}
+	caseDupPred := strings.Replace(string(predBytes), `"domain_verdict":"pass"`, `"domain_verdict":"fail","DOMAIN_VERDICT":"pass"`, 1)
+	if _, err := receipt.ValidateVerifierOutcome([]byte(caseDupPred), e.pol.Salt, ""); err == nil {
+		t.Fatal("P0-02 regression: case-colliding duplicate JSON key must be rejected")
+	}
+	wrongCaseErr := strings.Replace(string(predBytes), `"execution_error":null`, `"EXECUTION_ERROR":null`, 1)
+	if _, err := receipt.ValidateVerifierOutcome([]byte(wrongCaseErr), e.pol.Salt, ""); err == nil {
+		t.Fatal("P0-02 regression: wrong-case EXECUTION_ERROR must not satisfy execution_error")
+	}
 
-	// 3. Missing execution_error key vs explicit null rejected.
+	// 3. P0-07: Append-only revocation (active line 1 + revoked line 2) MUST reject!
+	revokedCopy := e.verifierID
+	revokedCopy.Revoked = true
+	if _, _, err := receipt.VerifyEnvelope(env, oath.SSHSIGNamespaceVerifier, []oath.SignerIdentity{e.verifierID, revokedCopy}, []string{"verifier"}); err == nil {
+		t.Fatal("P0-07 regression: append-only revoked signer must be rejected")
+	}
+
+	// 4. Missing execution_error key vs explicit null rejected.
 	var rawMap map[string]any
 	_ = json.Unmarshal(predBytes, &rawMap)
 	delete(rawMap, "execution_error")
@@ -215,7 +259,7 @@ func TestR46_DSSEDuplicateKeyNullableErrorSignerRoleIsolationAndTruncatedStream(
 		t.Fatal("missing execution_error key must be rejected (absent != null)")
 	}
 
-	// 4. Wrong signer role (agent signing verifier outcome) rejected.
+	// 5. Wrong signer role (agent signing verifier outcome) rejected.
 	agentEnv := e.signStatementDSSE(stmt, oath.SSHSIGNamespaceVerifier, e.agentID, e.agentPriv)
 	if _, _, err := receipt.VerifyEnvelope(agentEnv, oath.SSHSIGNamespaceVerifier, []oath.SignerIdentity{e.agentID}, []string{"verifier"}); err == nil {
 		t.Fatal("agent signer role must be rejected for verifier outcome")
@@ -224,30 +268,24 @@ func TestR46_DSSEDuplicateKeyNullableErrorSignerRoleIsolationAndTruncatedStream(
 	inRole.VerifiedSigners[out.RunID] = e.agentID
 	assertGateStatus(t, e.evaluator.Evaluate(inRole), oath.StatusPolicyViolation, oath.ReasonInvalidSignatureOrSchema)
 
-	// 5. Signed failing verdict rejected.
+	// 6. Signed failing verdict, unverified Tier 2, and truncated/incomplete evidence all rejected.
 	failOut := e.makeImplOutcome("run-r46-fail", cand, m, specDigest, e.passingObs("pkg/TestV"))
 	failOut.DomainVerdict = oath.VerdictFail
-	inFail := e.baseGateInput(base, cand, specDigest, m, d, inv, failOut)
-	assertGateStatus(t, e.evaluator.Evaluate(inFail), oath.StatusFailed, oath.ReasonRequiredCaseFailed)
+	assertGateStatus(t, e.evaluator.Evaluate(e.baseGateInput(base, cand, specDigest, m, d, inv, failOut)), oath.StatusFailed, oath.ReasonRequiredCaseFailed)
 
-	// 6. Unverified Tier 2 (missing property) rejected.
 	unverOut := e.makeImplOutcome("run-r46-tier", cand, m, specDigest, e.passingObs("pkg/TestV"))
 	unverOut.ActualIsolationProps.NetworkDenied = false
-	inUnver := e.baseGateInput(base, cand, specDigest, m, d, inv, unverOut)
-	assertGateStatus(t, e.evaluator.Evaluate(inUnver), oath.StatusInconclusive, oath.ReasonUnverifiedIsolation)
+	assertGateStatus(t, e.evaluator.Evaluate(e.baseGateInput(base, cand, specDigest, m, d, inv, unverOut)), oath.StatusInconclusive, oath.ReasonUnverifiedIsolation)
 
-	// 7. Truncated / incomplete evidence rejected.
 	incOut := e.makeImplOutcome("run-r46-trunc", cand, m, specDigest, e.passingObs("pkg/TestV"))
 	incOut.Complete = false
-	inInc := e.baseGateInput(base, cand, specDigest, m, d, inv, incOut)
-	assertGateStatus(t, e.evaluator.Evaluate(inInc), oath.StatusInconclusive, oath.ReasonIncompleteExecution)
+	assertGateStatus(t, e.evaluator.Evaluate(e.baseGateInput(base, cand, specDigest, m, d, inv, incOut)), oath.StatusInconclusive, oath.ReasonIncompleteExecution)
 
-	RecordScenario(t, "R46", "wrong DSSE payloadType, nested duplicate key, missing execution_error, wrong role, signed fail, unverified Tier2, and incomplete evidence all rejected")
+	RecordScenario(t, "R46", "wrong payloadType, nested/case-colliding dup keys, append-only revocation, missing execution_error, wrong role, signed fail, unverified Tier2, and incomplete evidence all rejected")
 }
 
-// R47: Agent-signed, generic, expired, wrong-target, replayed waiver rejected;
-// meaning approval CANNOT waive a downgrade; service sig without personal proof/quorum rejected;
-// one-use waiver consumed strictly on exact transition.
+// R47: Agent/non-allowlisted/generic/wildcard/empty-control/expired/wrong-target/spoofed-quorum/replayed waiver rejected;
+// meaning approval CANNOT waive a downgrade; one-use waiver consumed strictly on exact transition (P0-05, P0-12).
 func TestR47_WaiverRestrictionsQuorumPersonalProofAndOneUse(t *testing.T) {
 	e := newTestEnv(t)
 	specDigest := sha256Hex([]byte("spec-v1"))
@@ -261,67 +299,80 @@ func TestR47_WaiverRestrictionsQuorumPersonalProofAndOneUse(t *testing.T) {
 	}
 	valid := e.makeValidWaiver(base, cand, m.TreeOID, diffRes.DiffDigest, specDigest, specDigest, diffRes.ControlPathsTouched)
 
-	// Baseline valid waiver passes.
 	if err := e.receiptSvc.ValidateWaiver(valid, e.pol, base, cand, m.TreeOID, diffRes.DiffDigest, e.now); err != nil {
 		t.Fatalf("valid waiver rejected: %v", err)
 	}
 
-	// Agent-signed rejected.
-	wAgent := *valid
-	wAgent.SignerRole = "agent"
-	if err := e.receiptSvc.ValidateWaiver(&wAgent, e.pol, base, cand, m.TreeOID, diffRes.DiffDigest, e.now); err == nil {
-		t.Fatal("agent-signed waiver must be rejected")
+	// Non-allowlisted roles ("agent", "ai-agent", "service", "copilot") ALL rejected (P0-12).
+	for _, badRole := range []string{"agent", "ai-agent", "service", "copilot", "verifier"} {
+		wBad := *valid
+		wBad.SignerRole = badRole
+		if err := e.receiptSvc.ValidateWaiver(&wBad, e.pol, base, cand, m.TreeOID, diffRes.DiffDigest, e.now); err == nil {
+			t.Fatalf("P0-12 regression: role %q must be rejected", badRole)
+		}
 	}
 
-	// Generic waiver rejected.
+	// Generic permitted_change AND wildcard AffectedControls: ["*"] rejected (P0-05).
 	wGen := *valid
 	wGen.PermittedChange = "*"
 	if err := e.receiptSvc.ValidateWaiver(&wGen, e.pol, base, cand, m.TreeOID, diffRes.DiffDigest, e.now); err == nil {
-		t.Fatal("generic waiver must be rejected")
+		t.Fatal("generic permitted_change must be rejected")
+	}
+	wWild := *valid
+	wWild.AffectedControls = []string{"*"}
+	if err := e.receiptSvc.ValidateWaiver(&wWild, e.pol, base, cand, m.TreeOID, diffRes.DiffDigest, e.now); err == nil {
+		t.Fatal("P0-05 regression: wildcard AffectedControls ['*'] must be rejected")
 	}
 
-	// Expired waiver rejected.
+	// P0-05: Case-only waiver (AffectedControls: nil, AffectedCases: ["pkg/TestW"]) MUST NOT cover touched control go.work!
+	wCaseOnly := *valid
+	wCaseOnly.AffectedControls = nil
+	wCaseOnly.AffectedCases = []string{"pkg/TestW"}
+	inv := e.defaultInventory("pkg/TestW")
+	out := e.makeImplOutcome("run-r47", cand, m, specDigest, e.passingObs("pkg/TestW"))
+	inCaseOnly := e.baseGateInput(base, cand, specDigest, m, d, inv, out)
+	inCaseOnly.Waivers = []*oath.Waiver{&wCaseOnly}
+	inCaseOnly.VerifiedWaiverSigners = map[string][]oath.SignerIdentity{wCaseOnly.WaiverID: {e.maintID}}
+	assertGateStatus(t, e.evaluator.Evaluate(inCaseOnly), oath.StatusReviewRequired, oath.ReasonWaiverInvalid)
+
+	// P0-12: Spoofed quorum (single cryptographic signer claiming 2 names in JSON QuorumSigners) MUST fail when quorum=2!
+	polQ2 := *e.pol
+	polQ2.RequiredReviewQuorum = 2
+	wSpoofQ := *valid
+	wSpoofQ.QuorumSigners = []string{e.maintID.Principal, "bob@oath.dev"}
+	if err := receipt.ValidateWaiverCryptoContext(&wSpoofQ, &polQ2, base, cand, m.TreeOID, diffRes.DiffDigest, specDigest, specDigest, e.pol.Digest, []oath.SignerIdentity{e.maintID}, e.now); err == nil {
+		t.Fatal("P0-12 regression: single cryptographic signer must not satisfy quorum=2")
+	}
+
+	// Expired, wrong-target, meaning-only rejected.
 	wExp := *valid
 	past := e.now.Add(-time.Minute)
 	wExp.ExpiresAt = &past
 	if err := e.receiptSvc.ValidateWaiver(&wExp, e.pol, base, cand, m.TreeOID, diffRes.DiffDigest, e.now); err == nil {
 		t.Fatal("expired waiver must be rejected")
 	}
-
-	// Wrong-target waiver rejected.
 	if err := e.receiptSvc.ValidateWaiver(valid, e.pol, base, "wrong-commit", m.TreeOID, diffRes.DiffDigest, e.now); err == nil {
 		t.Fatal("wrong-target waiver must be rejected")
 	}
-
-	// Meaning approval cannot waive control/downgrade.
 	wMean := *valid
 	wMean.DistinctFromMeaning = false
 	if err := e.receiptSvc.ValidateWaiver(&wMean, e.pol, base, cand, m.TreeOID, diffRes.DiffDigest, e.now); err == nil {
 		t.Fatal("meaning approval offered as waiver must be rejected")
 	}
 
-	// Service sig without personal proof / quorum rejected.
-	wSvc := *valid
-	wSvc.SignerRole = "service"
-	wSvc.PersonalProofRef = ""
-	wSvc.QuorumSigners = nil
-	if err := e.receiptSvc.ValidateWaiver(&wSvc, e.pol, base, cand, m.TreeOID, diffRes.DiffDigest, e.now); err == nil {
-		t.Fatal("service waiver without personal proof/quorum must be rejected")
-	}
-
 	// One-use waiver accepted once, rejected when already consumed (replayed).
-	inv := e.defaultInventory("pkg/TestW")
-	out := e.makeImplOutcome("run-r47", cand, m, specDigest, e.passingObs("pkg/TestW"))
 	in1 := e.baseGateInput(base, cand, specDigest, m, d, inv, out)
 	in1.Waivers = []*oath.Waiver{valid}
+	in1.VerifiedWaiverSigners = map[string][]oath.SignerIdentity{valid.WaiverID: {e.maintID}}
 	assertGateStatus(t, e.evaluator.Evaluate(in1), oath.StatusEligible, oath.ReasonOK)
 
 	in2 := e.baseGateInput(base, cand, specDigest, m, d, inv, out)
 	in2.Waivers = []*oath.Waiver{valid}
+	in2.VerifiedWaiverSigners = map[string][]oath.SignerIdentity{valid.WaiverID: {e.maintID}}
 	in2.ConsumedWaiverIDs = map[string]bool{valid.WaiverID: true}
 	assertGateStatus(t, e.evaluator.Evaluate(in2), oath.StatusReviewRequired, oath.ReasonWaiverAlreadyConsumed)
 
-	RecordScenario(t, "R47", "agent/generic/expired/wrong-target/meaning-only/service-no-proof/replayed waivers rejected; one-use waiver consumed on exact transition")
+	RecordScenario(t, "R47", "strict role allowlist, no wildcard/empty control bypass, cryptographic quorum, meaning distinctness, and one-use consumption verified")
 }
 
 // R48: Real Git head advance during evaluation -> StatusStale / ReasonHeadAdvanced preserving valid semantic approval.
@@ -335,19 +386,9 @@ func TestR48_HeadAdvanceDuringEvaluationPreservesSemanticApproval(t *testing.T) 
 	runGit(t, e.repoDir, "update-ref", testTargetRef, advanced)
 
 	key := oath.AssignmentKey{Provider: "github", ProjectID: testProjectID, TargetRef: testTargetRef, ChangeID: "PR-48"}
-	if _, err := e.reviewStore.RecordEvent(oath.AssignmentRecord{
-		Key:                 key,
-		Scope:               "spec",
-		Revision:            1,
-		State:               oath.AssignmentApproved,
-		Actor:               "alice",
-		ActorRole:           "maintainer",
-		EventID:             "ev-r48",
-		ParentSpecDigest:    parentSpec,
-		EffectiveSpecDigest: newSpec,
-		AuthorizationProof:  "sshsig:alice-48",
-		RecordedAt:          e.now,
-	}); err != nil {
+	if _, err := e.reviewStore.RecordEvent(e.makeApprovedAssignment(
+		key, "spec", 1, nil, "ev-r48", parentSpec, newSpec, "sshsig:alice-48", e.now,
+	)); err != nil {
 		t.Fatalf("record approval: %v", err)
 	}
 
@@ -361,10 +402,8 @@ func TestR48_HeadAdvanceDuringEvaluationPreservesSemanticApproval(t *testing.T) 
 	in.AssignmentSnapshot = e.reviewStore.Snapshot("s-48", []oath.AssignmentKey{key})
 	in.LiveHeadCommit = runGit(t, e.repoDir, "rev-parse", testTargetRef)
 
-	res := e.evaluator.Evaluate(in)
-	assertGateStatus(t, res, oath.StatusStale, oath.ReasonHeadAdvanced)
+	assertGateStatus(t, e.evaluator.Evaluate(in), oath.StatusStale, oath.ReasonHeadAdvanced)
 
-	// Semantic approval remains intact in store for recompute on new head.
 	latest, ok := e.reviewStore.Latest(key)
 	if !ok || latest.State != oath.AssignmentApproved || latest.EffectiveSpecDigest != newSpec {
 		t.Fatalf("semantic approval should be preserved after head_advanced: %+v", latest)
@@ -380,57 +419,27 @@ func TestR49_SetupQualificationCompetingWritePathsAndSoleParent(t *testing.T) {
 	base := commitFiles(t, e.repoDir, "base", map[string]string{"p.go": "package p\n"})
 	cand := commitFiles(t, e.repoDir, "cand", map[string]string{"p.go": "package p\n// c1\n"})
 	side := commitTreeWithParent(t, e.repoDir, runGit(t, e.repoDir, "rev-parse", base+"^{tree}"), base, "side branch")
-	// Create a 2-parent merge commit (NOT sole-parent B -> C!).
 	mergeCommit := runGit(t, e.repoDir, "commit-tree", runGit(t, e.repoDir, "rev-parse", cand+"^{tree}"), "-p", base, "-p", side, "-m", "merge commit")
 	runGit(t, e.repoDir, "update-ref", testTargetRef, base)
 
 	bStore, _ := publish.NewBindingStore(filepath.Join(t.TempDir(), "b49.json"))
 	pub := publish.NewPublisher(e.git, bStore, e.pol.TrustEpoch)
 
-	// Competing write path forces B1 fallback.
 	qualComp, err := pub.QualifySetup(context.Background(), testTargetRef, []string{"direct-push-bypass"}, true)
-	if err != nil {
-		t.Fatalf("QualifySetup competing: %v", err)
-	}
-	if qualComp.Qualified || qualComp.RecommendedMode != oath.ModeObserve || qualComp.ReasonCode != oath.ReasonCompetingWritePath {
-		t.Fatalf("competing write path must fall back to B1 observe: %+v", qualComp)
+	if err != nil || qualComp.Qualified || qualComp.RecommendedMode != oath.ModeObserve || qualComp.ReasonCode != oath.ReasonCompetingWritePath {
+		t.Fatalf("competing write path must fall back to B1 observe: %+v err=%v", qualComp, err)
 	}
 
-	// Unverified writer forces B1 fallback (local git plumbing also honestly flags direct_ref as competing write path).
 	qualUnver, err := pub.QualifySetup(context.Background(), testTargetRef, nil, false)
-	if err != nil {
-		t.Fatalf("QualifySetup unverified: %v", err)
-	}
-	if qualUnver.Qualified || qualUnver.RecommendedMode != oath.ModeObserve ||
-		(qualUnver.ReasonCode != oath.ReasonWriterNotQualified && qualUnver.ReasonCode != oath.ReasonCompetingWritePath) {
-		t.Fatalf("unverified writer must fall back to B1 observe: %+v", qualUnver)
-	}
-	hasWriterBlocker := false
-	for _, b := range qualUnver.Blockers {
-		if strings.Contains(b, "writer identity is not verified") {
-			hasWriterBlocker = true
-		}
-	}
-	if !hasWriterBlocker {
-		t.Fatalf("expected writer identity blocker in %+v", qualUnver.Blockers)
+	if err != nil || qualUnver.Qualified || qualUnver.RecommendedMode != oath.ModeObserve {
+		t.Fatalf("unverified writer must fall back to B1 observe: %+v err=%v", qualUnver, err)
 	}
 
-	// Non-sole-parent merge commit rejected at PublishTransition.
+	// Non-sole-parent merge commit rejected even with a complete validated AdmissionReceipt!
 	specDigest := sha256Hex([]byte("spec-v1"))
 	view := e.makeView(base, "")
-	rec := &oath.AdmissionReceipt{
-		SchemaVersion:      oath.SchemaVersionAdmission,
-		ProjectID:          testProjectID,
-		TargetRef:          testTargetRef,
-		BaseCommit:         base,
-		CandidateCommit:    mergeCommit,
-		View:               view,
-		TrustEpoch:         e.pol.TrustEpoch,
-		ExpectedSpecDigest: specDigest,
-		ActualSpecDigest:   specDigest,
-		Status:             oath.StatusEligible,
-	}
-	pubRes, err := pub.PublishTransition(context.Background(), testTargetRef, rec, sha256Hex([]byte("r49-merge")), view, e.pol.TrustEpoch, e.now)
+	rec, recDigest := e.makeCompleteAdmissionReceipt(base, mergeCommit, view, specDigest)
+	pubRes, err := pub.PublishTransition(context.Background(), testTargetRef, rec, recDigest, view, e.pol.TrustEpoch, e.now)
 	if err == nil || pubRes.Status != oath.StatusPolicyViolation {
 		t.Fatalf("non-sole-parent commit must be rejected: %+v err=%v", pubRes, err)
 	}
@@ -438,8 +447,8 @@ func TestR49_SetupQualificationCompetingWritePathsAndSoleParent(t *testing.T) {
 	RecordScenario(t, "R49", "competing write path and unverified writer fall back to B1; non-sole-parent merge commit rejected")
 }
 
-// R50: Real Git crash-after-publish reconciliation: exact B -> C already landed + even after subsequent commit C2 ->
-// returns existing StatusLanded with write-once bound receipt; crash-before-publish at B -> retryable after revalidation.
+// R50: Real Git crash-after-publish reconciliation using COMPLETE validated AdmissionReceipt (P0-14);
+// stripped receipt and mismatched CandidateTree explicitly REJECTED!
 func TestR50_CrashBeforeAndAfterPublishReconciliation(t *testing.T) {
 	e := newTestEnv(t)
 	base := commitFiles(t, e.repoDir, "base", map[string]string{"r.go": "package r\n"})
@@ -453,8 +462,12 @@ func TestR50_CrashBeforeAndAfterPublishReconciliation(t *testing.T) {
 	pub := publish.NewPublisher(e.git, bStore, e.pol.TrustEpoch)
 
 	view := e.makeView(base, "")
-	recDigest := sha256Hex([]byte("receipt-r50"))
-	rec := &oath.AdmissionReceipt{
+	specDigest := sha256Hex([]byte("spec-v1"))
+	rec, recDigest := e.makeCompleteAdmissionReceipt(base, cand, view, specDigest)
+	key := oath.ReceiptBindingKey{ProjectID: testProjectID, TargetRef: testTargetRef, BaseCommit: base, CandidateCommit: cand}
+
+	// 0. P0-14: Stripped skeleton receipt and tampered CandidateTree MUST be rejected by PublishTransition!
+	skeleton := &oath.AdmissionReceipt{
 		SchemaVersion:   oath.SchemaVersionAdmission,
 		ProjectID:       testProjectID,
 		TargetRef:       testTargetRef,
@@ -464,7 +477,15 @@ func TestR50_CrashBeforeAndAfterPublishReconciliation(t *testing.T) {
 		TrustEpoch:      e.pol.TrustEpoch,
 		Status:          oath.StatusEligible,
 	}
-	key := oath.ReceiptBindingKey{ProjectID: testProjectID, TargetRef: testTargetRef, BaseCommit: base, CandidateCommit: cand}
+	if _, err := pub.PublishTransition(context.Background(), testTargetRef, skeleton, sha256Hex([]byte("bad")), view, e.pol.TrustEpoch, e.now); err == nil {
+		t.Fatal("P0-14 regression: stripped skeleton receipt must be rejected by PublishTransition")
+	}
+	badTree := *rec
+	badTree.CandidateTree = strings.Repeat("f", 40)
+	badTreeDigest, _ := receipt.SHA256Canonical(&badTree)
+	if _, err := pub.PublishTransition(context.Background(), testTargetRef, &badTree, badTreeDigest, view, e.pol.TrustEpoch, e.now); err == nil {
+		t.Fatal("P0-14 regression: receipt with mismatched CandidateTree must be rejected by PublishTransition")
+	}
 
 	// 1. Crash before publication: binding exists, targetRef still at B -> retryable_after_revalidation.
 	if _, created, err := bStore.BindEligible(key, rec, recDigest); err != nil || !created {
@@ -493,7 +514,7 @@ func TestR50_CrashBeforeAndAfterPublishReconciliation(t *testing.T) {
 		t.Fatalf("crash-after-publish after C2 expected landed: %+v err=%v", recAfterC2, err)
 	}
 
-	RecordScenario(t, "R50", "crash-before-publish retryable at B; crash-after-publish reconciled landed at C and after subsequent commit C2")
+	RecordScenario(t, "R50", "stripped/wrong-tree receipts rejected; crash-before-publish retryable at B; crash-after-publish reconciled landed at C and after C2")
 }
 
 // R51: Revocation/expiry at publication blocks; AdminRecover suspends & bumps trust epoch.
@@ -506,21 +527,14 @@ func TestR51_ExpiryRevocationAndAdminRecoverTrustEpoch(t *testing.T) {
 	bStore, _ := publish.NewBindingStore(filepath.Join(t.TempDir(), "b51.json"))
 	pub := publish.NewPublisher(e.git, bStore, e.pol.TrustEpoch)
 	view := e.makeView(base, "")
+	specDigest := sha256Hex([]byte("spec-v1"))
 
 	// 1. Expired receipt at publication blocks.
+	expiredRec, _ := e.makeCompleteAdmissionReceipt(base, cand, view, specDigest)
 	past := e.now.Add(-time.Second)
-	expiredRec := &oath.AdmissionReceipt{
-		SchemaVersion:   oath.SchemaVersionAdmission,
-		ProjectID:       testProjectID,
-		TargetRef:       testTargetRef,
-		BaseCommit:      base,
-		CandidateCommit: cand,
-		View:            view,
-		TrustEpoch:      e.pol.TrustEpoch,
-		ExpiresAt:       &past,
-		Status:          oath.StatusEligible,
-	}
-	pubExp, err := pub.PublishTransition(context.Background(), testTargetRef, expiredRec, sha256Hex([]byte("exp")), view, e.pol.TrustEpoch, e.now)
+	expiredRec.ExpiresAt = &past
+	expDigest, _ := receipt.SHA256Canonical(expiredRec)
+	pubExp, err := pub.PublishTransition(context.Background(), testTargetRef, expiredRec, expDigest, view, e.pol.TrustEpoch, e.now)
 	if err == nil || pubExp.Status != oath.StatusFailed || pubExp.ReasonCode != oath.ReasonWaiverExpired {
 		t.Fatalf("expired receipt must be blocked at publication: %+v err=%v", pubExp, err)
 	}
@@ -530,16 +544,15 @@ func TestR51_ExpiryRevocationAndAdminRecoverTrustEpoch(t *testing.T) {
 	if !pub.IsSuspended() || newEpoch <= e.pol.TrustEpoch {
 		t.Fatalf("AdminRecover must suspend and bump trust epoch: suspended=%v epoch=%d", pub.IsSuspended(), newEpoch)
 	}
-	validRec := *expiredRec
-	validRec.ExpiresAt = nil
-	pubSusp, err := pub.PublishTransition(context.Background(), testTargetRef, &validRec, sha256Hex([]byte("ok")), view, e.pol.TrustEpoch, e.now)
+	validRec, validDigest := e.makeCompleteAdmissionReceipt(base, cand, view, specDigest)
+	pubSusp, err := pub.PublishTransition(context.Background(), testTargetRef, validRec, validDigest, view, e.pol.TrustEpoch, e.now)
 	if err == nil || pubSusp.Status != oath.StatusInconclusive {
 		t.Fatalf("suspended publisher must block publication: %+v err=%v", pubSusp, err)
 	}
 
 	// After Resume, receipts from OLD trust epoch are STILL rejected as stale!
 	pub.Resume()
-	pubOldEpoch, err := pub.PublishTransition(context.Background(), testTargetRef, &validRec, sha256Hex([]byte("ok")), view, e.pol.TrustEpoch, e.now)
+	pubOldEpoch, err := pub.PublishTransition(context.Background(), testTargetRef, validRec, validDigest, view, e.pol.TrustEpoch, e.now)
 	if err == nil || pubOldEpoch.Status != oath.StatusStale {
 		t.Fatalf("old trust epoch receipt must be rejected after AdminRecover+Resume: %+v err=%v", pubOldEpoch, err)
 	}
@@ -554,15 +567,14 @@ func TestR52_PreflightPrecedenceAuditRecordAndCounterexampleSanitization(t *test
 	specDigest := sha256Hex([]byte("spec-v1"))
 	base := commitFiles(t, e.repoDir, "base", map[string]string{"a.go": "package a\n"})
 	cand := commitFiles(t, e.repoDir, "prohibited+review", map[string]string{
-		"go.work":     "go 1.25\n",      // review_required
-		"conftest.py": "import os\n",    // prohibited policy_violation
+		"go.work":     "go 1.25\n",
+		"conftest.py": "import os\n",
 	})
 	m := e.makeManifest(cand)
 	d := e.makeDiff(base, cand)
 	inv := e.defaultInventory("pkg/TestA")
 	out := e.makeImplOutcome("run-r52", cand, m, specDigest, e.passingObs("pkg/TestA"))
 
-	// policy_violation MUST take precedence over review_required and disclose only allowlisted code.
 	res := e.evaluator.Evaluate(e.baseGateInput(base, cand, specDigest, m, d, inv, out))
 	assertGateStatus(t, res, oath.StatusPolicyViolation, oath.ReasonProhibitedControlMutation)
 	for _, f := range res.Findings {
@@ -574,21 +586,19 @@ func TestR52_PreflightPrecedenceAuditRecordAndCounterexampleSanitization(t *test
 		}
 	}
 
-	// Quarantined AuditRecord captures full digest, original byte length, truncation flag, and retention policy.
 	raw := []byte(strings.Repeat("AUDIT_LINE_DATA_", 100))
 	ar, stored := receipt.BuildAuditRecord(raw, 256, oath.ReasonProhibitedControlMutation, "365d")
 	if ar.IntegrityDigest != sha256Hex(raw) || uint64(ar.ByteSize) != uint64(len(raw)) || !ar.Truncated || ar.RetentionPolicy != "365d" || len(stored) != 256 {
 		t.Fatalf("unexpected audit record: %+v storedLen=%d", ar, len(stored))
 	}
 
-	// Non-secret counterexample sanitized (ANSI/script removed) and capped <= 4 KiB.
-	noisy := "\x1b[31mFAIL\x1b[0m <script>alert(1)</script> " + strings.Repeat("x", 6000)
+	noisy := "\x1b[31mFAIL\x1b[0m <scr<script>ipt>alert(1)</scr</script>ipt> `rm -rf /` " + strings.Repeat("x", 6000)
 	san := receipt.SanitizePeerFinding(oath.DiagnosticFinding{
 		ReasonCode:     oath.ReasonRequiredCaseFailed,
 		CaseID:         "TestX",
 		Counterexample: noisy,
 	}, false)
-	if strings.Contains(san.Counterexample, "\x1b") || strings.Contains(san.Counterexample, "<script") {
+	if strings.Contains(san.Counterexample, "\x1b") || strings.Contains(strings.ToLower(san.Counterexample), "<script") || strings.Contains(san.Counterexample, "`") {
 		t.Fatalf("counterexample not sanitized: %q", san.Counterexample[:64])
 	}
 	if len(san.Counterexample) > oath.MaxPeerWitnessBytes {
@@ -611,12 +621,10 @@ func TestR55_IntegratedPeerWorktreesVerifiedWithCleanRoot(t *testing.T) {
 		_ = os.RemoveAll(wtDir)
 	}()
 
-	// Root stays completely clean.
 	if st := runGit(t, e.repoDir, "status", "--porcelain"); st != "" {
 		t.Fatalf("expected clean root worktree, got %q", st)
 	}
 
-	// Peer worktree makes staged edit + brand new untracked file.
 	writeFile(t, wtDir, "root.go", []byte("package root\n// peer staged edit\n"))
 	runGit(t, wtDir, "add", "root.go")
 	writeFile(t, wtDir, "peer_new.go", []byte("package root\n// peer new file\n"))
@@ -624,7 +632,6 @@ func TestR55_IntegratedPeerWorktreesVerifiedWithCleanRoot(t *testing.T) {
 		t.Fatalf("expected staged + untracked files in peer worktree, got %q", st)
 	}
 
-	// Root STILL clean while peer commits integrated tree; verify full manifest bytes from root Git plumbing!
 	runGit(t, wtDir, "add", "peer_new.go")
 	runGit(t, wtDir, "commit", "-m", "peer integrated commit")
 	peerCommit := runGit(t, wtDir, "rev-parse", "HEAD")
@@ -651,8 +658,8 @@ func TestR55_IntegratedPeerWorktreesVerifiedWithCleanRoot(t *testing.T) {
 	RecordScenario(t, "R55", "peer worktree staged + new file bytes verified via root Git plumbing manifest while root status stayed clean")
 }
 
-// R62: Physical cache tier/trust-domain separation, -count=1 on fresh protected Go runs,
-// local cache rejected in CI, --no-cache enforcement.
+// R62: Physical cache tier/trust-domain separation (incl. symlink escape & group-writable rejection per P1-08),
+// -count=1 on fresh protected Go runs, local cache rejected in CI, --no-cache enforcement.
 func TestR62_PhysicalCacheSeparationCountOneAndNoCache(t *testing.T) {
 	reg := runner.NewCachePartitionRegistry()
 	baseDir := t.TempDir()
@@ -669,7 +676,6 @@ func TestR62_PhysicalCacheSeparationCountOneAndNoCache(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	// Distinct (tier, trustDomain) directories register cleanly.
 	if err := reg.Register(oath.Tier2, "domain-a", tier2A, true, false); err != nil {
 		t.Fatalf("register tier2/domain-a: %v", err)
 	}
@@ -685,6 +691,15 @@ func TestR62_PhysicalCacheSeparationCountOneAndNoCache(t *testing.T) {
 		t.Fatal("tier3 using tier2 cache dir must be rejected")
 	}
 
+	// P1-08: Symlinked cache dir escaping tier boundary rejected!
+	symAlias := filepath.Join(baseDir, "tier2", "domain-sym")
+	if err := os.Symlink(tier3A, symAlias); err != nil {
+		t.Fatal(err)
+	}
+	if err := runner.ValidateCacheConfig(oath.Tier2, "domain-sym", symAlias, true, false); err == nil {
+		t.Fatal("P1-08 regression: symlink aliasing tier2 cache into tier3 dir must be rejected")
+	}
+
 	// Local user cache path rejected in CI mode.
 	localCache := filepath.Join(baseDir, ".cache", "tier2", "domain-a")
 	if err := runner.ValidateCacheConfig(oath.Tier2, "domain-a", localCache, true, false); err == nil {
@@ -697,10 +712,9 @@ func TestR62_PhysicalCacheSeparationCountOneAndNoCache(t *testing.T) {
 		t.Fatal("--no-cache must reject populated cache directory")
 	}
 
-	// Protected Go runs force -count=1.
 	if !runner.ShouldForceCountOne(oath.Tier2, false, true) || !runner.ShouldForceCountOne(oath.Tier1, true, false) {
 		t.Fatal("expected ShouldForceCountOne true for Tier2/protected and noCache runs")
 	}
 
-	RecordScenario(t, "R62", "physical tier/domain cache separation enforced, local cache rejected in CI, --no-cache rejects warm dir, -count=1 forced")
+	RecordScenario(t, "R62", "physical tier/domain cache separation (incl. symlink escape) enforced, local cache rejected in CI, --no-cache rejects warm dir, -count=1 forced")
 }

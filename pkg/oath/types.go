@@ -314,8 +314,8 @@ type AssuranceDimensions struct {
 	CoverageMode         string        `json:"coverage_mode"`       // "enumerated" | "sampled" | "bounded"
 	MinBound             Counter       `json:"min_bound"`
 	ReplayRequired       bool          `json:"replay_required"`
-	AllowedAssumptions   []string      `json:"allowed_assumptions,omitempty"`
-	AllowedAxioms        []string      `json:"allowed_axioms,omitempty"`
+	AllowedAssumptions   []string      `json:"allowed_assumptions"`
+	AllowedAxioms        []string      `json:"allowed_axioms"`
 	QualifiedCheckers    []string      `json:"qualified_checkers,omitempty"`
 	ToolchainConstraint  string        `json:"toolchain_constraint,omitempty"`
 	ProofFormat          string        `json:"proof_format,omitempty"`

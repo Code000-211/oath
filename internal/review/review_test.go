@@ -74,21 +74,30 @@ func TestStoreTwoStepAndAtomicFlows(t *testing.T) {
 
 	// Approved without predecessor revision must be rejected.
 	badPred := oath.AssignmentRecord{
-		Key:                 k1,
-		Scope:               "spec",
-		Revision:            2,
-		State:               oath.AssignmentApproved,
-		Actor:               "bob",
-		ActorRole:           "maintainer",
-		EventID:             "ev-101-2-bad",
-		ParentSpecDigest:    "sha256:parent1",
-		ProposalDigest:      "sha256:prop1",
-		EffectiveSpecDigest: "sha256:spec2",
-		AuthorizationProof:  "ssh:sig-bob",
-		RecordedAt:          now.Add(time.Minute),
+		Key:                  k1,
+		Scope:                "spec",
+		Revision:             2,
+		State:                oath.AssignmentApproved,
+		Actor:                "bob",
+		ActorRole:            "maintainer",
+		EventID:              "ev-101-2-bad",
+		ParentSpecDigest:     "sha256:parent1",
+		ProposalDigest:       "sha256:prop1",
+		CanonicalDeltaDigest: "sha256:delta1",
+		RenderedRevisionHash: "sha256:render1",
+		EffectiveSpecDigest:  "sha256:spec2",
+		AuthorizationProof:   "ssh:sig-bob",
+		RecordedAt:           now.Add(time.Minute),
 	}
 	if _, err := s.RecordEvent(badPred); err == nil {
 		t.Fatal("expected approved without predecessor revision to fail")
+	}
+
+	// Idempotent replay with updated RecordedAt timestamp succeeds (P1-15).
+	replayedNewTS := pending
+	replayedNewTS.RecordedAt = now.Add(5 * time.Minute)
+	if _, err := s.RecordEvent(replayedNewTS); err != nil {
+		t.Fatalf("idempotent replay with updated RecordedAt failed: %v", err)
 	}
 
 	// Approved referencing predecessor revision 1 succeeds.
@@ -124,18 +133,20 @@ func TestStoreTwoStepAndAtomicFlows(t *testing.T) {
 	// R39 atomic flow: approved directly as initial revision.
 	k2 := baseKey("pr-102")
 	atomicApproved := oath.AssignmentRecord{
-		Key:                 k2,
-		Scope:               "spec",
-		Revision:            1,
-		State:               oath.AssignmentApproved,
-		Actor:               "carol",
-		ActorRole:           "maintainer",
-		EventID:             "ev-102-1",
-		ParentSpecDigest:    "sha256:parent1",
-		ProposalDigest:      "sha256:prop2",
-		EffectiveSpecDigest: "sha256:spec2b",
-		AuthorizationProof:  "ssh:sig-carol",
-		RecordedAt:          now,
+		Key:                  k2,
+		Scope:                "spec",
+		Revision:             1,
+		State:                oath.AssignmentApproved,
+		Actor:                "carol",
+		ActorRole:            "maintainer",
+		EventID:              "ev-102-1",
+		ParentSpecDigest:     "sha256:parent1",
+		ProposalDigest:       "sha256:prop2",
+		CanonicalDeltaDigest: "sha256:delta2",
+		RenderedRevisionHash: "sha256:render2",
+		EffectiveSpecDigest:  "sha256:spec2b",
+		AuthorizationProof:   "ssh:sig-carol",
+		RecordedAt:           now,
 	}
 	if _, err := s.RecordEvent(atomicApproved); err != nil {
 		t.Fatalf("atomic approved failed: %v", err)
@@ -171,28 +182,53 @@ func TestStoreLifecycleTransitionsAndAuthorization(t *testing.T) {
 	k := baseKey("pr-200")
 	now := time.Date(2027, 1, 2, 0, 0, 0, 0, time.UTC)
 
-	// Agent role cannot approve.
-	agentApprove := oath.AssignmentRecord{
-		Key:                 k,
-		Scope:               "spec",
-		Revision:            1,
-		State:               oath.AssignmentApproved,
-		Actor:               "agent-bot",
-		ActorRole:           "agent",
-		EventID:             "ev-agent",
-		ParentSpecDigest:    "sha256:p",
-		EffectiveSpecDigest: "sha256:s",
-		AuthorizationProof:  "fake",
-		RecordedAt:          now,
+	// Non-allowlisted roles cannot approve (P0-13).
+	for _, badRole := range []string{"", "agent", "Agent", "bot", "service", "workload", "contributor"} {
+		badApprove := oath.AssignmentRecord{
+			Key:                  k,
+			Scope:                "spec",
+			Revision:             1,
+			State:                oath.AssignmentApproved,
+			Actor:                "agent-bot",
+			ActorRole:            badRole,
+			EventID:              "ev-bad-" + badRole,
+			ParentSpecDigest:     "sha256:p",
+			ProposalDigest:       "sha256:prop",
+			CanonicalDeltaDigest: "sha256:delta",
+			RenderedRevisionHash: "sha256:render",
+			EffectiveSpecDigest:  "sha256:s",
+			AuthorizationProof:   "fake",
+			RecordedAt:           now,
+		}
+		if _, err := s.RecordEvent(badApprove); err == nil {
+			t.Fatalf("expected actor_role %q approval to be rejected", badRole)
+		}
 	}
-	if _, err := s.RecordEvent(agentApprove); err == nil {
-		t.Fatal("expected agent approval to be rejected")
+
+	// Missing mandatory approval digests rejected (P1-23).
+	missingDigest := oath.AssignmentRecord{
+		Key:                  k,
+		Scope:                "spec",
+		Revision:             1,
+		State:                oath.AssignmentApproved,
+		Actor:                "maintainer",
+		ActorRole:            "maintainer",
+		EventID:              "ev-missing-digest",
+		ParentSpecDigest:     "sha256:p",
+		ProposalDigest:       "sha256:prop",
+		CanonicalDeltaDigest: "",
+		RenderedRevisionHash: "sha256:render",
+		EffectiveSpecDigest:  "sha256:s",
+		AuthorizationProof:   "ssh:sig-m",
+		RecordedAt:           now,
+	}
+	if _, err := s.RecordEvent(missingDigest); err == nil {
+		t.Fatal("expected approved assignment without canonical_delta_digest to fail")
 	}
 
 	// Valid atomic approval.
-	approved := agentApprove
-	approved.Actor = "maintainer"
-	approved.ActorRole = "maintainer"
+	approved := missingDigest
+	approved.CanonicalDeltaDigest = "sha256:delta"
 	approved.EventID = "ev-200-1"
 	approved.AuthorizationProof = "ssh:sig-m"
 	if _, err := s.RecordEvent(approved); err != nil {
@@ -254,18 +290,21 @@ func TestResolveHandoffScenarios(t *testing.T) {
 	expFuture := now.Add(time.Hour)
 
 	approvedRec := oath.AssignmentRecord{
-		Key:                 baseKey("pr-1"),
-		Scope:               "spec",
-		Revision:            2,
-		PredecessorRevision: u64ptr(1),
-		State:               oath.AssignmentApproved,
-		Actor:               "maintainer",
-		ActorRole:           "maintainer",
-		EventID:             "ev-approve",
-		ParentSpecDigest:    "sha256:parent",
-		EffectiveSpecDigest: "sha256:new",
-		AuthorizationProof:  "ssh:sig",
-		ExpiresAt:           &expFuture,
+		Key:                  baseKey("pr-1"),
+		Scope:                "spec",
+		Revision:             2,
+		PredecessorRevision:  u64ptr(1),
+		State:                oath.AssignmentApproved,
+		Actor:                "maintainer",
+		ActorRole:            "maintainer",
+		EventID:              "ev-approve",
+		ParentSpecDigest:     "sha256:parent",
+		ProposalDigest:       "sha256:prop",
+		CanonicalDeltaDigest: "sha256:delta",
+		RenderedRevisionHash: "sha256:render",
+		EffectiveSpecDigest:  "sha256:new",
+		AuthorizationProof:   "ssh:sig",
+		ExpiresAt:            &expFuture,
 	}
 
 	// 1. Tracked vs detached conflict (R40).
@@ -355,6 +394,93 @@ func TestResolveHandoffScenarios(t *testing.T) {
 	res2, err := resolver.ResolveHandoff(pol, oath.AssignmentSnapshot{AuthoritativeLookup: true, Assignments: []oath.AssignmentRecord{approvedRec}}, "sha256:parent", "sha256:new", "sha256:new", now.Add(time.Minute))
 	if err != nil || res2.Status != oath.StatusEligible || !res2.SpecApproved {
 		t.Fatalf("R04 code-only fix preservation failed: res=%+v err=%v", res2, err)
+	}
+
+	// 12. P0-13: Cross-project and cross-branch replay blocked.
+	otherPol := &oath.Policy{ProjectID: "other-proj", TargetRef: "refs/heads/main"}
+	res, err = resolver.ResolveHandoff(otherPol, oath.AssignmentSnapshot{AuthoritativeLookup: true, Assignments: []oath.AssignmentRecord{approvedRec}}, "sha256:parent", "sha256:new", "", now)
+	if err != nil || res.Status != oath.StatusPolicyViolation || res.ReasonCode != oath.ReasonAssignmentInvalid {
+		t.Fatalf("cross-project replay should fail, got %+v err=%v", res, err)
+	}
+	otherBranch := &oath.Policy{ProjectID: "proj-oath", TargetRef: "refs/heads/release"}
+	res, err = resolver.ResolveHandoff(otherBranch, oath.AssignmentSnapshot{AuthoritativeLookup: true, Assignments: []oath.AssignmentRecord{approvedRec}}, "sha256:parent", "sha256:new", "", now)
+	if err != nil || res.Status != oath.StatusPolicyViolation || res.ReasonCode != oath.ReasonAssignmentInvalid {
+		t.Fatalf("cross-branch replay should fail, got %+v err=%v", res, err)
+	}
+
+	// 13. P1-23: Pending assignment with parent spec drift returns stale/spec_advanced.
+	res, err = resolver.ResolveHandoff(pol, oath.AssignmentSnapshot{AuthoritativeLookup: true, Assignments: []oath.AssignmentRecord{pendingRec}}, "sha256:parent-advanced", "sha256:new", "", now)
+	if err != nil || res.Status != oath.StatusStale || res.ReasonCode != oath.ReasonSpecAdvanced {
+		t.Fatalf("pending parent drift expected stale/spec_advanced, got %+v err=%v", res, err)
+	}
+
+	// 14. P1-23: Unauthenticated detached candidate spec rejected when candidateSpecDigest == "".
+	res, err = resolver.ResolveHandoff(pol, oath.AssignmentSnapshot{AuthoritativeLookup: true, AuthoritativeAbsent: true}, "sha256:parent", "", "sha256:detached-unauth", now)
+	if err != nil || res.Status != oath.StatusPolicyViolation || res.ReasonCode != oath.ReasonSpecUnapprovedEdit {
+		t.Fatalf("unauthenticated detached spec should be rejected, got %+v err=%v", res, err)
+	}
+	// Detached spec backed by authorized approved assignment referencing it succeeds.
+	res, err = resolver.ResolveHandoff(pol, oath.AssignmentSnapshot{AuthoritativeLookup: true, Assignments: []oath.AssignmentRecord{approvedRec}}, "sha256:parent", "", "sha256:new", now)
+	if err != nil || res.Status != oath.StatusEligible || !res.SpecApproved {
+		t.Fatalf("authorized detached spec should succeed, got %+v err=%v", res, err)
+	}
+
+	// 15. P1-12: zero time.Time does NOT skip expiry checks.
+	zeroPast := time.Date(2020, 1, 1, 0, 0, 0, 0, time.UTC)
+	expZeroRec := approvedRec
+	expZeroRec.ExpiresAt = &zeroPast
+	res, err = resolver.ResolveHandoff(pol, oath.AssignmentSnapshot{AuthoritativeLookup: true, Assignments: []oath.AssignmentRecord{expZeroRec}}, "sha256:parent", "sha256:new", "", time.Time{})
+	if err != nil || res.Status == oath.StatusEligible || res.ReasonCode != oath.ReasonWaiverExpired {
+		t.Fatalf("zero now must still enforce expiry, got %+v err=%v", res, err)
+	}
+}
+
+func TestStoreCrossProcessReloadMerge(t *testing.T) {
+	storePath := filepath.Join(t.TempDir(), "shared.json")
+	s1, err := NewStore(storePath)
+	if err != nil {
+		t.Fatalf("NewStore s1: %v", err)
+	}
+	s2, err := NewStore(storePath)
+	if err != nil {
+		t.Fatalf("NewStore s2: %v", err)
+	}
+	now := time.Now().UTC()
+	if _, err := s1.RecordEvent(oath.AssignmentRecord{
+		Key:              baseKey("pr-a"),
+		Scope:            "spec",
+		Revision:         1,
+		State:            oath.AssignmentPending,
+		Actor:            "alice",
+		ActorRole:        "contributor",
+		EventID:          "ev-a",
+		ParentSpecDigest: "sha256:p",
+		ProposalDigest:   "sha256:pa",
+		RecordedAt:       now,
+	}); err != nil {
+		t.Fatalf("s1 RecordEvent: %v", err)
+	}
+	if _, err := s2.RecordEvent(oath.AssignmentRecord{
+		Key:              baseKey("pr-b"),
+		Scope:            "spec",
+		Revision:         1,
+		State:            oath.AssignmentPending,
+		Actor:            "bob",
+		ActorRole:        "contributor",
+		EventID:          "ev-b",
+		ParentSpecDigest: "sha256:p",
+		ProposalDigest:   "sha256:pb",
+		RecordedAt:       now,
+	}); err != nil {
+		t.Fatalf("s2 RecordEvent: %v", err)
+	}
+	reloaded, err := NewStore(storePath)
+	if err != nil {
+		t.Fatalf("reload: %v", err)
+	}
+	snap := reloaded.Snapshot("final", nil)
+	if len(snap.Assignments) != 2 {
+		t.Fatalf("expected both records preserved via flock reload-merge-persist, got %d", len(snap.Assignments))
 	}
 }
 

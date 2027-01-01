@@ -7,7 +7,6 @@ import (
 	"crypto/sha256"
 	"encoding/base64"
 	"encoding/hex"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -18,6 +17,7 @@ import (
 	"strconv"
 	"strings"
 
+	"github.com/Code000-211/oath/internal/receipt"
 	"github.com/Code000-211/oath/pkg/oath"
 )
 
@@ -52,19 +52,60 @@ func New(repoRoot string) (*Client, error) {
 	if !info.IsDir() {
 		return nil, fmt.Errorf("gitplumb: repoRoot is not a directory: %s", abs)
 	}
-	gitBin, err := exec.LookPath("git")
+	pathEnv := sanitizePATH(os.Getenv("PATH"))
+	gitBin, err := lookPathInCleanPATH("git", pathEnv)
 	if err != nil {
 		return nil, fmt.Errorf("gitplumb: git binary not found: %w", err)
-	}
-	pathEnv := os.Getenv("PATH")
-	if pathEnv == "" {
-		pathEnv = "/usr/bin:/bin"
 	}
 	return &Client{
 		repoRoot: abs,
 		gitBin:   gitBin,
 		pathEnv:  pathEnv,
 	}, nil
+}
+
+func lookPathInCleanPATH(file, cleanPATH string) (string, error) {
+	for _, dir := range filepath.SplitList(cleanPATH) {
+		cand := filepath.Join(dir, file)
+		info, err := os.Stat(cand)
+		if err != nil || info.IsDir() {
+			continue
+		}
+		if info.Mode()&0o111 != 0 {
+			return cand, nil
+		}
+	}
+	return "", &exec.Error{Name: file, Err: exec.ErrNotFound}
+}
+
+// sanitizePATH keeps only unique absolute directory entries from raw PATH,
+// stripping empty, relative (e.g. "."), and NUL-containing entries (P2-05).
+func sanitizePATH(raw string) string {
+	const fallback = "/usr/bin:/bin"
+	if raw == "" {
+		return fallback
+	}
+	parts := filepath.SplitList(raw)
+	seen := make(map[string]struct{}, len(parts))
+	clean := make([]string, 0, len(parts))
+	for _, p := range parts {
+		if p == "" || strings.IndexByte(p, 0) >= 0 || !filepath.IsAbs(p) {
+			continue
+		}
+		norm := filepath.Clean(p)
+		if !filepath.IsAbs(norm) {
+			continue
+		}
+		if _, dup := seen[norm]; dup {
+			continue
+		}
+		seen[norm] = struct{}{}
+		clean = append(clean, norm)
+	}
+	if len(clean) == 0 {
+		return fallback
+	}
+	return strings.Join(clean, string(os.PathListSeparator))
 }
 
 func (c *Client) RepoRoot() string {
@@ -304,6 +345,10 @@ func (c *Client) ReadBlobAt(ctx context.Context, commitOrTree, relPath string) (
 		return nil, os.ErrNotExist
 	}
 	ent := entries[0]
+	if ent.mode == "120000" {
+		return nil, oath.NewGateError(oath.StatusPolicyViolation, oath.ReasonEscapingSymlinkOrCollision,
+			fmt.Sprintf("path %q is a symlink (mode 120000), refusing to read as blob", relPath), false, nil)
+	}
 	if ent.objType != "blob" {
 		return nil, fmt.Errorf("gitplumb: path %q is %s (mode %s), not a blob", relPath, ent.objType, ent.mode)
 	}
@@ -691,11 +736,11 @@ func computeManifestDigest(m *oath.SourceManifest) (string, error) {
 			LFSPointer:   e.LFSPointer,
 		}
 	}
-	b, err := json.Marshal(cm)
+	digest, err := receipt.SHA256Canonical(cm)
 	if err != nil {
-		return "", fmt.Errorf("gitplumb: marshal canonical manifest: %w", err)
+		return "", fmt.Errorf("gitplumb: canonical manifest digest: %w", err)
 	}
-	return sha256Hex(b), nil
+	return digest, nil
 }
 
 func (c *Client) DiffTree(ctx context.Context, baseOID, candOID string) ([]oath.GitDiffEntry, error) {
@@ -835,21 +880,27 @@ func (c *Client) MaterializeIsolatedCheckout(ctx context.Context, commitOID, des
 		return fmt.Errorf("gitplumb: stat destDir: %w", statErr)
 	}
 
+	resolvedDest, err := filepath.EvalSymlinks(absDest)
+	if err != nil {
+		return fmt.Errorf("gitplumb: resolve destDir: %w", err)
+	}
+
 	_, _, rawEntries, blobs, err := c.readTreeRaw(ctx, commitOID)
 	if err != nil {
 		return err
 	}
 
 	// Pre-flight validation across the entire tree BEFORE creating any files:
-	// - reject submodules and unsupported modes
-	// - reject escaping paths (.., /, \, drive letters, NUL)
-	// - reject case-folding and Unicode NFC/NFD collisions
+	// - reject submodules, LFS pointers, and unsupported modes
+	// - reject escaping paths (.., /, \, drive letters, NUL, invalid UTF-8)
+	// - reject case-folding, trailing dot/space, and Unicode NFC/NFD collisions
 	// - reject file-vs-directory prefix collisions and symlink parents
-	// - reject escaping symlink targets
+	// - reject escaping and chained escaping symlink targets across the whole tree
 	folded := make(map[string]string, len(rawEntries))
 	dirSet := make(map[string]bool)
 	fileSet := make(map[string]bool)
 	symlinkSet := make(map[string]bool)
+	symlinks := make(map[string]string)
 
 	for _, ent := range rawEntries {
 		relPath := string(ent.path)
@@ -863,16 +914,26 @@ func (c *Client) MaterializeIsolatedCheckout(ctx context.Context, commitOID, des
 				fmt.Sprintf("cannot materialize submodule %q (%s)", relPath, ent.oid), false, nil)
 		case "100644", "100755":
 			fileSet[relPath] = true
+			obj, ok := blobs[ent.oid]
+			if !ok {
+				return fmt.Errorf("gitplumb: missing blob %s for %q", ent.oid, relPath)
+			}
+			if isLFSPointer(obj.data) {
+				return oath.NewGateError(oath.StatusPolicyViolation, oath.ReasonPolicyViolation,
+					fmt.Sprintf("cannot materialize disallowed Git LFS pointer %q", relPath), false, nil)
+			}
 		case "120000":
 			symlinkSet[relPath] = true
 			obj, ok := blobs[ent.oid]
 			if !ok {
 				return fmt.Errorf("gitplumb: missing symlink blob %s for %q", ent.oid, relPath)
 			}
-			if isEscapingSymlinkTarget(relPath, string(obj.data)) {
+			tgt := string(obj.data)
+			if isEscapingSymlinkTarget(relPath, tgt) {
 				return oath.NewGateError(oath.StatusPolicyViolation, oath.ReasonEscapingSymlinkOrCollision,
-					fmt.Sprintf("escaping symlink %q -> %q", relPath, string(obj.data)), false, nil)
+					fmt.Sprintf("escaping symlink %q -> %q", relPath, tgt), false, nil)
 			}
+			symlinks[relPath] = tgt
 		default:
 			return oath.NewGateError(oath.StatusPolicyViolation, oath.ReasonPolicyViolation,
 				fmt.Sprintf("unsupported git mode %s for %q", ent.mode, relPath), false, nil)
@@ -906,13 +967,18 @@ func (c *Client) MaterializeIsolatedCheckout(ctx context.Context, commitOID, des
 		}
 	}
 
+	if badPath, badTarget, detail, ok := validateSymlinkTree(symlinks); !ok {
+		return oath.NewGateError(oath.StatusPolicyViolation, oath.ReasonEscapingSymlinkOrCollision,
+			fmt.Sprintf("%s: %q -> %q", detail, badPath, badTarget), false, nil)
+	}
+
 	// Materialize regular files first, bypassing Git filters and .gitattributes.
 	for _, ent := range rawEntries {
 		if ent.mode != "100644" && ent.mode != "100755" {
 			continue
 		}
 		relPath := string(ent.path)
-		fullPath := filepath.Join(absDest, filepath.FromSlash(relPath))
+		fullPath := filepath.Join(resolvedDest, filepath.FromSlash(relPath))
 		if err := os.MkdirAll(filepath.Dir(fullPath), 0o755); err != nil {
 			return fmt.Errorf("gitplumb: mkdir parent for %q: %w", relPath, err)
 		}
@@ -932,27 +998,79 @@ func (c *Client) MaterializeIsolatedCheckout(ctx context.Context, commitOID, des
 			_ = f.Close()
 			return fmt.Errorf("gitplumb: write %q: %w", relPath, err)
 		}
+		if err := f.Sync(); err != nil {
+			_ = f.Close()
+			return fmt.Errorf("gitplumb: sync %q: %w", relPath, err)
+		}
 		if err := f.Close(); err != nil {
 			return fmt.Errorf("gitplumb: close %q: %w", relPath, err)
 		}
 	}
 
 	// Materialize validated internal symlinks after all directories and files exist.
+	createdLinks := make([]struct {
+		relPath  string
+		fullPath string
+		target   string
+	}, 0, len(symlinks))
 	for _, ent := range rawEntries {
 		if ent.mode != "120000" {
 			continue
 		}
 		relPath := string(ent.path)
-		fullPath := filepath.Join(absDest, filepath.FromSlash(relPath))
-		if err := os.MkdirAll(filepath.Dir(fullPath), 0o755); err != nil {
+		fullPath := filepath.Join(resolvedDest, filepath.FromSlash(relPath))
+		parentDir := filepath.Dir(fullPath)
+		if err := os.MkdirAll(parentDir, 0o755); err != nil {
 			return fmt.Errorf("gitplumb: mkdir parent for symlink %q: %w", relPath, err)
 		}
+		resolvedParent, err := filepath.EvalSymlinks(parentDir)
+		if err != nil || !isPathWithinRoot(resolvedDest, resolvedParent) {
+			return oath.NewGateError(oath.StatusPolicyViolation, oath.ReasonEscapingSymlinkOrCollision,
+				fmt.Sprintf("symlink parent escapes checkout root: %q", relPath), false, err)
+		}
 		obj := blobs[ent.oid]
-		if err := os.Symlink(string(obj.data), fullPath); err != nil {
+		tgt := string(obj.data)
+		if err := os.Symlink(tgt, fullPath); err != nil {
 			return fmt.Errorf("gitplumb: symlink %q: %w", relPath, err)
+		}
+		createdLinks = append(createdLinks, struct {
+			relPath  string
+			fullPath string
+			target   string
+		}{relPath: relPath, fullPath: fullPath, target: tgt})
+	}
+
+	// Post-write filesystem verification via EvalSymlinks against resolvedDest.
+	for _, lnk := range createdLinks {
+		resolved, err := filepath.EvalSymlinks(lnk.fullPath)
+		if err != nil {
+			if errors.Is(err, os.ErrNotExist) {
+				// Allow dangling internal symlinks already proven safe by validateSymlinkTree.
+				continue
+			}
+			_ = os.Remove(lnk.fullPath)
+			return oath.NewGateError(oath.StatusPolicyViolation, oath.ReasonEscapingSymlinkOrCollision,
+				fmt.Sprintf("symlink resolution failed for %q -> %q: %v", lnk.relPath, lnk.target, err), false, err)
+		}
+		if !isPathWithinRoot(resolvedDest, resolved) {
+			_ = os.Remove(lnk.fullPath)
+			return oath.NewGateError(oath.StatusPolicyViolation, oath.ReasonEscapingSymlinkOrCollision,
+				fmt.Sprintf("symlink escapes checkout root after materialization: %q -> %q (resolved %q)", lnk.relPath, lnk.target, resolved), false, nil)
 		}
 	}
 	return nil
+}
+
+func isPathWithinRoot(root, candidate string) bool {
+	if candidate == root {
+		return true
+	}
+	sep := string(os.PathSeparator)
+	prefix := root
+	if !strings.HasSuffix(prefix, sep) {
+		prefix += sep
+	}
+	return strings.HasPrefix(candidate, prefix)
 }
 
 func (c *Client) ProbeCapabilities(ctx context.Context, targetRef string) (*oath.CapabilityProbe, error) {

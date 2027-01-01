@@ -61,6 +61,8 @@ type Publisher struct {
 	git   oath.GitPlumbing
 	store *BindingStore
 
+	pubMu sync.Mutex // serializes PublishTransition against AdminRecover/Resume (P1-11)
+
 	mu         sync.RWMutex
 	suspended  bool
 	trustEpoch oath.Counter
@@ -91,7 +93,10 @@ func (p *Publisher) IsSuspended() bool {
 
 // AdminRecover suspends publication and strictly advances the trust epoch,
 // invalidating all open grants minted under prior epochs until restored (R51).
+// Acquires pubMu so it cannot race with an in-flight PublishTransition (P1-11).
 func (p *Publisher) AdminRecover(newTrustEpoch oath.Counter) oath.Counter {
+	p.pubMu.Lock()
+	defer p.pubMu.Unlock()
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	p.suspended = true
@@ -105,6 +110,8 @@ func (p *Publisher) AdminRecover(newTrustEpoch oath.Counter) oath.Counter {
 
 // Resume lifts the administrative suspension while keeping the bumped trust epoch.
 func (p *Publisher) Resume() {
+	p.pubMu.Lock()
+	defer p.pubMu.Unlock()
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	p.suspended = false
@@ -195,6 +202,16 @@ func (p *Publisher) PublishTransition(
 	trustEpoch oath.Counter,
 	now time.Time,
 ) (*PublishResult, error) {
+	// Never skip expiry checks when now is zero (P1-12).
+	if now.IsZero() {
+		now = time.Now().UTC()
+	}
+
+	// Hold dedicated publication mutex across suspended/trustEpoch check,
+	// BindEligible, and ConditionalUpdateRef so AdminRecover cannot race (P1-11).
+	p.pubMu.Lock()
+	defer p.pubMu.Unlock()
+
 	p.mu.RLock()
 	suspended := p.suspended
 	activeEpoch := p.trustEpoch
@@ -219,15 +236,17 @@ func (p *Publisher) PublishTransition(
 		res.ReasonCode = oath.ReasonInfraFault
 		return res, oath.NewGateError(oath.StatusInconclusive, oath.ReasonInfraFault, "publisher dependencies not configured", false, nil)
 	}
-	if receipt == nil || receiptDigest == "" {
+	// Validate full AdmissionReceipt completeness and canonical SHA-256 digest (P0-14).
+	if err := validateEligibleReceipt(receipt, receiptDigest); err != nil {
 		res.Status = oath.StatusPolicyViolation
 		res.ReasonCode = oath.ReasonInvalidSignatureOrSchema
-		return res, oath.NewGateError(oath.StatusPolicyViolation, oath.ReasonInvalidSignatureOrSchema, "receipt and receipt_digest are required", false, nil)
-	}
-	if receipt.Status != oath.StatusEligible {
-		res.Status = oath.StatusPolicyViolation
-		res.ReasonCode = oath.ReasonInvalidSignatureOrSchema
-		return res, oath.NewGateError(oath.StatusPolicyViolation, oath.ReasonInvalidSignatureOrSchema, fmt.Sprintf("cannot publish non-eligible receipt status %q", receipt.Status), false, nil)
+		var ge *oath.GateError
+		if errors.As(err, &ge) {
+			res.Status = ge.Status
+			res.ReasonCode = ge.ReasonCode
+			res.Retryable = ge.Retryable
+		}
+		return res, err
 	}
 	if receipt.TargetRef != targetRef {
 		res.Status = oath.StatusPolicyViolation
@@ -235,8 +254,8 @@ func (p *Publisher) PublishTransition(
 		return res, oath.NewGateError(oath.StatusPolicyViolation, oath.ReasonObservableInputsMismatch, fmt.Sprintf("receipt target_ref %q does not match %q", receipt.TargetRef, targetRef), false, nil)
 	}
 
-	// Deadline / expiry check (R51).
-	if receipt.ExpiresAt != nil && !now.IsZero() && !now.Before(*receipt.ExpiresAt) {
+	// Deadline / expiry check (R51, P1-12).
+	if receipt.ExpiresAt != nil && !now.Before(*receipt.ExpiresAt) {
 		res.Status = oath.StatusFailed
 		res.ReasonCode = oath.ReasonWaiverExpired
 		return res, oath.NewGateError(oath.StatusFailed, oath.ReasonWaiverExpired, "admission receipt has expired", false, nil)
@@ -284,6 +303,26 @@ func (p *Publisher) PublishTransition(
 			oath.ReasonHeadAdvanced,
 			fmt.Sprintf("target ref head %s advanced past base %s", head, receipt.BaseCommit),
 			true,
+			nil,
+		)
+	}
+
+	// Verify candidate commit tree matches receipt.CandidateTree (P0-14).
+	actualTree, err := p.git.CommitTree(ctx, receipt.CandidateCommit)
+	if err != nil {
+		res.Status = oath.StatusInconclusive
+		res.ReasonCode = oath.ReasonInfraFault
+		res.Retryable = true
+		return res, oath.NewGateError(oath.StatusInconclusive, oath.ReasonInfraFault, "read candidate commit tree", true, err)
+	}
+	if actualTree != receipt.CandidateTree {
+		res.Status = oath.StatusPolicyViolation
+		res.ReasonCode = oath.ReasonObservableInputsMismatch
+		return res, oath.NewGateError(
+			oath.StatusPolicyViolation,
+			oath.ReasonObservableInputsMismatch,
+			fmt.Sprintf("candidate commit tree %s does not match receipt candidate_tree %s", actualTree, receipt.CandidateTree),
+			false,
 			nil,
 		)
 	}
@@ -342,6 +381,16 @@ func (p *Publisher) PublishTransition(
 		res.ReasonCode = oath.ReasonInfraFault
 		res.Retryable = true
 		return res, oath.NewGateError(oath.StatusInconclusive, oath.ReasonInfraFault, "conditional ref update failed", true, err)
+	}
+
+	// Durably consume waivers strictly upon successful publication (R47, P0-12).
+	for _, wid := range receipt.WaiverRefs {
+		if err := p.store.MarkWaiverConsumed(wid); err != nil {
+			res.Status = oath.StatusInconclusive
+			res.ReasonCode = oath.ReasonInfraFault
+			res.Retryable = true
+			return res, oath.NewGateError(oath.StatusInconclusive, oath.ReasonInfraFault, "mark waiver consumed after publish", true, err)
+		}
 	}
 
 	res.Status = oath.StatusLanded

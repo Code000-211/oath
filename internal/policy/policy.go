@@ -1,14 +1,13 @@
 package policy
 
 import (
-	"bytes"
 	"encoding/base64"
-	"encoding/json"
 	"fmt"
 	"path"
 	"sort"
 	"strings"
 
+	"github.com/Code000-211/oath/internal/receipt"
 	"github.com/Code000-211/oath/pkg/oath"
 )
 
@@ -43,11 +42,16 @@ var (
 		"pyproject.toml":       true,
 		"package.json":         true,
 		"makefile":             true,
+		"makefile.am":          true,
+		"makefile.in":          true,
 		"gnumakefile":          true,
 		"cmakelists.txt":       true,
+		"cmakepresets.json":    true,
+		"cmakeuserpresets.json": true,
 		"lean-toolchain":       true,
 		".gitattributes":       true,
 		".gitignore":           true,
+		".gitmodules":          true,
 		"vitest.e2e.config.ts": true,
 	}
 )
@@ -61,24 +65,19 @@ func NewEngine() *Engine {
 }
 
 // ParsePolicy strictly parses `.oath/policy.json`, rejecting duplicate keys,
-// unknown fields, and invalid/missing required fields, then computes its canonical digest.
+// case-variant key collisions, unknown fields, and invalid/missing required fields,
+// then computes its RFC 8785 canonical digest (P0-02, P1-15).
 func (e *Engine) ParsePolicy(raw []byte) (*oath.Policy, error) {
-	if err := rejectDuplicateJSONKeys(raw); err != nil {
-		return nil, err
-	}
 	var pol oath.Policy
-	dec := json.NewDecoder(bytes.NewReader(raw))
-	dec.DisallowUnknownFields()
-	if err := dec.Decode(&pol); err != nil {
-		return nil, oath.NewGateError(oath.StatusPolicyViolation, oath.ReasonInvalidSignatureOrSchema,
-			"invalid policy JSON", false, err)
+	if err := receipt.DecodeStrictJSON(raw, &pol); err != nil {
+		return nil, err
 	}
 	if err := validatePolicy(&pol); err != nil {
 		return nil, err
 	}
 	dup := pol
 	dup.Digest = ""
-	digest, err := canonicalJSONDigest(dup)
+	digest, err := receipt.SHA256Canonical(dup)
 	if err != nil {
 		return nil, fmt.Errorf("policy: compute canonical digest: %w", err)
 	}
@@ -113,14 +112,24 @@ func validatePolicy(pol *oath.Policy) error {
 		return oath.NewGateError(oath.StatusPolicyViolation, oath.ReasonInvalidSignatureOrSchema,
 			"default_profile is required", false, nil)
 	}
+	if pol.Mode != oath.ModeLocal {
+		if len(pol.RequiredProfiles) == 0 {
+			return oath.NewGateError(oath.StatusPolicyViolation, oath.ReasonInvalidSignatureOrSchema,
+				"required_profiles must be non-empty for non-local mode", false, nil)
+		}
+		if len(pol.RequiredVerifiers) == 0 {
+			return oath.NewGateError(oath.StatusPolicyViolation, oath.ReasonInvalidSignatureOrSchema,
+				"required_verifiers must be non-empty for non-local mode", false, nil)
+		}
+	}
 	if pol.HardFloors.OracleIndependence != "" {
-		if oracleIndependenceRank(pol.HardFloors.OracleIndependence) < 0 {
+		if !isValidOracleIndependence(pol.HardFloors.OracleIndependence) {
 			return oath.NewGateError(oath.StatusPolicyViolation, oath.ReasonInvalidSignatureOrSchema,
 				fmt.Sprintf("unknown hard_floors.oracle_independence %q", pol.HardFloors.OracleIndependence), false, nil)
 		}
 	}
 	if pol.DefaultNewCaseFloor.OracleIndependence != "" {
-		if oracleIndependenceRank(pol.DefaultNewCaseFloor.OracleIndependence) < 0 {
+		if !isValidOracleIndependence(pol.DefaultNewCaseFloor.OracleIndependence) {
 			return oath.NewGateError(oath.StatusPolicyViolation, oath.ReasonInvalidSignatureOrSchema,
 				fmt.Sprintf("unknown default_new_case_floor.oracle_independence %q", pol.DefaultNewCaseFloor.OracleIndependence), false, nil)
 		}
@@ -205,13 +214,35 @@ func isProhibitedControl(relPath string) bool {
 	return false
 }
 
+func isSpecChainPath(pol *oath.Policy, folded string) bool {
+	// Policy, signers, and revocations are ALWAYS control paths even though they sit in spec_root.
+	if folded == ".oath/policy.json" || folded == ".oath/allowed_signers" || folded == ".oath/revocations" {
+		return false
+	}
+	if matchesZonePrefix(folded, ".oath/spec-chain") {
+		return true
+	}
+	if pol != nil {
+		for _, p := range pol.SpecRootPrefixes {
+			fp := canonicalFoldKey(normalizePrefix(p))
+			if fp == ".oath/policy.json" || fp == ".oath/allowed_signers" || fp == ".oath/revocations" || fp == ".oath" {
+				continue
+			}
+			if matchesZonePrefix(folded, p) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
 func isControlPath(pol *oath.Policy, relPath string) bool {
 	folded := canonicalFoldKey(relPath)
 	base := path.Base(folded)
 	if controlBasenames[base] {
 		return true
 	}
-	if strings.HasSuffix(base, ".cmake") {
+	if strings.HasSuffix(base, ".cmake") || strings.HasSuffix(base, ".mk") {
 		return true
 	}
 	if strings.HasPrefix(base, "ctest") {
@@ -220,13 +251,23 @@ func isControlPath(pol *oath.Policy, relPath string) bool {
 	if strings.HasPrefix(base, "lakefile.") {
 		return true
 	}
-	// Any path containing a segment starting with .oath (e.g. .oath/policy.json, .oathrc)
-	for _, seg := range strings.Split(folded, "/") {
-		if strings.HasPrefix(seg, ".oath") {
-			return true
+	if folded == ".cargo/config" || folded == ".cargo/config.toml" ||
+		strings.HasSuffix(folded, "/.cargo/config") || strings.HasSuffix(folded, "/.cargo/config.toml") {
+		return true
+	}
+	// Routine spec-chain files under .oath/spec-chain/* (and configured non-control spec prefixes)
+	// are governed by spec_root handoff approval, NOT control waivers (R04, P1-01).
+	if !isSpecChainPath(pol, folded) {
+		for _, seg := range strings.Split(folded, "/") {
+			if strings.HasPrefix(seg, ".oath") {
+				return true
+			}
 		}
 	}
-	if strings.HasPrefix(folded, ".github/workflows/") || strings.HasPrefix(folded, ".forgejo/workflows/") {
+	if strings.HasPrefix(folded, ".github/workflows/") ||
+		strings.HasPrefix(folded, ".github/actions/") ||
+		strings.HasPrefix(folded, ".forgejo/workflows/") ||
+		strings.HasPrefix(folded, ".gitea/workflows/") {
 		return true
 	}
 	if pol != nil {
@@ -283,7 +324,7 @@ func (e *Engine) ClassifyDiff(pol *oath.Policy, diff []oath.GitDiffEntry, manife
 		}
 		return sortedDiff[i].Status < sortedDiff[j].Status
 	})
-	diffDigest, err := canonicalJSONDigest(sortedDiff)
+	diffDigest, err := receipt.SHA256Canonical(sortedDiff)
 	if err != nil {
 		return nil, fmt.Errorf("policy: compute diff digest: %w", err)
 	}
@@ -302,10 +343,18 @@ func (e *Engine) ClassifyDiff(pol *oath.Policy, diff []oath.GitDiffEntry, manife
 	allowSubmodules := pol != nil && pol.AllowSubmodules
 	allowLFS := pol != nil && pol.AllowLFS
 
-	// Track collision keys from manifest (complete tree) and active diff paths.
+	// Track collision keys and existing symlink paths from manifest and active diff.
 	foldedPaths := make(map[string]string)
 	dirSet := make(map[string]bool)
 	leafSet := make(map[string]bool)
+	manifestSymlinks := make(map[string]bool)
+	diffSymlinks := make(map[string]string)
+
+	for _, d := range sortedDiff {
+		if d.Status != "D" && d.NewMode == "120000" && d.NewPath != "" && !isAmbiguousOrEscapingPath(d.NewPath) {
+			diffSymlinks[canonicalFoldKey(d.NewPath)] = d.SymlinkTarget
+		}
+	}
 
 	recordPathCollision := func(p string) {
 		key := canonicalFoldKey(p)
@@ -380,6 +429,9 @@ func (e *Engine) ClassifyDiff(pol *oath.Policy, diff []oath.GitDiffEntry, manife
 					ReasonCode: oath.ReasonPolicyViolation,
 					Path:       p,
 				})
+			}
+			if ent.GitMode == "120000" {
+				manifestSymlinks[canonicalFoldKey(p)] = true
 			}
 			recordPathCollision(p)
 		}
@@ -467,13 +519,43 @@ func (e *Engine) ClassifyDiff(pol *oath.Policy, diff []oath.GitDiffEntry, manife
 					Path:       d.NewPath,
 				})
 			}
-			if d.NewMode == "120000" && isEscapingSymlinkTarget(d.NewPath, d.SymlinkTarget) {
-				if !escapeSet[d.NewPath] {
-					escapeSet[d.NewPath] = true
-					res.ProhibitedFindings = append(res.ProhibitedFindings, oath.DiagnosticFinding{
-						ReasonCode: oath.ReasonEscapingSymlinkOrCollision,
-						Path:       d.NewPath,
-					})
+			if d.NewMode == "120000" {
+				resolved, _, ok := resolvePolicySymlinkTarget(d.NewPath, d.SymlinkTarget, diffSymlinks, manifestSymlinks)
+				if !ok {
+					if !escapeSet[d.NewPath] {
+						escapeSet[d.NewPath] = true
+						res.ProhibitedFindings = append(res.ProhibitedFindings, oath.DiagnosticFinding{
+							ReasonCode: oath.ReasonEscapingSymlinkOrCollision,
+							Path:       d.NewPath,
+						})
+					}
+				} else {
+					srcZone := e.ClassifyZone(pol, d.NewPath)
+					if resolved == "" {
+						// Symlink pointing directly to repo root from a restricted zone crosses zones.
+						if srcZone != oath.ZoneCodeRoot {
+							zoneSet[oath.ZoneAmbiguous] = true
+							if !escapeSet[d.NewPath] {
+								escapeSet[d.NewPath] = true
+								res.ProhibitedFindings = append(res.ProhibitedFindings, oath.DiagnosticFinding{
+									ReasonCode: oath.ReasonEscapingSymlinkOrCollision,
+									Path:       d.NewPath,
+								})
+							}
+						}
+					} else {
+						dstZone := e.ClassifyZone(pol, resolved)
+						if dstZone == oath.ZoneAmbiguous || srcZone != dstZone {
+							zoneSet[oath.ZoneAmbiguous] = true
+							if !escapeSet[d.NewPath] {
+								escapeSet[d.NewPath] = true
+								res.ProhibitedFindings = append(res.ProhibitedFindings, oath.DiagnosticFinding{
+									ReasonCode: oath.ReasonEscapingSymlinkOrCollision,
+									Path:       d.NewPath,
+								})
+							}
+						}
+					}
 				}
 			}
 		}
@@ -530,13 +612,9 @@ func (e *Engine) ValidateEnrollment(req oath.EnrollmentRequest) (oath.Enrollment
 	// Path 2: Genuinely new area (root manifest absent on B is NOT proof alone).
 	if req.RootManifestAbsentOnB {
 		if req.HasPredecessorOrHistory || req.HasInheritedObligations {
-			if req.TechnicalImpossibility && strings.TrimSpace(req.ImpossibilityEvidence) != "" &&
-				req.MigrationMappedAndAuth && req.IndependentInventory != nil {
-				return oath.EnrollmentMigration, nil
-			}
 			if req.TechnicalImpossibility {
 				return "", oath.NewGateError(oath.StatusReviewRequired, oath.ReasonMigrationUnsupported,
-					fmt.Sprintf("profile %q has predecessor/inherited obligations requiring mapped and authorized migration", req.Profile), false, nil)
+					fmt.Sprintf("profile %q has predecessor/inherited obligations; incompatible migration is unsupported in Core and stays blocked", req.Profile), false, nil)
 			}
 			return "", oath.NewGateError(oath.StatusInconclusive, oath.ReasonBaselineUnavailable,
 				fmt.Sprintf("profile %q root manifest absent on B but predecessor/inherited obligations exist", req.Profile), false, nil)
@@ -545,28 +623,25 @@ func (e *Engine) ValidateEnrollment(req oath.EnrollmentRequest) (oath.Enrollment
 			return "", oath.NewGateError(oath.StatusInconclusive, oath.ReasonBaselineUnavailable,
 				fmt.Sprintf("profile %q requires evidenced technical impossibility to enroll without running on B", req.Profile), false, nil)
 		}
-		if req.IndependentInventory == nil {
+		if req.IndependentInventory == nil || len(req.IndependentInventory.Cases) == 0 {
 			return "", oath.NewGateError(oath.StatusInconclusive, oath.ReasonMissingIndependentObserver,
-				fmt.Sprintf("profile %q requires independent starting inventory for new area enrollment", req.Profile), false, nil)
+				fmt.Sprintf("profile %q requires non-empty independent starting inventory for new area enrollment", req.Profile), false, nil)
 		}
 		return oath.EnrollmentGenuinelyNewArea, nil
 	}
 
-	// Path 3: Incompatible migration.
+	// Path 3: Incompatible migration is explicitly unsupported in Core (Freeze-Review §3, P1-22).
 	if req.TechnicalImpossibility {
 		if strings.TrimSpace(req.ImpossibilityEvidence) == "" {
 			return "", oath.NewGateError(oath.StatusInconclusive, oath.ReasonMigrationUnsupported,
 				fmt.Sprintf("profile %q migration requires technical impossibility evidence", req.Profile), false, nil)
 		}
-		if !req.MigrationMappedAndAuth {
-			return "", oath.NewGateError(oath.StatusReviewRequired, oath.ReasonMigrationUnsupported,
-				fmt.Sprintf("profile %q incompatible migration requires mapped and authorized obligations", req.Profile), false, nil)
-		}
-		if req.IndependentInventory == nil {
+		if req.IndependentInventory == nil || len(req.IndependentInventory.Cases) == 0 {
 			return "", oath.NewGateError(oath.StatusInconclusive, oath.ReasonMigrationUnsupported,
-				fmt.Sprintf("profile %q incompatible migration requires independent inventory", req.Profile), false, nil)
+				fmt.Sprintf("profile %q incompatible migration requires non-empty independent inventory", req.Profile), false, nil)
 		}
-		return oath.EnrollmentMigration, nil
+		return "", oath.NewGateError(oath.StatusReviewRequired, oath.ReasonMigrationUnsupported,
+			fmt.Sprintf("profile %q incompatible migration is unsupported in Core and stays blocked until predecessor-to-successor obligation mapping is implemented", req.Profile), false, nil)
 	}
 
 	// Runner unavailable / baseline did not run on B without proven impossibility.
@@ -696,7 +771,13 @@ func (e *Engine) ReconcileInventory(in oath.InventoryReconcileInput) (*oath.Inve
 				c.PlatformRule = rule
 			}
 		}
-		combined, _ := combineAssurance(c.Commitment, hardFloors)
+		// Pass hardFloors as `a` so hard floors ALWAYS win on conflict (P0-10).
+		combined, combFindings := combineAssurance(hardFloors, c.Commitment)
+		for _, f := range combFindings {
+			f.CaseID = id
+			f.ReasonCode = oath.ReasonHardFloorViolation
+			res.DowngradeReasons = append(res.DowngradeReasons, f)
+		}
 		c.Commitment = combined
 		required[id] = c
 	}
@@ -724,7 +805,13 @@ func (e *Engine) ReconcileInventory(in oath.InventoryReconcileInput) (*oath.Inve
 			continue
 		}
 		obs := observedByID[id][0]
-		comm, _ := combineAssurance(defaultNewFloor, hardFloors)
+		// Pass hardFloors as `a` so hard floors ALWAYS win on conflict (P0-10).
+		comm, combFindings := combineAssurance(hardFloors, defaultNewFloor)
+		for _, f := range combFindings {
+			f.CaseID = id
+			f.ReasonCode = oath.ReasonHardFloorViolation
+			res.DowngradeReasons = append(res.DowngradeReasons, f)
+		}
 		var pr oath.PlatformRule
 		if preDeclared != nil {
 			if rule, ok := preDeclared[id]; ok {
@@ -755,13 +842,11 @@ func (e *Engine) ReconcileInventory(in oath.InventoryReconcileInput) (*oath.Inve
 	}
 	sort.Strings(mustPassIDs)
 
-	applicableCount := 0
 	for _, id := range mustPassIDs {
 		c := mustPass[id]
 		if in.TargetPlatform != "" && !c.PlatformRule.AppliesTo(in.TargetPlatform) {
 			continue
 		}
-		applicableCount++
 		obsList := observedByID[id]
 		if len(obsList) == 0 {
 			missingSet[id] = true
@@ -772,12 +857,23 @@ func (e *Engine) ReconcileInventory(in oath.InventoryReconcileInput) (*oath.Inve
 			continue
 		}
 		obs := obsList[0]
-		if in.TargetPlatform != "" && obs.Platform != "" && obs.Platform != in.TargetPlatform {
+		// Require exact platform match whenever TargetPlatform is specified (do NOT skip empty obs.Platform, P1-07).
+		if in.TargetPlatform != "" && obs.Platform != in.TargetPlatform {
 			missingSet[id] = true
 			continue
 		}
+		// Require matching purpose when the obligation specifies a purpose (P1-07).
+		if c.Purpose != "" && obs.Purpose != c.Purpose {
+			res.DowngradeReasons = append(res.DowngradeReasons, oath.DiagnosticFinding{
+				ReasonCode: oath.ReasonAssuranceDowngrade,
+				CaseID:     id,
+				Path:       "purpose",
+			})
+			incompleteSet[id] = true
+			continue
+		}
 		// Candidate-only self-reports cannot discharge independent oracle commitments.
-		if (in.ObservedByCandidate || !obs.Independent) && oracleIndependenceRank(c.Commitment.OracleIndependence) > 0 {
+		if (in.ObservedByCandidate || !obs.Independent) && c.Commitment.OracleIndependence != "" && c.Commitment.OracleIndependence != "candidate_self" {
 			res.DowngradeReasons = append(res.DowngradeReasons, oath.DiagnosticFinding{
 				ReasonCode: oath.ReasonMissingIndependentObserver,
 				CaseID:     id,
@@ -805,8 +901,8 @@ func (e *Engine) ReconcileInventory(in oath.InventoryReconcileInput) (*oath.Inve
 		}
 	}
 
-	// Zero-case suite guard when expected suite is non-empty.
-	if len(in.ObservedCases) == 0 && applicableCount > 0 {
+	// Zero-test suite NEVER passes reconciliation on candidate C (P0-06).
+	if len(in.ObservedCases) == 0 {
 		res.DowngradeReasons = append(res.DowngradeReasons, oath.DiagnosticFinding{
 			ReasonCode: oath.ReasonZeroTestSuite,
 		})
@@ -920,9 +1016,7 @@ func (e *Engine) CheckAssuranceDowngrade(committed, observed, hardFloor oath.Ass
 			findings = append(findings, oath.DiagnosticFinding{ReasonCode: reason, Path: "require_verified_tier2"})
 		}
 		if target.OracleIndependence != "" {
-			tr := oracleIndependenceRank(target.OracleIndependence)
-			or := oracleIndependenceRank(observed.OracleIndependence)
-			if or < 0 || or < tr {
+			if !oracleMeetsOrExceeds(observed.OracleIndependence, target.OracleIndependence) {
 				findings = append(findings, oath.DiagnosticFinding{ReasonCode: reason, Path: "oracle_independence"})
 			}
 		}
@@ -975,7 +1069,15 @@ func (e *Engine) CheckAssuranceDowngrade(committed, observed, hardFloor oath.Ass
 	return findings
 }
 
-func oracleIndependenceRank(s string) int {
+// isValidOracleIndependence reports whether s is a known oracle independence class.
+func isValidOracleIndependence(s string) bool {
+	return s == "proof_replay" || oracleTestChainRank(s) >= 0
+}
+
+// oracleTestChainRank orders only the test-oracle chain:
+// candidate_self < protected_pinned < protected_blackbox < held_out.
+// Formal proof replay ("proof_replay") is incomparable with test-only oracles (P1-21).
+func oracleTestChainRank(s string) int {
 	switch s {
 	case "candidate_self":
 		return 0
@@ -983,13 +1085,27 @@ func oracleIndependenceRank(s string) int {
 		return 1
 	case "protected_blackbox":
 		return 2
-	case "proof_replay":
-		return 3
 	case "held_out":
-		return 4
+		return 3
 	default:
 		return -1
 	}
+}
+
+// oracleMeetsOrExceeds enforces the strict partial order on oracle independence:
+// proof_replay is only satisfied by proof_replay, and held_out does not satisfy proof_replay
+// (nor does proof_replay satisfy protected_blackbox / held_out).
+func oracleMeetsOrExceeds(observed, target string) bool {
+	if !isValidOracleIndependence(observed) || !isValidOracleIndependence(target) {
+		return false
+	}
+	if observed == target {
+		return true
+	}
+	if target == "proof_replay" || observed == "proof_replay" {
+		return false
+	}
+	return oracleTestChainRank(observed) >= oracleTestChainRank(target)
 }
 
 func coverageModeRank(s string) int {
@@ -1048,10 +1164,18 @@ func combineAssurance(a, b oath.AssuranceDimensions) (oath.AssuranceDimensions, 
 	}
 	out.RequireVerifiedTier2 = a.RequireVerifiedTier2 || b.RequireVerifiedTier2
 
-	if b.OracleIndependence != "" {
-		if a.OracleIndependence == "" || oracleIndependenceRank(b.OracleIndependence) > oracleIndependenceRank(a.OracleIndependence) {
-			out.OracleIndependence = b.OracleIndependence
-		}
+	switch {
+	case a.OracleIndependence == "":
+		out.OracleIndependence = b.OracleIndependence
+	case b.OracleIndependence == "":
+		out.OracleIndependence = a.OracleIndependence
+	case oracleMeetsOrExceeds(a.OracleIndependence, b.OracleIndependence):
+		out.OracleIndependence = a.OracleIndependence
+	case oracleMeetsOrExceeds(b.OracleIndependence, a.OracleIndependence):
+		out.OracleIndependence = b.OracleIndependence
+	default:
+		// Incomparable oracle domains (e.g. proof_replay vs held_out): keep `a` (hard floor wins) and report conflict.
+		findings = append(findings, oath.DiagnosticFinding{ReasonCode: oath.ReasonAssuranceDowngrade, Path: "oracle_independence"})
 	}
 	if a.EvidenceKind != "" && b.EvidenceKind != "" && a.EvidenceKind != b.EvidenceKind {
 		findings = append(findings, oath.DiagnosticFinding{ReasonCode: oath.ReasonAssuranceDowngrade, Path: "evidence_kind"})
@@ -1134,18 +1258,49 @@ func combineInventoryCases(a, b oath.InventoryCase) (oath.InventoryCase, []oath.
 	}
 	if out.Purpose == "" {
 		out.Purpose = b.Purpose
+	} else if b.Purpose != "" && b.Purpose != out.Purpose {
+		findings = append(findings, oath.DiagnosticFinding{
+			ReasonCode: oath.ReasonPolicyViolation,
+			CaseID:     a.ID,
+			Path:       "purpose",
+		})
 	}
 	if out.Profile == "" {
 		out.Profile = b.Profile
+	} else if b.Profile != "" && b.Profile != out.Profile {
+		findings = append(findings, oath.DiagnosticFinding{
+			ReasonCode: oath.ReasonPolicyViolation,
+			CaseID:     a.ID,
+			Path:       "profile",
+		})
 	}
-	// Merge platform rules conservatively: union required platforms? No, preserve explicit rules
-	// and prefer whichever specifies rules if the other is empty.
-	if len(out.PlatformRule.RequiredPlatforms) == 0 && len(b.PlatformRule.RequiredPlatforms) > 0 {
-		out.PlatformRule.RequiredPlatforms = append([]string(nil), b.PlatformRule.RequiredPlatforms...)
+	// Union RequiredPlatforms and ExcludedPlatforms from both a and b; detect contradictions (P1-07).
+	reqSet := make(map[string]bool)
+	for _, p := range a.PlatformRule.RequiredPlatforms {
+		reqSet[p] = true
 	}
-	if len(out.PlatformRule.ExcludedPlatforms) == 0 && len(b.PlatformRule.ExcludedPlatforms) > 0 {
-		out.PlatformRule.ExcludedPlatforms = append([]string(nil), b.PlatformRule.ExcludedPlatforms...)
+	for _, p := range b.PlatformRule.RequiredPlatforms {
+		reqSet[p] = true
 	}
+	excSet := make(map[string]bool)
+	for _, p := range a.PlatformRule.ExcludedPlatforms {
+		excSet[p] = true
+	}
+	for _, p := range b.PlatformRule.ExcludedPlatforms {
+		excSet[p] = true
+	}
+	for p := range reqSet {
+		if excSet[p] {
+			findings = append(findings, oath.DiagnosticFinding{
+				ReasonCode: oath.ReasonPolicyViolation,
+				CaseID:     a.ID,
+				Path:       "platform_rule",
+			})
+			break
+		}
+	}
+	out.PlatformRule.RequiredPlatforms = sortedKeys(reqSet)
+	out.PlatformRule.ExcludedPlatforms = sortedKeys(excSet)
 	claimSet := make(map[string]bool)
 	for _, cid := range a.ClaimIDs {
 		claimSet[cid] = true

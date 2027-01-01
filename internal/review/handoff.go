@@ -40,6 +40,11 @@ func (r *Resolver) ResolveHandoff(
 		Snapshot: snap,
 	}
 
+	// Never skip expiry checks when now is zero (P1-12).
+	if now.IsZero() {
+		now = time.Now().UTC()
+	}
+
 	// Tracked vs detached candidate conflict halts admission immediately (R40, §2.4).
 	if candidateSpecDigest != "" && detachedSpecDigest != "" && candidateSpecDigest != detachedSpecDigest {
 		res.Status = oath.StatusPolicyViolation
@@ -49,6 +54,10 @@ func (r *Resolver) ResolveHandoff(
 		return res, nil
 	}
 
+	// Do NOT silently adopt an unauthenticated detached candidate spec when tracked
+	// candidateSpecDigest is empty; it is permitted only if backed by an authorized
+	// AssignmentApproved record referencing it (P1-23).
+	detachedOnly := candidateSpecDigest == "" && detachedSpecDigest != ""
 	actualSpec := candidateSpecDigest
 	if actualSpec == "" {
 		actualSpec = detachedSpecDigest
@@ -95,19 +104,53 @@ func (r *Resolver) ResolveHandoff(
 			res.ExpectedSpecDigest = parentSpecDigest
 			return res, nil
 		}
+		if detachedOnly {
+			res.Status = oath.StatusPolicyViolation
+			res.ReasonCode = oath.ReasonSpecUnapprovedEdit
+			res.ExpectedSpecDigest = parentSpecDigest
+			return res, nil
+		}
 		return resolveNoDelta(res, parentSpecDigest, actualSpec), nil
 	}
 
 	rec := snap.Assignments[0]
 
+	// Block cross-project / cross-branch assignment replay (P0-13).
+	if pol != nil {
+		if pol.ProjectID != "" && rec.Key.ProjectID != pol.ProjectID {
+			res.Status = oath.StatusPolicyViolation
+			res.ReasonCode = oath.ReasonAssignmentInvalid
+			res.ExpectedSpecDigest = parentSpecDigest
+			return res, nil
+		}
+		if pol.TargetRef != "" && rec.Key.TargetRef != pol.TargetRef {
+			res.Status = oath.StatusPolicyViolation
+			res.ReasonCode = oath.ReasonAssignmentInvalid
+			res.ExpectedSpecDigest = parentSpecDigest
+			return res, nil
+		}
+	}
+
 	switch rec.State {
 	case oath.AssignmentNone:
+		if detachedOnly {
+			res.Status = oath.StatusPolicyViolation
+			res.ReasonCode = oath.ReasonSpecUnapprovedEdit
+			res.ExpectedSpecDigest = parentSpecDigest
+			return res, nil
+		}
 		return resolveNoDelta(res, parentSpecDigest, actualSpec), nil
 
 	case oath.AssignmentReturnedToParent:
-		if rec.AuthorizationProof == "" || rec.ActorRole == "agent" {
+		if rec.AuthorizationProof == "" || !isAllowedHumanRole(rec.ActorRole) {
 			res.Status = oath.StatusFailed
 			res.ReasonCode = oath.ReasonAssignmentInvalid
+			res.ExpectedSpecDigest = parentSpecDigest
+			return res, nil
+		}
+		if detachedOnly {
+			res.Status = oath.StatusPolicyViolation
+			res.ReasonCode = oath.ReasonSpecUnapprovedEdit
 			res.ExpectedSpecDigest = parentSpecDigest
 			return res, nil
 		}
@@ -115,6 +158,23 @@ func (r *Resolver) ResolveHandoff(
 		return resolveNoDelta(res, parentSpecDigest, actualSpec), nil
 
 	case oath.AssignmentPending:
+		// Parent spec drift on pending assignment surfaces stale (P1-23).
+		if rec.ParentSpecDigest != parentSpecDigest {
+			res.Status = oath.StatusStale
+			res.ReasonCode = oath.ReasonSpecAdvanced
+			res.ExpectedSpecDigest = rec.EffectiveSpecDigest
+			if res.ExpectedSpecDigest == "" {
+				res.ExpectedSpecDigest = rec.ProposalDigest
+			}
+			res.NeedsSpecChange = true
+			return res, nil
+		}
+		if detachedOnly {
+			res.Status = oath.StatusPolicyViolation
+			res.ReasonCode = oath.ReasonSpecUnapprovedEdit
+			res.ExpectedSpecDigest = parentSpecDigest
+			return res, nil
+		}
 		expected := rec.EffectiveSpecDigest
 		if expected == "" {
 			expected = rec.ProposalDigest
@@ -147,19 +207,19 @@ func (r *Resolver) ResolveHandoff(
 			res.ExpectedSpecDigest = parentSpecDigest
 			return res, nil
 		}
-		if rec.ExpiresAt != nil && !now.IsZero() && !now.Before(*rec.ExpiresAt) {
+		if rec.ExpiresAt != nil && !now.Before(*rec.ExpiresAt) {
 			res.Status = oath.StatusFailed
 			res.ReasonCode = oath.ReasonWaiverExpired
 			res.ExpectedSpecDigest = rec.EffectiveSpecDigest
 			return res, nil
 		}
-		if rec.ActorRole == "agent" || rec.AuthorizationProof == "" {
+		if !isAllowedHumanRole(rec.ActorRole) || rec.AuthorizationProof == "" {
 			res.Status = oath.StatusFailed
 			res.ReasonCode = oath.ReasonAssignmentInvalid
 			res.ExpectedSpecDigest = rec.EffectiveSpecDigest
 			return res, nil
 		}
-		if rec.EffectiveSpecDigest == "" {
+		if rec.EffectiveSpecDigest == "" || rec.ProposalDigest == "" || rec.CanonicalDeltaDigest == "" || rec.RenderedRevisionHash == "" {
 			res.Status = oath.StatusInconclusive
 			res.ReasonCode = oath.ReasonAssignmentInvalid
 			res.ExpectedSpecDigest = parentSpecDigest
@@ -173,8 +233,15 @@ func (r *Resolver) ResolveHandoff(
 			res.NeedsSpecChange = true
 			return res, nil
 		}
-		// Candidate must match the exact approved effective spec (R37).
+		// Candidate (or authorized detached candidate) must match the exact approved effective spec (R37).
 		if actualSpec != rec.EffectiveSpecDigest {
+			if detachedOnly {
+				res.Status = oath.StatusPolicyViolation
+				res.ReasonCode = oath.ReasonSpecUnapprovedEdit
+				res.ExpectedSpecDigest = rec.EffectiveSpecDigest
+				res.NeedsSpecChange = true
+				return res, nil
+			}
 			res.Status = oath.StatusFailed
 			res.ReasonCode = oath.ReasonSpecMismatch
 			res.ExpectedSpecDigest = rec.EffectiveSpecDigest

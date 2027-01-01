@@ -48,7 +48,7 @@ func baseImplOutcomeMap() map[string]any {
 		"implementation": map[string]any{
 			"producing_commit":        strings.Repeat("a", 40),
 			"candidate_tree":          strings.Repeat("b", 40),
-			"source_manifest":         map[string]any{"schema_version": oath.SchemaVersionSourceManifest, "tree_oid": strings.Repeat("b", 40), "entries": []any{}},
+			"source_manifest":         map[string]any{"schema_version": oath.SchemaVersionSourceManifest, "tree_oid": strings.Repeat("b", 40), "entries": []any{}, "digest": strings.Repeat("1", 64)},
 			"tested_object_digest":    strings.Repeat("c", 64),
 			"effective_config_digest": strings.Repeat("d", 64),
 			"expected_scope":          []string{"TestA"},
@@ -166,6 +166,8 @@ func TestValidateAdmissionReceiptAndGateEvaluation(t *testing.T) {
 		ExpectedSpecDigest:   specDigest,
 		ActualSpecDigest:     specDigest,
 		TrustEpoch:           1,
+		RequiredProfiles:     []string{"go-default"},
+		RequiredVerifiers:    []string{"gotest"},
 		ExpectedInventory:    inv,
 		ObservedCases:        []oath.ObservedCase{{ID: "TestA", Status: oath.CasePass, TerminalCount: 1}},
 		NextInventory:        inv,

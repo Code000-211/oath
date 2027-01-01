@@ -538,3 +538,181 @@ func TestExpectedPackageMissingDetected(t *testing.T) {
 		t.Fatalf("expected omitted package example.com/b in EarlyExitPkgs, got %v", res.EarlyExitPkgs)
 	}
 }
+
+func TestPackageLevelSkipFlagged(t *testing.T) {
+	stream := strings.Join([]string{
+		`{"Action":"start","Package":"example.com/ran"}`,
+		`{"Action":"run","Package":"example.com/ran","Test":"TestOK"}`,
+		`{"Action":"pass","Package":"example.com/ran","Test":"TestOK","Elapsed":0.01}`,
+		`{"Action":"pass","Package":"example.com/ran","Elapsed":0.01}`,
+		`{"Action":"start","Package":"example.com/skipped"}`,
+		`{"Action":"skip","Package":"example.com/skipped","Elapsed":0.0}`,
+	}, "\n") + "\n"
+
+	res, err := NewAdapter().ParseStream(strings.NewReader(stream), oath.GoTestParseOptions{
+		Platform:            "linux/amd64",
+		IndependentObserver: true,
+	})
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if !containsStr(res.EarlyExitPkgs, "example.com/skipped") {
+		t.Fatalf("expected skipped package in EarlyExitPkgs, got %v", res.EarlyExitPkgs)
+	}
+	obs, ok := findCase(res.ObservedCases, "example.com/skipped")
+	if !ok || obs.Status != oath.CaseSkip {
+		t.Fatalf("expected package-level CaseSkip observation for example.com/skipped, got %+v", res.ObservedCases)
+	}
+
+	// Explicitly platform-exempt skipped package must NOT be flagged.
+	resExempt, err := NewAdapter().ParseStream(strings.NewReader(stream), oath.GoTestParseOptions{
+		Platform:            "linux/amd64",
+		IndependentObserver: true,
+		PreDeclaredPlatforms: map[string]oath.PlatformRule{
+			"example.com/skipped": {RequiredPlatforms: []string{"windows/amd64"}},
+		},
+	})
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if containsStr(resExempt.EarlyExitPkgs, "example.com/skipped") {
+		t.Fatalf("platform-exempt skipped package must not be in EarlyExitPkgs, got %v", resExempt.EarlyExitPkgs)
+	}
+	if _, ok := findCase(resExempt.ObservedCases, "example.com/skipped"); ok {
+		t.Fatalf("platform-exempt skipped package must not emit CaseSkip, got %+v", resExempt.ObservedCases)
+	}
+}
+
+func TestTestMainPrintingPassLineBypassDefeated(t *testing.T) {
+	// Fake PASS\n printed by TestMain + os.Exit(0) without m.Run() or no-tests warning.
+	fakeStream := strings.Join([]string{
+		`{"Action":"start","Package":"example.com/fake"}`,
+		`{"Action":"output","Package":"example.com/fake","Output":"PASS\n"}`,
+		`{"Action":"pass","Package":"example.com/fake","Elapsed":0.0}`,
+	}, "\n") + "\n"
+
+	res, err := NewAdapter().ParseStream(strings.NewReader(fakeStream), oath.GoTestParseOptions{
+		Platform:            "linux/amd64",
+		IndependentObserver: true,
+	})
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if !containsStr(res.EarlyExitPkgs, "example.com/fake") {
+		t.Fatalf("bare PASS\\n with 0 tests must be flagged in EarlyExitPkgs, got %v", res.EarlyExitPkgs)
+	}
+	if !res.ZeroCaseSuite {
+		t.Fatalf("expected ZeroCaseSuite=true")
+	}
+
+	// Genuine Go "testing: warning: no tests to run" is NOT flagged as early exit.
+	realNoTests := strings.Join([]string{
+		`{"Action":"start","Package":"example.com/empty"}`,
+		`{"Action":"output","Package":"example.com/empty","Output":"testing: warning: no tests to run\n"}`,
+		`{"Action":"output","Package":"example.com/empty","Output":"PASS\n"}`,
+		`{"Action":"pass","Package":"example.com/empty","Elapsed":0.0}`,
+	}, "\n") + "\n"
+
+	resNoTests, err := NewAdapter().ParseStream(strings.NewReader(realNoTests), oath.GoTestParseOptions{
+		Platform:            "linux/amd64",
+		IndependentObserver: true,
+	})
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if containsStr(resNoTests.EarlyExitPkgs, "example.com/empty") {
+		t.Fatalf("genuine no-tests warning must not be flagged in EarlyExitPkgs, got %v", resNoTests.EarlyExitPkgs)
+	}
+}
+
+func TestBuildOutputWarningWithPassNotBuildFail(t *testing.T) {
+	warnStream := strings.Join([]string{
+		`{"Action":"build-output","ImportPath":"example.com/warn","Output":"# example.com/warn\nwarning: unused\n"}`,
+		`{"Action":"start","Package":"example.com/warn"}`,
+		`{"Action":"run","Package":"example.com/warn","Test":"TestOK"}`,
+		`{"Action":"pass","Package":"example.com/warn","Test":"TestOK","Elapsed":0.01}`,
+		`{"Action":"pass","Package":"example.com/warn","Elapsed":0.01}`,
+	}, "\n") + "\n"
+
+	res, err := NewAdapter().ParseStream(strings.NewReader(warnStream), oath.GoTestParseOptions{
+		Platform:            "linux/amd64",
+		IndependentObserver: true,
+	})
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if len(res.BuildFailedPkgs) != 0 {
+		t.Fatalf("non-fatal build-output must not mark BuildFailedPkgs, got %v", res.BuildFailedPkgs)
+	}
+	if _, ok := findCase(res.ObservedCases, "example.com/warn"); ok {
+		t.Fatalf("non-fatal build-output must not emit CaseBuildFail, got %+v", res.ObservedCases)
+	}
+	if tc, ok := findCase(res.ObservedCases, "example.com/warn/TestOK"); !ok || tc.Status != oath.CasePass {
+		t.Fatalf("expected TestOK to pass, got %+v", res.ObservedCases)
+	}
+
+	// Genuine build-fail or FailedBuild MUST still be flagged.
+	failStream := strings.Join([]string{
+		`{"Action":"build-output","ImportPath":"example.com/bad","Output":"syntax error\n"}`,
+		`{"Action":"build-fail","ImportPath":"example.com/bad"}`,
+		`{"Action":"fail","Package":"example.com/dep","FailedBuild":"example.com/bad","Elapsed":0.0}`,
+	}, "\n") + "\n"
+	resFail, err := NewAdapter().ParseStream(strings.NewReader(failStream), oath.GoTestParseOptions{
+		Platform:            "linux/amd64",
+		IndependentObserver: true,
+	})
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if !containsStr(resFail.BuildFailedPkgs, "example.com/bad") || !containsStr(resFail.BuildFailedPkgs, "example.com/dep") {
+		t.Fatalf("expected both bad and dep in BuildFailedPkgs, got %v", resFail.BuildFailedPkgs)
+	}
+}
+
+func TestSiblingSubtestWithSlashPreserved(t *testing.T) {
+	// TestFoo/a finishes BEFORE TestFoo/a/b runs -> sibling leaves, NOT parent/child!
+	// TestBar/a stays active while TestBar/a/b runs -> true parent/child!
+	stream := strings.Join([]string{
+		`{"Action":"start","Package":"example.com/p"}`,
+		`{"Action":"run","Package":"example.com/p","Test":"TestFoo"}`,
+		`{"Action":"run","Package":"example.com/p","Test":"TestFoo/a"}`,
+		`{"Action":"pass","Package":"example.com/p","Test":"TestFoo/a","Elapsed":0.01}`,
+		`{"Action":"run","Package":"example.com/p","Test":"TestFoo/a/b"}`,
+		`{"Action":"pass","Package":"example.com/p","Test":"TestFoo/a/b","Elapsed":0.01}`,
+		`{"Action":"pass","Package":"example.com/p","Test":"TestFoo","Elapsed":0.02}`,
+		`{"Action":"run","Package":"example.com/p","Test":"TestBar"}`,
+		`{"Action":"run","Package":"example.com/p","Test":"TestBar/a"}`,
+		`{"Action":"run","Package":"example.com/p","Test":"TestBar/a/b"}`,
+		`{"Action":"pass","Package":"example.com/p","Test":"TestBar/a/b","Elapsed":0.01}`,
+		`{"Action":"pass","Package":"example.com/p","Test":"TestBar/a","Elapsed":0.01}`,
+		`{"Action":"pass","Package":"example.com/p","Test":"TestBar","Elapsed":0.02}`,
+		`{"Action":"pass","Package":"example.com/p","Elapsed":0.04}`,
+	}, "\n") + "\n"
+
+	res, err := NewAdapter().ParseStream(strings.NewReader(stream), oath.GoTestParseOptions{
+		Platform:            "linux/amd64",
+		IndependentObserver: true,
+	})
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+
+	// Sibling leaves TestFoo/a AND TestFoo/a/b must both be preserved.
+	if a, ok := findCase(res.ObservedCases, "example.com/p/TestFoo/a"); !ok || a.Status != oath.CasePass {
+		t.Fatalf("expected sibling leaf TestFoo/a preserved, got %+v", res.ObservedCases)
+	}
+	if ab, ok := findCase(res.ObservedCases, "example.com/p/TestFoo/a/b"); !ok || ab.Status != oath.CasePass {
+		t.Fatalf("expected sibling leaf TestFoo/a/b preserved, got %+v", res.ObservedCases)
+	}
+	if _, ok := findCase(res.ObservedCases, "example.com/p/TestFoo"); ok {
+		t.Fatalf("passing parent TestFoo should be omitted, got %+v", res.ObservedCases)
+	}
+
+	// Nested parent TestBar/a must be omitted while child TestBar/a/b is preserved.
+	if _, ok := findCase(res.ObservedCases, "example.com/p/TestBar/a"); ok {
+		t.Fatalf("passing parent TestBar/a should be omitted, got %+v", res.ObservedCases)
+	}
+	if ab, ok := findCase(res.ObservedCases, "example.com/p/TestBar/a/b"); !ok || ab.Status != oath.CasePass {
+		t.Fatalf("expected nested leaf TestBar/a/b preserved, got %+v", res.ObservedCases)
+	}
+}

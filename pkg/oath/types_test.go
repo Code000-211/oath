@@ -114,3 +114,39 @@ func TestPlatformRule(t *testing.T) {
 		t.Fatal("expected unlisted linux/arm64 inapplicable")
 	}
 }
+
+func TestAssuranceDimensionsNilVsEmptyRoundtripP009(t *testing.T) {
+	// P0-09: empty []string{} ("zero axioms/assumptions allowed") MUST survive JSON
+	// roundtrip as non-nil empty slice, distinct from nil ("unconstrained").
+	zeroAllowed := AssuranceDimensions{
+		AllowedAssumptions: []string{},
+		AllowedAxioms:      []string{},
+	}
+	raw, err := json.Marshal(zeroAllowed)
+	if err != nil {
+		t.Fatalf("marshal: %v", err)
+	}
+	var decoded AssuranceDimensions
+	if err := json.Unmarshal(raw, &decoded); err != nil {
+		t.Fatalf("unmarshal: %v", err)
+	}
+	if decoded.AllowedAssumptions == nil || len(decoded.AllowedAssumptions) != 0 {
+		t.Fatalf("AllowedAssumptions lost empty-slice semantics: %#v", decoded.AllowedAssumptions)
+	}
+	if decoded.AllowedAxioms == nil || len(decoded.AllowedAxioms) != 0 {
+		t.Fatalf("AllowedAxioms lost empty-slice semantics: %#v", decoded.AllowedAxioms)
+	}
+
+	unconstrained := AssuranceDimensions{}
+	rawNil, err := json.Marshal(unconstrained)
+	if err != nil {
+		t.Fatalf("marshal nil: %v", err)
+	}
+	var decodedNil AssuranceDimensions
+	if err := json.Unmarshal(rawNil, &decodedNil); err != nil {
+		t.Fatalf("unmarshal nil: %v", err)
+	}
+	if decodedNil.AllowedAssumptions != nil || decodedNil.AllowedAxioms != nil {
+		t.Fatalf("expected nil unconstrained slices, got assumptions=%#v axioms=%#v", decodedNil.AllowedAssumptions, decodedNil.AllowedAxioms)
+	}
+}

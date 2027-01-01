@@ -15,6 +15,7 @@ import (
 	"github.com/Code000-211/oath/internal/gate"
 	"github.com/Code000-211/oath/internal/gitplumb"
 	"github.com/Code000-211/oath/internal/policy"
+	"github.com/Code000-211/oath/internal/publish"
 	"github.com/Code000-211/oath/internal/receipt"
 	"github.com/Code000-211/oath/internal/review"
 	"github.com/Code000-211/oath/internal/runner"
@@ -36,8 +37,12 @@ func cmdGate(args []string, stdout, stderr io.Writer) int {
 	inventoryPath := fs.String("inventory", "", "accepted inventory JSON path")
 	assignmentsPath := fs.String("assignments", "", "review store or AssignmentSnapshot JSON path")
 	outcomesDir := fs.String("outcomes-dir", "", "directory of DSSE-signed VerifierOutcome JSON envelopes")
-	signersPath := fs.String("allowed-signers", "", "OpenSSH allowed_signers path (defaults to .oath/allowed_signers on B)")
+	signersPath := fs.String("allowed-signers", "", "OpenSSH allowed_signers path (bootstrap B1 only; rejected in B2)")
 	waiversDir := fs.String("waivers-dir", "", "directory of detached DSSE-signed Waiver JSON envelopes")
+	oraclesPath := fs.String("oracles", "", "qualified OracleControl JSON array path (defaults to .oath/oracles.json on B)")
+	bindingStorePath := fs.String("binding-store", "", "durable BindingStore JSON path for consumed-waiver replay prevention")
+	consumeWaivers := fs.Bool("consume-waivers", false, "mark accepted waivers consumed in --binding-store on eligible outcome")
+	expectedObsDigest := fs.String("expected-observable-digest", "", "optional expected observable_inputs_digest for implementation outcomes")
 	gotestJSONPath := fs.String("gotest-json", "", "raw go test -json stream path (B1 observation advisory only)")
 	runTests := fs.Bool("run-tests", false, "run go test -json -count=1 locally (B1 observation advisory only)")
 	noCache := fs.Bool("no-cache", false, "bypass result caches and force -count=1")
@@ -146,12 +151,13 @@ func cmdGate(args []string, stdout, stderr io.Writer) int {
 		targetRef = pol.TargetRef
 	}
 
-	// Build canonical source manifest for C and diff B -> C.
+	// Build canonical source manifest for C and diff B -> C (preserve GateError status/reason, P1-17).
 	candManifest, err := gp.BuildSourceManifest(ctx, candOID, pol.AllowSubmodules, pol.AllowLFS)
 	if err != nil {
+		st, rc, retry := gateErrDetails(err, oath.StatusInconclusive, oath.ReasonInfraFault)
 		return emitGateEarly(
 			*jsonOut, *quiet, stdout, stderr,
-			mode, oath.StatusInconclusive, oath.ReasonInfraFault, true,
+			mode, st, rc, retry,
 			pol.ProjectID, targetRef, baseOID, candOID, "", pol.Digest,
 			*outEval, nil,
 			fmt.Sprintf("build candidate source manifest: %v", err),
@@ -159,9 +165,10 @@ func cmdGate(args []string, stdout, stderr io.Writer) int {
 	}
 	baseManifest, err := gp.BuildSourceManifest(ctx, baseOID, pol.AllowSubmodules, pol.AllowLFS)
 	if err != nil {
+		st, rc, retry := gateErrDetails(err, oath.StatusInconclusive, oath.ReasonInfraFault)
 		return emitGateEarly(
 			*jsonOut, *quiet, stdout, stderr,
-			mode, oath.StatusInconclusive, oath.ReasonInfraFault, true,
+			mode, st, rc, retry,
 			pol.ProjectID, targetRef, baseOID, candOID, candManifest.TreeOID, pol.Digest,
 			*outEval, nil,
 			fmt.Sprintf("build base source manifest: %v", err),
@@ -178,11 +185,26 @@ func cmdGate(args []string, stdout, stderr io.Writer) int {
 		)
 	}
 
-	// Compute proposed policy digest from C if present, otherwise active policy digest.
+	// Parse candidate policy if .oath/policy.json changed on C (P0-12 hard floor protection).
 	proposedPolicyDigest := pol.Digest
+	var proposedPolicy *oath.Policy
 	if candPolRaw, candPolErr := gp.ReadBlobAt(ctx, candOID, policyRelPath); candPolErr == nil {
-		if candPol, parseErr := polEngine.ParsePolicy(candPolRaw); parseErr == nil && candPol.Digest != "" {
+		candPol, parseErr := polEngine.ParsePolicy(candPolRaw)
+		if parseErr != nil {
+			st, rc, retry := gateErrDetails(parseErr, oath.StatusPolicyViolation, oath.ReasonInvalidSignatureOrSchema)
+			return emitGateEarly(
+				*jsonOut, *quiet, stdout, stderr,
+				mode, st, rc, retry,
+				pol.ProjectID, targetRef, baseOID, candOID, candManifest.TreeOID, pol.Digest,
+				*outEval, nil,
+				fmt.Sprintf("parse candidate .oath/policy.json: %v", parseErr),
+			)
+		}
+		if candPol.Digest != "" {
 			proposedPolicyDigest = candPol.Digest
+		}
+		if candPol.Digest != pol.Digest {
+			proposedPolicy = candPol
 		}
 	}
 
@@ -195,8 +217,8 @@ func cmdGate(args []string, stdout, stderr io.Writer) int {
 	}
 	view.ViewDigest = computeViewDigest(view)
 
-	// Load allowed_signers strictly from protected B or explicit --allowed-signers.
-	allowedSigners, err := loadAllowedSigners(ctx, gp, baseOID, *signersPath)
+	// Load allowed_signers AND .oath/revocations strictly from protected B (P0-01).
+	allowedSigners, err := loadAllowedSigners(ctx, gp, baseOID, *signersPath, mode)
 	if err != nil {
 		st, rc, retry := gateErrDetails(err, oath.StatusPolicyViolation, oath.ReasonInvalidSignatureOrSchema)
 		return emitGateEarly(
@@ -206,6 +228,37 @@ func cmdGate(args []string, stdout, stderr io.Writer) int {
 			*outEval, nil,
 			fmt.Sprintf("load allowed_signers: %v", err),
 		)
+	}
+	reqSigners := configuredRequiredSigners(allowedSigners)
+
+	// Load qualified OracleControl records from .oath/oracles.json on B or --oracles (P0-15).
+	oracleControls, err := loadOracles(ctx, gp, receiptSvc, baseOID, *oraclesPath, mode)
+	if err != nil {
+		st, rc, retry := gateErrDetails(err, oath.StatusPolicyViolation, oath.ReasonOracleNotQualified)
+		return emitGateEarly(
+			*jsonOut, *quiet, stdout, stderr,
+			mode, st, rc, retry,
+			pol.ProjectID, targetRef, baseOID, candOID, candManifest.TreeOID, pol.Digest,
+			*outEval, nil,
+			fmt.Sprintf("load oracles: %v", err),
+		)
+	}
+
+	// Open optional durable BindingStore for consumed one-use waiver replay prevention (P0-12).
+	var bindingStore *publish.BindingStore
+	var consumedWaiverIDs map[string]bool
+	if *bindingStorePath != "" {
+		bindingStore, err = publish.NewBindingStore(*bindingStorePath)
+		if err != nil {
+			return emitGateEarly(
+				*jsonOut, *quiet, stdout, stderr,
+				mode, oath.StatusInconclusive, oath.ReasonInfraFault, true,
+				pol.ProjectID, targetRef, baseOID, candOID, candManifest.TreeOID, pol.Digest,
+				*outEval, nil,
+				fmt.Sprintf("open --binding-store %q: %v", *bindingStorePath, err),
+			)
+		}
+		consumedWaiverIDs = bindingStore.ConsumedWaivers()
 	}
 
 	// Load accepted inventory strictly via duplicate-key-rejecting decoder.
@@ -304,7 +357,7 @@ func cmdGate(args []string, stdout, stderr io.Writer) int {
 					fmt.Sprintf("outcome envelope %q has unexpected predicateType %q", fp, stmt.PredicateType),
 				)
 			}
-			vo, err := receiptSvc.ValidateVerifierOutcome(stmt.Predicate, pol.Salt, "")
+			vo, err := receiptSvc.ValidateVerifierOutcome(stmt.Predicate, pol.Salt, *expectedObsDigest)
 			if err != nil {
 				st, rc, retry := gateErrDetails(err, oath.StatusPolicyViolation, oath.ReasonInvalidSignatureOrSchema)
 				return emitGateEarly(
@@ -313,6 +366,29 @@ func cmdGate(args []string, stdout, stderr io.Writer) int {
 					pol.ProjectID, targetRef, baseOID, candOID, candManifest.TreeOID, pol.Digest,
 					*outEval, nil,
 					fmt.Sprintf("validate verifier outcome %q: %v", fp, err),
+				)
+			}
+			// P0-04: Bind in-toto statement subject digest to exact manifest digest.
+			wantSubject := vo.ManifestDigest
+			if vo.SubjectKind == oath.SubjectKindImplementation {
+				wantSubject = candManifest.Digest
+				if vo.ManifestDigest != candManifest.Digest {
+					return emitGateEarly(
+						*jsonOut, *quiet, stdout, stderr,
+						mode, oath.StatusPolicyViolation, oath.ReasonObservableInputsMismatch, false,
+						pol.ProjectID, targetRef, baseOID, candOID, candManifest.TreeOID, pol.Digest,
+						*outEval, nil,
+						fmt.Sprintf("outcome %q manifest_digest does not match candidate manifest", fp),
+					)
+				}
+			}
+			if !statementHasSubjectSHA256(stmt, wantSubject) {
+				return emitGateEarly(
+					*jsonOut, *quiet, stdout, stderr,
+					mode, oath.StatusPolicyViolation, oath.ReasonObservableInputsMismatch, false,
+					pol.ProjectID, targetRef, baseOID, candOID, candManifest.TreeOID, pol.Digest,
+					*outEval, nil,
+					fmt.Sprintf("outcome envelope %q subject does not bind manifest sha256 %s", fp, wantSubject),
 				)
 			}
 			outcomes = append(outcomes, vo)
@@ -385,10 +461,14 @@ func cmdGate(args []string, stdout, stderr io.Writer) int {
 				verdict = oath.VerdictFail
 			}
 			for _, oc := range parseRes.ObservedCases {
-				if oc.Status != oath.CasePass {
-					verdict = oath.VerdictFail
-					break
+				if oc.Status == oath.CasePass {
+					continue
 				}
+				if oc.Status == oath.CaseSkip && gotest.IsCasePlatformExempt(oc.ID, spec.Platform, pol.PreDeclaredPlatformMap) {
+					continue
+				}
+				verdict = oath.VerdictFail
+				break
 			}
 			runRes = &oath.RunResult{
 				RunID:          spec.RunID,
@@ -397,6 +477,30 @@ func cmdGate(args []string, stdout, stderr io.Writer) int {
 				DomainVerdict:  verdict,
 			}
 		} else {
+			// P1-02: Materialize candidate commit C into an isolated checkout rather than
+			// running go test against the ambient working tree.
+			isoDir, tmpErr := os.MkdirTemp("", "oath-gate-run-*")
+			if tmpErr != nil {
+				return emitGateEarly(
+					*jsonOut, *quiet, stdout, stderr,
+					mode, oath.StatusInconclusive, oath.ReasonInfraFault, true,
+					pol.ProjectID, targetRef, baseOID, candOID, candManifest.TreeOID, pol.Digest,
+					*outEval, nil,
+					fmt.Sprintf("create isolated checkout dir: %v", tmpErr),
+				)
+			}
+			defer os.RemoveAll(isoDir)
+			if matErr := gp.MaterializeIsolatedCheckout(ctx, candOID, isoDir); matErr != nil {
+				st, rc, retry := gateErrDetails(matErr, oath.StatusInconclusive, oath.ReasonInfraFault)
+				return emitGateEarly(
+					*jsonOut, *quiet, stdout, stderr,
+					mode, st, rc, retry,
+					pol.ProjectID, targetRef, baseOID, candOID, candManifest.TreeOID, pol.Digest,
+					*outEval, nil,
+					fmt.Sprintf("materialize candidate %s: %v", candOID, matErr),
+				)
+			}
+			spec.WorkDir = isoDir
 			runRes, runErr = sup.RunGoTest(ctx, spec, []string{"./..."})
 			if runErr != nil && runRes == nil {
 				return emitGateEarly(
@@ -455,8 +559,9 @@ func cmdGate(args []string, stdout, stderr io.Writer) int {
 		}
 	}
 
-	// Load and cryptographically verify detached DSSE Waiver envelopes from --waivers-dir.
+	// Load and cryptographically verify detached DSSE Waiver envelopes from --waivers-dir (P0-12).
 	var waivers []*oath.Waiver
+	verifiedWaiverSigners := make(map[string][]oath.SignerIdentity)
 	if *waiversDir != "" {
 		files, err := listJSONFilesSorted(*waiversDir)
 		if err != nil {
@@ -468,6 +573,11 @@ func cmdGate(args []string, stdout, stderr io.Writer) int {
 				fmt.Sprintf("list --waivers-dir %q: %v", *waiversDir, err),
 			)
 		}
+		minQuorum := int(pol.RequiredReviewQuorum)
+		if minQuorum < 1 {
+			minQuorum = 1
+		}
+		waiverRoles := []string{"maintainer", "publisher", "owner", "security"}
 		for _, fp := range files {
 			env, err := loadDSSEEnvelopeFile(fp)
 			if err != nil {
@@ -480,7 +590,7 @@ func cmdGate(args []string, stdout, stderr io.Writer) int {
 					fmt.Sprintf("invalid waiver envelope %q: %v", fp, err),
 				)
 			}
-			stmt, _, err := receiptSvc.VerifyEnvelope(env, oath.SSHSIGNamespaceWaiver, allowedSigners, []string{"maintainer", "publisher"})
+			stmt, signers, err := receipt.VerifyEnvelopeQuorum(env, oath.SSHSIGNamespaceWaiver, allowedSigners, waiverRoles, minQuorum, now)
 			if err != nil {
 				st, rc, retry := gateErrDetails(err, oath.StatusPolicyViolation, oath.ReasonWaiverInvalid)
 				return emitGateEarly(
@@ -500,6 +610,16 @@ func cmdGate(args []string, stdout, stderr io.Writer) int {
 					fmt.Sprintf("waiver envelope %q has unexpected predicateType %q", fp, stmt.PredicateType),
 				)
 			}
+			predSum := sha256.Sum256(stmt.Predicate)
+			if !statementHasSubjectSHA256(stmt, hex.EncodeToString(predSum[:])) {
+				return emitGateEarly(
+					*jsonOut, *quiet, stdout, stderr,
+					mode, oath.StatusPolicyViolation, oath.ReasonWaiverInvalid, false,
+					pol.ProjectID, targetRef, baseOID, candOID, candManifest.TreeOID, pol.Digest,
+					*outEval, nil,
+					fmt.Sprintf("waiver envelope %q subject does not bind waiver payload digest", fp),
+				)
+			}
 			var w oath.Waiver
 			if err := receiptSvc.DecodeStrictJSON(stmt.Predicate, &w); err != nil {
 				st, rc, retry := gateErrDetails(err, oath.StatusPolicyViolation, oath.ReasonWaiverInvalid)
@@ -512,44 +632,59 @@ func cmdGate(args []string, stdout, stderr io.Writer) int {
 				)
 			}
 			waivers = append(waivers, &w)
+			verifiedWaiverSigners[w.WaiverID] = signers
 		}
 	}
 
-	// Determine live head for staleness check.
+	// Determine live head for staleness check (P1-17): always compare refOID != baseOID,
+	// never suppressing head_advanced when refOID == candOID, and fail closed in B2.
 	liveHead := *liveHeadFlag
 	if liveHead == "" {
-		if refOID, refErr := gp.RevParse(ctx, targetRef); refErr == nil {
-			// If --ref was explicitly passed, report it unless it already points at candOID
-			// without an explicit --live-head override (so linear commits on main in local
-			// tests don't trigger false staleness, while advancing main to B2 triggers stale).
-			if refOID != candOID {
-				liveHead = refOID
+		refOID, refErr := gp.RevParse(ctx, targetRef)
+		if refErr != nil {
+			if mode == oath.ModeEnforced {
+				return emitGateEarly(
+					*jsonOut, *quiet, stdout, stderr,
+					mode, oath.StatusInconclusive, oath.ReasonBaselineUnavailable, true,
+					pol.ProjectID, targetRef, baseOID, candOID, candManifest.TreeOID, pol.Digest,
+					*outEval, nil,
+					fmt.Sprintf("resolve live target ref %q: %v", targetRef, refErr),
+				)
 			}
+		} else if refOID != baseOID {
+			liveHead = refOID
 		}
 	}
 
 	ev := gate.NewEvaluator(polEngine, receiptSvc, resolver)
 	out := ev.Evaluate(oath.GateInput{
-		Mode:                mode,
-		Scope:               "gate",
-		ProjectID:           pol.ProjectID,
-		TargetRef:           targetRef,
-		BaseCommit:          baseOID,
-		CandidateCommit:     candOID,
-		View:                view,
-		Policy:              pol,
-		ParentSpecDigest:    parentSpecDigest,
-		CandidateSpecDigest: candSpecDigest,
-		Diff:                diffEntries,
-		SourceManifest:      candManifest,
-		AcceptedInventory:   acceptedInv,
-		AssignmentSnapshot:  snap,
-		VerifierOutcomes:    outcomes,
-		VerifiedSigners:     verifiedSigners,
-		Waivers:             waivers,
-		Platform:            *platformFlag,
-		Now:                 now,
-		LiveHeadCommit:      liveHead,
+		Mode:                      mode,
+		Scope:                     "gate",
+		ProjectID:                 pol.ProjectID,
+		TargetRef:                 targetRef,
+		BaseCommit:                baseOID,
+		CandidateCommit:           candOID,
+		View:                      view,
+		Policy:                    pol,
+		ProposedPolicy:            proposedPolicy,
+		ProposedPolicyDigest:      proposedPolicyDigest,
+		ExpectedObservableDigest:  *expectedObsDigest,
+		ConfiguredRequiredSigners: reqSigners,
+		ParentSpecDigest:          parentSpecDigest,
+		CandidateSpecDigest:       candSpecDigest,
+		Diff:                      diffEntries,
+		SourceManifest:            candManifest,
+		AcceptedInventory:         acceptedInv,
+		AssignmentSnapshot:        snap,
+		VerifierOutcomes:          outcomes,
+		VerifiedSigners:           verifiedSigners,
+		VerifiedWaiverSigners:     verifiedWaiverSigners,
+		Waivers:                   waivers,
+		ConsumedWaiverIDs:         consumedWaiverIDs,
+		OracleControls:            oracleControls,
+		Platform:                  *platformFlag,
+		Now:                       now,
+		LiveHeadCommit:            liveHead,
 	})
 
 	summary := out.CLISummary
@@ -557,6 +692,14 @@ func cmdGate(args []string, stdout, stderr io.Writer) int {
 	if out.Status == oath.StatusEligible && out.Receipt != nil {
 		if out.Receipt.ProposedPolicyDigest == "" {
 			out.Receipt.ProposedPolicyDigest = proposedPolicyDigest
+		}
+		if *consumeWaivers && bindingStore != nil {
+			for _, wid := range out.Receipt.WaiverRefs {
+				if cErr := bindingStore.MarkWaiverConsumed(wid); cErr != nil {
+					logDiag(stderr, *quiet, "mark waiver %q consumed: %v", wid, cErr)
+					return int(oath.ExitIncomplete)
+				}
+			}
 		}
 		hash, hashErr := receiptSvc.SHA256Canonical(out.Receipt)
 		if hashErr == nil {

@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/Code000-211/oath/internal/adapter/gotest"
+	"github.com/Code000-211/oath/internal/receipt"
 	"github.com/Code000-211/oath/pkg/oath"
 )
 
@@ -479,5 +480,363 @@ func TestSupervisor_ParseExternalGoTestStream(t *testing.T) {
 	}
 	if res2.DomainVerdict != oath.VerdictPass || !res2.ExecutionError.IsExplicitNull() {
 		t.Fatalf("expected VerdictPass with null execution_error, got %s %+v", res2.DomainVerdict, res2.ExecutionError)
+	}
+}
+
+func TestBuildMinimalEnv_StrictAllowlistAndCaseCollisions(t *testing.T) {
+	// Newly added blocked vars (P0-11) must all be recognized and rejected in overrides.
+	extraBlocked := []string{
+		"GOENV", "GOWORK", "GOCACHE", "GOMODCACHE", "GOPATH", "GOROOT", "GOBIN",
+		"GOPROXY", "GONOSUMDB", "GOSUMDB", "GOINSECURE", "CGO_ENABLED", "CGO_LDFLAGS",
+		"CGO_CPPFLAGS", "CGO_CXXFLAGS", "GOOS", "GOARCH", "GOTMPDIR",
+		"GIT_EXEC_PATH", "GIT_CONFIG_PARAMETERS", "GIT_CONFIG_GLOBAL",
+		"GIT_EXTERNAL_DIFF", "GIT_SSH_COMMAND", "GIT_TEMPLATE_DIR", "GIT_DIR", "GIT_WORK_TREE",
+		"BASH_ENV", "ENV", "IFS", "LD_CONFIG", "DYLD_LIBRARY_PATH", "DYLD_FRAMEWORK_PATH",
+		"JAVA_TOOL_OPTIONS", "PERL5OPT", "RUBYOPT",
+	}
+	for _, k := range extraBlocked {
+		if !IsBlockedEnvVar(k) {
+			t.Fatalf("expected %s to be blocked", k)
+		}
+		if _, _, err := BuildMinimalEnv(nil, map[string]string{k: "evil"}); err == nil {
+			t.Fatalf("expected override of %s to be rejected", k)
+		}
+	}
+
+	// True allowlist: ANY override key absent from allowed is rejected (even benign keys).
+	if _, _, err := BuildMinimalEnv(map[string]string{"FOO": "1"}, map[string]string{"UNALLOWLISTED": "1"}); err == nil {
+		t.Fatalf("expected unallowlisted override key to be rejected")
+	}
+	// Changing an allowlisted benign value via override is rejected.
+	if _, _, err := BuildMinimalEnv(map[string]string{"FOO": "1"}, map[string]string{"FOO": "2"}); err == nil {
+		t.Fatalf("expected mismatched override of allowlisted FOO to be rejected")
+	}
+	// Identical allowlisted override is accepted.
+	if _, _, err := BuildMinimalEnv(map[string]string{"FOO": "1"}, map[string]string{"FOO": "1"}); err != nil {
+		t.Fatalf("expected identical allowlisted override to pass: %v", err)
+	}
+
+	// Default immutable PATH cannot be replaced when PATH is not explicitly allowlisted.
+	if _, _, err := BuildMinimalEnv(nil, map[string]string{"PATH": "/tmp/attacker/bin"}); err == nil {
+		t.Fatalf("expected override of default immutable PATH to be rejected")
+	}
+	// Allowlisted PATH cannot be changed to a different value.
+	if _, _, err := BuildMinimalEnv(map[string]string{"PATH": "/usr/local/go/bin:/usr/bin"}, map[string]string{"PATH": "/tmp/attacker/bin"}); err == nil {
+		t.Fatalf("expected override changing allowlisted PATH to be rejected")
+	}
+
+	// Case-insensitive collisions rejected in allowed, overrides, and across maps.
+	if _, _, err := BuildMinimalEnv(map[string]string{"PATH": "/usr/bin", "path": "/tmp/bad"}, nil); err == nil {
+		t.Fatalf("expected case-insensitive PATH collision in allowed to be rejected")
+	}
+	if _, _, err := BuildMinimalEnv(map[string]string{"FOO": "1", "foo": "2"}, nil); err == nil {
+		t.Fatalf("expected case-insensitive FOO collision in allowed to be rejected")
+	}
+	if _, _, err := BuildMinimalEnv(map[string]string{"FOO": "1"}, map[string]string{"FOO": "1", "foo": "1"}); err == nil {
+		t.Fatalf("expected case-insensitive collision in overrides to be rejected")
+	}
+	if _, _, err := BuildMinimalEnv(map[string]string{"PATH": "/usr/bin"}, map[string]string{"path": "/usr/bin"}); err == nil {
+		t.Fatalf("expected case-insensitive PATH collision between allowed and overrides to be rejected")
+	}
+	if _, _, err := BuildMinimalEnv(nil, map[string]string{"gotoolchain": "auto"}); err == nil {
+		t.Fatalf("expected lowercase gotoolchain override to be rejected")
+	}
+	if _, _, err := BuildMinimalEnv(map[string]string{"gotoolchain": "local"}, nil); err != nil {
+		t.Fatalf("expected lowercase gotoolchain=local allowed cleanly without collision: %v", err)
+	}
+}
+
+func TestValidateCacheConfig_SymlinkPermissionsAndTier3Tree(t *testing.T) {
+	root := t.TempDir()
+
+	// 1. Symlink crossing tier boundary (even with non-existent trailing leaf!) rejected.
+	realTier0 := filepath.Join(root, "tier0", "shared")
+	if err := os.MkdirAll(realTier0, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	linkParent := filepath.Join(root, "tier2")
+	if err := os.MkdirAll(linkParent, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	linkDomA := filepath.Join(linkParent, "domA")
+	if err := os.Symlink(realTier0, linkDomA); err != nil {
+		t.Fatal(err)
+	}
+	if err := ValidateCacheConfig(oath.Tier2, "domA", linkDomA, true, false); err == nil {
+		t.Fatalf("expected symlink escaping tier2 -> tier0 to be rejected")
+	}
+	if err := ValidateCacheConfig(oath.Tier2, "domA", filepath.Join(linkDomA, "newchild"), true, false); err == nil {
+		t.Fatalf("expected child under symlink escaping tier2 -> tier0 to be rejected")
+	}
+
+	// 2. Dangling symlink rejected.
+	dangling := filepath.Join(linkParent, "dangling")
+	if err := os.Symlink(filepath.Join(root, "nonexistent"), dangling); err != nil {
+		t.Fatal(err)
+	}
+	if err := ValidateCacheConfig(oath.Tier2, "dangling", dangling, true, false); err == nil {
+		t.Fatalf("expected dangling symlink to be rejected")
+	}
+
+	// 3. Group-writable (0o775) and world-writable (0o777) cache dirs rejected.
+	for _, perm := range []os.FileMode{0o775, 0o777} {
+		dir := filepath.Join(root, "tier2", "perm-"+perm.String())
+		if err := os.MkdirAll(dir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Chmod(dir, perm); err != nil {
+			t.Fatal(err)
+		}
+		if err := ValidateCacheConfig(oath.Tier2, filepath.Base(dir), dir, true, false); err == nil {
+			t.Fatalf("expected insecure cache dir mode %04o to be rejected", perm)
+		}
+	}
+
+	// 4. Tier 3 non-empty immutable base: writable subdir/file or symlink inside MUST be rejected.
+	t3Root := filepath.Join(root, "tier3", "immut")
+	subDir := filepath.Join(t3Root, "sub")
+	if err := os.MkdirAll(subDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	subFile := filepath.Join(subDir, "item")
+	if err := os.WriteFile(subFile, []byte("data"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(subDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(t3Root, 0o555); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		_ = os.Chmod(t3Root, 0o755)
+		_ = os.Chmod(subDir, 0o755)
+		_ = os.Chmod(subFile, 0o644)
+	})
+	if err := ValidateCacheConfig(oath.Tier3, "immut", t3Root, true, false); err == nil {
+		t.Fatalf("expected Tier 3 cache with writable subdir/file to be rejected")
+	}
+
+	// Make entire tree read-only -> accepted!
+	if err := os.Chmod(subFile, 0o444); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(subDir, 0o555); err != nil {
+		t.Fatal(err)
+	}
+	if err := ValidateCacheConfig(oath.Tier3, "immut", t3Root, true, false); err != nil {
+		t.Fatalf("expected fully read-only Tier 3 immutable base to pass, got: %v", err)
+	}
+
+	// Symlink inside Tier 3 immutable base -> rejected!
+	if err := os.Chmod(subDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(subFile, filepath.Join(subDir, "link")); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(subDir, 0o555); err != nil {
+		t.Fatal(err)
+	}
+	if err := ValidateCacheConfig(oath.Tier3, "immut", t3Root, true, false); err == nil {
+		t.Fatalf("expected symlink inside Tier 3 immutable base to be rejected")
+	}
+}
+
+func TestSupervisor_UnsatisfiedClaimEnvErrorFlagInjectionAndAmbientPATH(t *testing.T) {
+	sup := NewSupervisor(gotest.NewAdapter())
+
+	// P1-06: platform-exempt skipped case mapped to a claim leaves CaseClaimLink.Satisfied=false
+	// and UnmappedClaims empty -> Supervisor MUST return VerdictFail!
+	skipStream := strings.Join([]string{
+		`{"Action":"start","Package":"example.com/p"}`,
+		`{"Action":"run","Package":"example.com/p","Test":"TestWin"}`,
+		`{"Action":"skip","Package":"example.com/p","Test":"TestWin","Elapsed":0.0}`,
+		`{"Action":"pass","Package":"example.com/p","Elapsed":0.01}`,
+	}, "\n") + "\n"
+	claimRes, err := sup.ParseExternalGoTestStream(strings.NewReader(skipStream), oath.RunSpec{
+		RunID:          "claim-1",
+		Platform:       "linux/amd64",
+		IsolationProps: oath.IsolationProperties{ExternalSupervisor: true},
+		PreDeclaredPlatforms: map[string]oath.PlatformRule{
+			"example.com/p/TestWin": {RequiredPlatforms: []string{"windows/amd64"}},
+		},
+		ClaimMappings: map[string][]string{
+			"example.com/p/TestWin": {"CLM-WIN"},
+		},
+	})
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if len(claimRes.UnmappedClaims) != 0 {
+		t.Fatalf("expected empty UnmappedClaims for observed skip, got %v", claimRes.UnmappedClaims)
+	}
+	if len(claimRes.CaseClaimLinks) != 1 || claimRes.CaseClaimLinks[0].Satisfied {
+		t.Fatalf("expected unsatisfied CaseClaimLink, got %+v", claimRes.CaseClaimLinks)
+	}
+	if claimRes.DomainVerdict != oath.VerdictFail {
+		t.Fatalf("expected VerdictFail when any CaseClaimLink is unsatisfied, got %s", claimRes.DomainVerdict)
+	}
+
+	// P1-20: ParseExternalGoTestStream propagates BuildMinimalEnv errors (fail closed).
+	envErrRes, err := sup.ParseExternalGoTestStream(strings.NewReader(skipStream), oath.RunSpec{
+		RunID:          "env-err",
+		Platform:       "linux/amd64",
+		IsolationProps: oath.IsolationProperties{ExternalSupervisor: true},
+		AllowedEnv:     map[string]string{"PATH": "relative/path"},
+	})
+	if err == nil {
+		t.Fatalf("expected BuildMinimalEnv error to propagate")
+	}
+	if envErrRes.DomainVerdict != oath.VerdictUnknown {
+		t.Fatalf("expected VerdictUnknown on env error, got %s", envErrRes.DomainVerdict)
+	}
+
+	// P2-04: Reject flag injection via positional package arguments (-count=0, -exec=...).
+	for _, badPkg := range []string{"-count=0", "-exec=/bin/sh", "--race"} {
+		flagRes, err := sup.RunGoTest(context.Background(), oath.RunSpec{
+			RunID:         "flag-inj",
+			WorkDir:       t.TempDir(),
+			IsolationTier: oath.Tier2,
+			NoCache:       true,
+		}, []string{badPkg, "./..."})
+		var ge *oath.GateError
+		if !errors.As(err, &ge) || ge.Status != oath.StatusPolicyViolation {
+			t.Fatalf("expected PolicyViolation for package flag %q, got %v", badPkg, err)
+		}
+		if flagRes.DomainVerdict != oath.VerdictUnknown {
+			t.Fatalf("expected VerdictUnknown for rejected package flag %q, got %s", badPkg, flagRes.DomainVerdict)
+		}
+	}
+
+	// P1-20: Ambient os.Environ() PATH shim must NOT be used when spec.AllowedEnv omits PATH.
+	shimDir := t.TempDir()
+	shimPath := filepath.Join(shimDir, "fakego-only-in-ambient")
+	if err := os.WriteFile(shimPath, []byte("#!/bin/sh\nexit 0\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", shimDir+string(os.PathListSeparator)+os.Getenv("PATH"))
+	if _, err := sup.RunGoTest(context.Background(), oath.RunSpec{
+		RunID:         "ambient-shim",
+		Command:       "fakego-only-in-ambient",
+		WorkDir:       t.TempDir(),
+		IsolationTier: oath.Tier2,
+		NoCache:       true,
+	}, []string{"./..."}); err == nil {
+		t.Fatalf("expected Supervisor to ignore ambient PATH shim")
+	}
+
+	// P1-15: computeInvocationDigest matches receipt.SHA256Canonical (RFC 8785).
+	spec := oath.RunSpec{WorkDir: "/repo", Platform: "linux/amd64", Profile: "go", Purpose: "ci", Group: "g1", NoCache: true}
+	gotDig, err := computeInvocationDigest("/usr/local/go/bin/go", []string{"test", "-json", "./..."}, spec)
+	if err != nil {
+		t.Fatalf("computeInvocationDigest: %v", err)
+	}
+	wantDig, err := receipt.SHA256Canonical(map[string]any{
+		"command":  "/usr/local/go/bin/go",
+		"args":     []string{"test", "-json", "./..."},
+		"work_dir": "/repo",
+		"platform": "linux/amd64",
+		"profile":  "go",
+		"purpose":  "ci",
+		"group":    "g1",
+		"no_cache": true,
+	})
+	if err != nil {
+		t.Fatalf("SHA256Canonical: %v", err)
+	}
+	if gotDig != wantDig {
+		t.Fatalf("invocation digest mismatch: got %s want %s", gotDig, wantDig)
+	}
+}
+
+func TestGroupScheduler_RogueWorkerPostSealAndPersistence(t *testing.T) {
+	// 1. Rogue/unassigned runID in RecordAuthoritativeOutcome rejected WITHOUT freezing healthy group.
+	sched := NewGroupScheduler(1, 4)
+	key := GroupKey{
+		ProjectID:            "proj",
+		EffectiveInputDigest: "sha256:healthy",
+		Profile:              "go",
+		Purpose:              "ci",
+		Group:                "g1",
+	}
+	if _, _, err := sched.Plan(key, "run-legit", "worker-1"); err != nil {
+		t.Fatal(err)
+	}
+	if err := sched.RecordAuthoritativeOutcome(key, "run-legit", oath.VerdictPass, map[string]oath.CaseOutcomeStatus{"p/T": oath.CasePass}); err != nil {
+		t.Fatalf("legit outcome failed: %v", err)
+	}
+	if err := sched.RecordAuthoritativeOutcome(key, "run-rogue", oath.VerdictFail, map[string]oath.CaseOutcomeStatus{"p/T": oath.CaseFail}); err == nil {
+		t.Fatalf("expected rogue runID to be rejected in RecordAuthoritativeOutcome")
+	}
+	if frozen, _ := sched.IsFrozen(key); frozen {
+		t.Fatalf("rogue worker must NOT freeze a healthy group")
+	}
+
+	// 2. Post-seal immutability: reject RecordEvent and CompleteAttempt once attempt is terminal.
+	if err := sched.CompleteAttempt(key, "run-legit", &oath.RunResult{
+		RunID:          "run-legit",
+		DomainVerdict:  oath.VerdictPass,
+		ExecutionError: oath.NullExecutionError(),
+	}); err != nil {
+		t.Fatalf("complete pass failed: %v", err)
+	}
+	if _, err := sched.RecordEvent(key, "run-legit", "evt-after", "p/T", oath.CaseFail, []byte(`{"after":true}`)); err == nil {
+		t.Fatalf("expected RecordEvent on sealed attempt to be rejected")
+	}
+	if err := sched.CompleteAttempt(key, "run-legit", &oath.RunResult{
+		RunID:          "run-legit",
+		DomainVerdict:  oath.VerdictFail,
+		ExecutionError: oath.NullExecutionError(),
+	}); err == nil {
+		t.Fatalf("expected CompleteAttempt on sealed attempt to be rejected")
+	}
+
+	// 3. Cross-restart durable persistence via NewPersistentGroupScheduler (syscall.Flock + DecodeStrictJSON).
+	statePath := filepath.Join(t.TempDir(), "scheduler.json")
+	ps1, err := NewPersistentGroupScheduler(statePath, 1, 4)
+	if err != nil {
+		t.Fatalf("NewPersistentGroupScheduler 1: %v", err)
+	}
+	dfKey := GroupKey{
+		ProjectID:            "proj",
+		EffectiveInputDigest: "sha256:df-persist",
+		Profile:              "go",
+		Purpose:              "ci",
+		Group:                "g-df",
+	}
+	if _, _, err := ps1.Plan(dfKey, "run-df-1", "w1"); err != nil {
+		t.Fatal(err)
+	}
+	if err := ps1.CompleteAttempt(dfKey, "run-df-1", &oath.RunResult{
+		RunID:         "run-df-1",
+		DomainVerdict: oath.VerdictFail,
+		// Intentionally zero-value ExecutionError to verify wrapper handles Present==false.
+	}); err != nil {
+		t.Fatalf("CompleteAttempt df failed: %v", err)
+	}
+
+	// Reopen in a fresh scheduler instance (simulates a new CI process).
+	ps2, err := NewPersistentGroupScheduler(statePath, 1, 4)
+	if err != nil {
+		t.Fatalf("NewPersistentGroupScheduler 2: %v", err)
+	}
+	if hasFail, orig := ps2.HasPersistentFailure("proj", "sha256:df-persist"); !hasFail || orig != "run-df-1" {
+		t.Fatalf("expected persistent failure run-df-1 after reopen, got hasFail=%v orig=%q", hasFail, orig)
+	}
+	if _, _, err := ps2.Plan(GroupKey{
+		ProjectID:            "proj",
+		EffectiveInputDigest: "sha256:df-persist",
+		Profile:              "go",
+		Purpose:              "ci",
+		Group:                "g-df-reshard",
+	}, "run-df-2", "w2"); err == nil {
+		t.Fatalf("expected persistent domain failure to block replan across restart")
+	}
+	if snap, ok := ps2.Snapshot(dfKey); !ok || len(snap.Attempts) != 1 || snap.Attempts[0].State != AttemptDomainFailed {
+		t.Fatalf("expected persisted attempt snapshot with AttemptDomainFailed, got ok=%v snap=%+v", ok, snap)
+	}
+	if ps2.WorkersUsed() != 1 {
+		t.Fatalf("expected WorkersUsed=1 after reopen, got %d", ps2.WorkersUsed())
 	}
 }

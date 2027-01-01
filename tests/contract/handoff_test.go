@@ -7,6 +7,7 @@ import (
 	"time"
 
 	"github.com/Code000-211/oath/internal/publish"
+	"github.com/Code000-211/oath/internal/receipt"
 	"github.com/Code000-211/oath/internal/review"
 	"github.com/Code000-211/oath/pkg/oath"
 )
@@ -20,19 +21,9 @@ func TestR37_CandidatePresentingParentWhenNewSpecExpectedBlocked(t *testing.T) {
 	cand := commitFiles(t, e.repoDir, "cand with old spec", map[string]string{"a.go": "package a\n// green old suite\n"})
 
 	key := oath.AssignmentKey{Provider: "github", ProjectID: testProjectID, TargetRef: testTargetRef, ChangeID: "PR-37"}
-	if _, err := e.reviewStore.RecordEvent(oath.AssignmentRecord{
-		Key:                 key,
-		Scope:               ".oath/spec-chain/s.md",
-		Revision:            1,
-		State:               oath.AssignmentApproved,
-		Actor:               "alice",
-		ActorRole:           "maintainer",
-		EventID:             "ev-r37-1",
-		ParentSpecDigest:    parentSpec,
-		EffectiveSpecDigest: expectedNewSpec,
-		AuthorizationProof:  "sshsig:alice-r37",
-		RecordedAt:          e.now,
-	}); err != nil {
+	if _, err := e.reviewStore.RecordEvent(e.makeApprovedAssignment(
+		key, ".oath/spec-chain/s.md", 1, nil, "ev-r37-1", parentSpec, expectedNewSpec, "sshsig:alice-r37", e.now,
+	)); err != nil {
 		t.Fatalf("RecordEvent: %v", err)
 	}
 
@@ -50,7 +41,7 @@ func TestR37_CandidatePresentingParentWhenNewSpecExpectedBlocked(t *testing.T) {
 }
 
 // R38: Authoritative absence follows ordinary path with zero extra form; direct unapproved edit blocked;
-// lookup loss -> blocked, never inferred ordinary.
+// lookup loss -> blocked; cross-project/cross-branch replay and non-allowlisted roles rejected (P0-13).
 func TestR38_AuthoritativeAbsenceUnapprovedEditAndLookupLoss(t *testing.T) {
 	e := newTestEnv(t)
 	parentSpec := sha256Hex([]byte("spec-v1"))
@@ -76,11 +67,31 @@ func TestR38_AuthoritativeAbsenceUnapprovedEditAndLookupLoss(t *testing.T) {
 		t.Fatalf("lookup loss must block inconclusive, got %+v err=%v", rLost, err)
 	}
 
-	RecordScenario(t, "R38", "authoritative absence follows ordinary path, unapproved edit blocked, lookup loss blocked inconclusive")
+	// 4. P0-13: Cross-project/cross-branch assignment replay and non-allowlisted roles rejected!
+	wrongProjKey := oath.AssignmentKey{Provider: "github", ProjectID: "github.com/other/repo", TargetRef: testTargetRef, ChangeID: "PR-other"}
+	wrongProjRec := e.makeApprovedAssignment(wrongProjKey, "spec", 1, nil, "ev-other-proj", parentSpec, editedSpec, "sshsig:alice", e.now)
+	rOtherProj, _ := e.resolver.ResolveHandoff(e.pol, oath.AssignmentSnapshot{
+		SnapshotID:          "snap-other-proj",
+		AuthoritativeLookup: true,
+		Assignments:         []oath.AssignmentRecord{wrongProjRec},
+	}, parentSpec, editedSpec, "", e.now)
+	if rOtherProj.Status == oath.StatusEligible {
+		t.Fatalf("P0-13 regression: cross-project assignment replay must be blocked: %+v", rOtherProj)
+	}
+	for _, badRole := range []string{"", "Agent", "bot", "service", "workload"} {
+		badKey := oath.AssignmentKey{Provider: "github", ProjectID: testProjectID, TargetRef: testTargetRef, ChangeID: "PR-role-" + badRole}
+		badRec := e.makeApprovedAssignment(badKey, "spec", 1, nil, "ev-role-"+badRole, parentSpec, editedSpec, "sshsig:bad", e.now)
+		badRec.ActorRole = badRole
+		if _, err := e.reviewStore.RecordEvent(badRec); err == nil {
+			t.Fatalf("P0-13 regression: non-allowlisted ActorRole %q must be rejected", badRole)
+		}
+	}
+
+	RecordScenario(t, "R38", "authoritative absence follows ordinary path, unapproved edit/lookup loss/cross-project replay/non-allowlisted roles blocked")
 }
 
-// R39: Two-step pending before approved, atomic approved, idempotent event_id replay,
-// conflicting event_id rejected, delayed older event cannot overwrite newer revision.
+// R39: Two-step pending before approved, atomic approved, idempotent event_id replay (even with updated RecordedAt per P1-15),
+// conflicting event_id rejected, delayed older event cannot overwrite newer revision, pending parent drift stale (P1-23).
 func TestR39_TwoStepAtomicIdempotentReplayAndRevisionOrdering(t *testing.T) {
 	e := newTestEnv(t)
 	parentSpec := sha256Hex([]byte("spec-v1"))
@@ -98,7 +109,7 @@ func TestR39_TwoStepAtomicIdempotentReplayAndRevisionOrdering(t *testing.T) {
 		Scope:            "spec",
 		Revision:         1,
 		State:            oath.AssignmentPending,
-		Actor:            "alice",
+		Actor:            e.maintID.Principal,
 		ActorRole:        "maintainer",
 		EventID:          "ev-39-pend",
 		ParentSpecDigest: parentSpec,
@@ -114,29 +125,24 @@ func TestR39_TwoStepAtomicIdempotentReplayAndRevisionOrdering(t *testing.T) {
 		t.Fatalf("pending assignment must block with review_required: %+v", pendRes)
 	}
 
-	rev1 := oath.Counter(1)
-	recApprove := oath.AssignmentRecord{
-		Key:                 keyTwo,
-		Scope:               "spec",
-		Revision:            2,
-		PredecessorRevision: &rev1,
-		State:               oath.AssignmentApproved,
-		Actor:               "alice",
-		ActorRole:           "maintainer",
-		EventID:             "ev-39-appr",
-		ParentSpecDigest:    parentSpec,
-		EffectiveSpecDigest: propSpec,
-		AuthorizationProof:  "sshsig:alice-39",
-		RecordedAt:          e.now.Add(time.Minute),
+	// P1-23: Pending assignment against drifted parent spec returns stale/spec_advanced!
+	driftRes, _ := res.ResolveHandoff(e.pol, st.Snapshot("s1-drift", []oath.AssignmentKey{keyTwo}), sha256Hex([]byte("spec-advanced")), propSpec, "", e.now)
+	if driftRes.Status != oath.StatusStale || driftRes.ReasonCode != oath.ReasonSpecAdvanced {
+		t.Fatalf("P1-23 regression: pending parent drift must return stale/spec_advanced: %+v", driftRes)
 	}
+
+	rev1 := oath.Counter(1)
+	recApprove := e.makeApprovedAssignment(keyTwo, "spec", 2, &rev1, "ev-39-appr", parentSpec, propSpec, "sshsig:alice-39", e.now.Add(time.Minute))
 	if _, err := st.RecordEvent(recApprove); err != nil {
 		t.Fatalf("two-step approve failed: %v", err)
 	}
 
-	// Idempotent event_id replay succeeds.
-	replayed, err := st.RecordEvent(recApprove)
+	// Idempotent event_id replay succeeds EVEN when delivery timestamp RecordedAt changes (P1-15)!
+	retryDelivery := recApprove
+	retryDelivery.RecordedAt = e.now.Add(5 * time.Minute)
+	replayed, err := st.RecordEvent(retryDelivery)
 	if err != nil || replayed.Revision != 2 {
-		t.Fatalf("idempotent event_id replay failed: %+v err=%v", replayed, err)
+		t.Fatalf("idempotent event_id replay with updated timestamp failed: %+v err=%v", replayed, err)
 	}
 
 	// Conflicting reuse of same event_id rejected.
@@ -158,24 +164,12 @@ func TestR39_TwoStepAtomicIdempotentReplayAndRevisionOrdering(t *testing.T) {
 
 	// Atomic flow: direct approved as revision 1.
 	keyAtom := oath.AssignmentKey{Provider: "github", ProjectID: testProjectID, TargetRef: testTargetRef, ChangeID: "PR-39-atom"}
-	atomRec, err := st.RecordEvent(oath.AssignmentRecord{
-		Key:                 keyAtom,
-		Scope:               "spec",
-		Revision:            1,
-		State:               oath.AssignmentApproved,
-		Actor:               "alice",
-		ActorRole:           "maintainer",
-		EventID:             "ev-39-atom",
-		ParentSpecDigest:    parentSpec,
-		EffectiveSpecDigest: propSpec,
-		AuthorizationProof:  "sshsig:alice-atom",
-		RecordedAt:          e.now,
-	})
+	atomRec, err := st.RecordEvent(e.makeApprovedAssignment(keyAtom, "spec", 1, nil, "ev-39-atom", parentSpec, propSpec, "sshsig:alice-atom", e.now))
 	if err != nil || atomRec.State != oath.AssignmentApproved {
 		t.Fatalf("atomic approved failed: %+v err=%v", atomRec, err)
 	}
 
-	RecordScenario(t, "R39", "two-step pending->approved, atomic approved, idempotent replay, conflicting event_id rejected, delayed rev blocked")
+	RecordScenario(t, "R39", "two-step pending->approved, pending parent drift stale, atomic approved, idempotent replay across timestamps, conflicting event_id rejected, delayed rev blocked")
 }
 
 // R40: Multi-assignment combination explicitly REJECTED in Core; tracked vs detached spec conflict halts!
@@ -185,7 +179,6 @@ func TestR40_MultiAssignmentRejectedAndTrackedDetachedConflictHalts(t *testing.T
 	specA := sha256Hex([]byte("spec-a"))
 	specB := sha256Hex([]byte("spec-b"))
 
-	// 1. Multi-assignment snapshot rejected in Core.
 	multiSnap := oath.AssignmentSnapshot{
 		SnapshotID:          "multi-1",
 		AuthoritativeLookup: true,
@@ -199,7 +192,6 @@ func TestR40_MultiAssignmentRejectedAndTrackedDetachedConflictHalts(t *testing.T
 		t.Fatalf("multi-assignment must be rejected in Core: %+v err=%v", rMulti, err)
 	}
 
-	// 2. Tracked vs detached spec conflict halts with policy_violation.
 	absSnap := oath.AssignmentSnapshot{SnapshotID: "abs-40", AuthoritativeLookup: true, AuthoritativeAbsent: true}
 	rClash, err := e.resolver.ResolveHandoff(e.pol, absSnap, parentSpec, specA, specB, e.now)
 	if err != nil || rClash.Status != oath.StatusPolicyViolation || rClash.ReasonCode != oath.ReasonSpecTrackedDetachedClash {
@@ -223,23 +215,12 @@ func TestR41_FencingLifecycleTransitionsAndNoResurrection(t *testing.T) {
 	out := e.makeImplOutcome("run-r41", cand, m, newSpec, e.passingObs("pkg/TestF"))
 
 	key := oath.AssignmentKey{Provider: "github", ProjectID: testProjectID, TargetRef: testTargetRef, ChangeID: "PR-41"}
-	if _, err := e.reviewStore.RecordEvent(oath.AssignmentRecord{
-		Key:                 key,
-		Scope:               "spec",
-		Revision:            1,
-		State:               oath.AssignmentApproved,
-		Actor:               "alice",
-		ActorRole:           "maintainer",
-		EventID:             "ev-r41-appr",
-		ParentSpecDigest:    parentSpec,
-		EffectiveSpecDigest: newSpec,
-		AuthorizationProof:  "sshsig:alice-41",
-		RecordedAt:          e.now,
-	}); err != nil {
+	if _, err := e.reviewStore.RecordEvent(e.makeApprovedAssignment(
+		key, "spec", 1, nil, "ev-r41-appr", parentSpec, newSpec, "sshsig:alice-41", e.now,
+	)); err != nil {
 		t.Fatalf("approve: %v", err)
 	}
 
-	// Withdrawal fences old approval.
 	rev1 := oath.Counter(1)
 	if _, err := e.reviewStore.RecordEvent(oath.AssignmentRecord{
 		Key:                 key,
@@ -247,7 +228,7 @@ func TestR41_FencingLifecycleTransitionsAndNoResurrection(t *testing.T) {
 		Revision:            2,
 		PredecessorRevision: &rev1,
 		State:               oath.AssignmentWithdrawn,
-		Actor:               "alice",
+		Actor:               e.maintID.Principal,
 		ActorRole:           "maintainer",
 		EventID:             "ev-r41-wd",
 		ParentSpecDigest:    parentSpec,
@@ -258,10 +239,8 @@ func TestR41_FencingLifecycleTransitionsAndNoResurrection(t *testing.T) {
 	}
 	inWd := e.baseGateInput(base, cand, newSpec, m, d, inv, out)
 	inWd.AssignmentSnapshot = e.reviewStore.Snapshot("s-wd", []oath.AssignmentKey{key})
-	resWd := e.evaluator.Evaluate(inWd)
-	assertGateStatus(t, resWd, oath.StatusFailed, oath.ReasonAssignmentInvalid)
+	assertGateStatus(t, e.evaluator.Evaluate(inWd), oath.StatusFailed, oath.ReasonAssignmentInvalid)
 
-	// Supersession fences old approval.
 	rev2 := oath.Counter(2)
 	if _, err := e.reviewStore.RecordEvent(oath.AssignmentRecord{
 		Key:                 key,
@@ -269,7 +248,7 @@ func TestR41_FencingLifecycleTransitionsAndNoResurrection(t *testing.T) {
 		Revision:            3,
 		PredecessorRevision: &rev2,
 		State:               oath.AssignmentSuperseded,
-		Actor:               "alice",
+		Actor:               e.maintID.Principal,
 		ActorRole:           "maintainer",
 		EventID:             "ev-r41-sup",
 		ParentSpecDigest:    parentSpec,
@@ -283,7 +262,6 @@ func TestR41_FencingLifecycleTransitionsAndNoResurrection(t *testing.T) {
 		t.Fatalf("superseded must fail: %+v", rSup)
 	}
 
-	// Returned to parent cannot resurrect old approval for newSpec.
 	rev3 := oath.Counter(3)
 	if _, err := e.reviewStore.RecordEvent(oath.AssignmentRecord{
 		Key:                 key,
@@ -291,7 +269,7 @@ func TestR41_FencingLifecycleTransitionsAndNoResurrection(t *testing.T) {
 		Revision:            4,
 		PredecessorRevision: &rev3,
 		State:               oath.AssignmentReturnedToParent,
-		Actor:               "alice",
+		Actor:               e.maintID.Principal,
 		ActorRole:           "maintainer",
 		EventID:             "ev-r41-ret",
 		ParentSpecDigest:    parentSpec,
@@ -305,11 +283,9 @@ func TestR41_FencingLifecycleTransitionsAndNoResurrection(t *testing.T) {
 		t.Fatalf("returned_to_parent must never resurrect earlier approval: %+v", rRet)
 	}
 
-	// First registration arriving between eval and publish fences old view via LiveViewDigest mismatch.
 	inFirstReg := e.baseGateInput(base, cand, parentSpec, m, d, inv, e.makeImplOutcome("run-r41-view", cand, m, parentSpec, e.passingObs("pkg/TestF")))
 	inFirstReg.LiveViewDigest = sha256Hex([]byte("new-view-after-first-registration"))
-	resFirstReg := e.evaluator.Evaluate(inFirstReg)
-	assertGateStatus(t, resFirstReg, oath.StatusStale, oath.ReasonAssignmentAdvanced)
+	assertGateStatus(t, e.evaluator.Evaluate(inFirstReg), oath.StatusStale, oath.ReasonAssignmentAdvanced)
 
 	RecordScenario(t, "R41", "withdrawal, supersession, and first registration fence old results; returned_to_parent never resurrects old approval")
 }
@@ -327,13 +303,12 @@ func TestR42_AssignmentChangeBeforeAndAfterBinding(t *testing.T) {
 	inv := e.defaultInventory("pkg/TestG")
 	out := e.makeImplOutcome("run-r42", cand, m, specDigest, e.passingObs("pkg/TestG"))
 
-	// 1. Before binding: view advances -> stale (triggers recompute, no receipt bound).
+	// 1. Before binding: view advances -> stale.
 	inBefore := e.baseGateInput(base, cand, specDigest, m, d, inv, out)
 	inBefore.LiveViewDigest = sha256Hex([]byte("updated-assignment-view"))
-	resBefore := e.evaluator.Evaluate(inBefore)
-	assertGateStatus(t, resBefore, oath.StatusStale, oath.ReasonAssignmentAdvanced)
+	assertGateStatus(t, e.evaluator.Evaluate(inBefore), oath.StatusStale, oath.ReasonAssignmentAdvanced)
 
-	// 2. Recompute against consistent new view -> eligible, bind write-once.
+	// 2. Recompute against consistent new view -> eligible, bind write-once with real canonical SHA-256 digest!
 	newView := e.makeView(base, "reg-rev-2")
 	inClean := e.baseGateInput(base, cand, specDigest, m, d, inv, out)
 	inClean.View = newView
@@ -345,7 +320,10 @@ func TestR42_AssignmentChangeBeforeAndAfterBinding(t *testing.T) {
 		t.Fatalf("NewBindingStore: %v", err)
 	}
 	pub := publish.NewPublisher(e.git, bStore, e.pol.TrustEpoch)
-	recDigest := sha256Hex([]byte("receipt-r42"))
+	recDigest, err := receipt.SHA256Canonical(resClean.Receipt)
+	if err != nil {
+		t.Fatalf("SHA256Canonical: %v", err)
+	}
 	bindKey := oath.ReceiptBindingKey{ProjectID: testProjectID, TargetRef: testTargetRef, BaseCommit: base, CandidateCommit: cand}
 	if _, created, err := bStore.BindEligible(bindKey, resClean.Receipt, recDigest); err != nil || !created {
 		t.Fatalf("BindEligible failed: created=%v err=%v", created, err)
@@ -393,7 +371,7 @@ func TestR43_ReviewRequiredPreservesBindingAndResumesSameCommit(t *testing.T) {
 		Scope:            "spec",
 		Revision:         1,
 		State:            oath.AssignmentPending,
-		Actor:            "alice",
+		Actor:            e.maintID.Principal,
 		ActorRole:        "maintainer",
 		EventID:          "ev-43-pend",
 		ParentSpecDigest: parentSpec,
@@ -410,7 +388,6 @@ func TestR43_ReviewRequiredPreservesBindingAndResumesSameCommit(t *testing.T) {
 	resPend := e.evaluator.Evaluate(inPend)
 	assertGateStatus(t, resPend, oath.StatusReviewRequired, oath.ReasonAssignmentPending)
 
-	// Persist intermediate GateEvaluation; binding slot stays unoccupied.
 	if err := bStore.RecordEvaluation(resPend.Evaluation); err != nil {
 		t.Fatalf("RecordEvaluation: %v", err)
 	}
@@ -420,24 +397,10 @@ func TestR43_ReviewRequiredPreservesBindingAndResumesSameCommit(t *testing.T) {
 
 	// 2. Approval arrives -> resumes automatically on the SAME commit C and binds eligible.
 	rev1 := oath.Counter(1)
-	apprRec := oath.AssignmentRecord{
-		Key:                 key,
-		Scope:               "spec",
-		Revision:            2,
-		PredecessorRevision: &rev1,
-		State:               oath.AssignmentApproved,
-		Actor:               "alice",
-		ActorRole:           "maintainer",
-		EventID:             "ev-43-appr",
-		ParentSpecDigest:    parentSpec,
-		EffectiveSpecDigest: newSpec,
-		AuthorizationProof:  "sshsig:alice-43",
-		RecordedAt:          e.now.Add(time.Minute),
-	}
+	apprRec := e.makeApprovedAssignment(key, "spec", 2, &rev1, "ev-43-appr", parentSpec, newSpec, "sshsig:alice-43", e.now.Add(time.Minute))
 	if _, err := e.reviewStore.RecordEvent(apprRec); err != nil {
 		t.Fatalf("record approve: %v", err)
 	}
-	// Duplicate ack is idempotent (no second run/event).
 	if _, err := e.reviewStore.RecordEvent(apprRec); err != nil {
 		t.Fatalf("duplicate ack should be idempotent: %v", err)
 	}
@@ -448,10 +411,13 @@ func TestR43_ReviewRequiredPreservesBindingAndResumesSameCommit(t *testing.T) {
 	inResume.AssignmentSnapshot = e.reviewStore.Snapshot("s-43-appr", []oath.AssignmentKey{key})
 	resResume := e.evaluator.Evaluate(inResume)
 	assertGateStatus(t, resResume, oath.StatusEligible, oath.ReasonOK)
-	if _, created, err := bStore.BindEligible(bindKey, resResume.Receipt, sha256Hex([]byte("r43"))); err != nil || !created {
+	recDigest, err := receipt.SHA256Canonical(resResume.Receipt)
+	if err != nil {
+		t.Fatalf("SHA256Canonical: %v", err)
+	}
+	if _, created, err := bStore.BindEligible(bindKey, resResume.Receipt, recDigest); err != nil || !created {
 		t.Fatalf("BindEligible on resumed same commit C failed: created=%v err=%v", created, err)
 	}
-	// Prior intermediate history preserved alongside bound receipt.
 	if len(bStore.EvaluationsFor(bindKey)) != 1 {
 		t.Fatalf("expected intermediate review_required history preserved")
 	}

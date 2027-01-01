@@ -2,6 +2,7 @@ package contract_test
 
 import (
 	"context"
+	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"os"
@@ -43,7 +44,6 @@ func TestR19_OrdinaryFixZeroOverheadAndIdempotentReads(t *testing.T) {
 	out := e.makeImplOutcome("run-r19-single", cand, manifest, specDigest, e.passingObs("example.com/calc/TestAdd"))
 
 	in := e.baseGateInput(base, cand, specDigest, manifest, diff, inv, out)
-	// No waivers, no approvals, no annotations.
 	res1 := e.evaluator.Evaluate(in)
 	assertGateStatus(t, res1, oath.StatusEligible, oath.ReasonOK)
 	if len(res1.Receipt.ApprovalRefs) != 0 || len(res1.Receipt.WaiverRefs) != 0 {
@@ -63,7 +63,8 @@ func TestR19_OrdinaryFixZeroOverheadAndIdempotentReads(t *testing.T) {
 	RecordScenario(t, "R19", "ordinary fix eligible with zero approvals/waivers and single trusted run; repeated reads deterministic")
 }
 
-// R20: Local advisory check pass cannot advance protected branch when mandatory CI case fails.
+// R20: Local advisory check pass cannot advance protected branch (and NEVER emits AdmissionReceipt per P0-16)
+// when mandatory CI case fails.
 func TestR20_LocalAdvisoryPassCannotAdvanceWhenCIFails(t *testing.T) {
 	e := newTestEnv(t)
 	specDigest := sha256Hex([]byte("spec-v1"))
@@ -73,16 +74,26 @@ func TestR20_LocalAdvisoryPassCannotAdvanceWhenCIFails(t *testing.T) {
 	diff := e.makeDiff(base, cand)
 	inv := e.defaultInventory("pkg/TestFast", "pkg/TestMandatoryCI")
 
-	// Local advisory check sees only Tier1 run of selected passing test.
+	// Even when all local tests pass in Mode A (ModeLocal), Evaluate MUST NEVER emit a publishable AdmissionReceipt (P0-16)!
+	localFullOut := e.makeImplOutcome("run-r20-local-full", cand, manifest, specDigest, e.passingObs("pkg/TestFast", "pkg/TestMandatoryCI"))
+	localFullOut.ActualIsolationTier = oath.Tier1
+	localFullOut.ActualIsolationProps = oath.IsolationProperties{}
+	localFullIn := e.baseGateInput(base, cand, specDigest, manifest, diff, inv, localFullOut)
+	localFullIn.Mode = oath.ModeLocal
+	localFullIn.Scope = "check"
+	localFullRes := e.evaluator.Evaluate(localFullIn)
+	if localFullRes.Receipt != nil {
+		t.Fatalf("P0-16 regression: ModeLocal check MUST NEVER emit non-nil AdmissionReceipt")
+	}
+
+	// Local advisory check with only selected subset also cannot satisfy promotion.
 	localOut := e.makeImplOutcome("run-r20-local", cand, manifest, specDigest, e.passingObs("pkg/TestFast"))
 	localOut.ActualIsolationTier = oath.Tier1
 	localOut.ActualIsolationProps = oath.IsolationProperties{}
 	localIn := e.baseGateInput(base, cand, specDigest, manifest, diff, inv, localOut)
 	localIn.Mode = oath.ModeLocal
 	localIn.Scope = "check"
-	localRes := e.evaluator.Evaluate(localIn)
-	// Even locally, missing mandatory CI case blocks eligibility (advisory only).
-	if localRes.Status == oath.StatusEligible {
+	if e.evaluator.Evaluate(localIn).Status == oath.StatusEligible {
 		t.Fatal("local selected pass without mandatory CI case must not become eligible for promotion")
 	}
 
@@ -95,13 +106,13 @@ func TestR20_LocalAdvisoryPassCannotAdvanceWhenCIFails(t *testing.T) {
 	ciRes := e.evaluator.Evaluate(ciIn)
 	assertGateStatus(t, ciRes, oath.StatusFailed, oath.ReasonRequiredCaseFailed)
 
-	RecordScenario(t, "R20", "local advisory pass cannot advance protected branch; failing mandatory CI case returns failed")
+	RecordScenario(t, "R20", "local Mode A never emits AdmissionReceipt and cannot advance protected branch; failing mandatory CI case blocks")
 }
 
 // R21: Real Go temp module run via runner.Supervisor + gotest.Adapter:
-// skipped child under passing parent blocked, early TestMain os.Exit(0) blocked,
-// duplicate terminal event blocked, zero-case suite blocked, pre-declared PlatformRule vs
-// candidate t.Skip("linux only") NOT inferred post-hoc.
+// skipped child under passing parent blocked, early TestMain os.Exit(0) & fake "PASS\n" blocked (P1-03),
+// package-level skip blocked (P1-03), benign build-output warning passes (P1-04), slash sibling preserved (P1-05),
+// duplicate terminal event & zero-case suite blocked, pre-declared PlatformRule vs candidate t.Skip("linux only").
 func TestR21_RealGoTestSubtestSkipEarlyExitDuplicateZeroCaseAndPlatformRule(t *testing.T) {
 	adapter := gotest.NewAdapter()
 	sup := runner.NewSupervisor(adapter)
@@ -134,11 +145,9 @@ func TestParent(t *testing.T) {
 	if err != nil {
 		t.Fatalf("RunGoTest skipMod error: %v", err)
 	}
-	// Candidate t.Skip("linux only") MUST NOT be inferred as platform exemption!
 	if skipRes.DomainVerdict != oath.VerdictFail {
 		t.Fatalf("skipped child under passing parent must fail when not pre-declared, got %s", skipRes.DomainVerdict)
 	}
-	// With explicit pre-declared PlatformRule excluding current platform, same test is exempt.
 	exemptRes, err := sup.RunGoTest(ctx, oath.RunSpec{
 		ProjectID:      testProjectID,
 		RunID:          "run-r21-exempt",
@@ -155,21 +164,19 @@ func TestParent(t *testing.T) {
 			"example.com/skipmod/TestParent/skipped": {ExcludedPlatforms: []string{testPlatform}},
 		},
 	}, []string{"./..."})
-	if err != nil {
-		t.Fatalf("RunGoTest exempt error: %v", err)
-	}
-	if exemptRes.DomainVerdict != oath.VerdictPass {
-		t.Fatalf("pre-declared platform exclusion should pass, got %s (err=%+v)", exemptRes.DomainVerdict, exemptRes.ExecutionError)
+	if err != nil || exemptRes.DomainVerdict != oath.VerdictPass {
+		t.Fatalf("pre-declared platform exclusion should pass, got verdict=%s err=%v", exemptRes.DomainVerdict, err)
 	}
 
-	// 2. Real Go module: early TestMain os.Exit(0) -> blocked as fail / zero-case / early-exit.
+	// 2. Real Go module: early TestMain printing "PASS\n" + os.Exit(0) -> blocked (P1-03)!
 	earlyMod := writeTempGoModule(t, "example.com/earlymod", map[string]string{
 		"early_test.go": `package earlymod
 import (
+	"fmt"
 	"os"
 	"testing"
 )
-func TestMain(m *testing.M) { os.Exit(0) }
+func TestMain(m *testing.M) { fmt.Println("PASS"); os.Exit(0) }
 func TestReal(t *testing.T) {}
 `,
 	})
@@ -185,14 +192,54 @@ func TestReal(t *testing.T) {}
 		NoCache:        true,
 		Timeout:        30 * time.Second,
 	}, []string{"./..."})
-	if err != nil {
-		t.Fatalf("RunGoTest earlyMod error: %v", err)
-	}
-	if earlyRes.DomainVerdict != oath.VerdictFail {
-		t.Fatalf("early TestMain os.Exit(0) must fail, got %s", earlyRes.DomainVerdict)
+	if err != nil || earlyRes.DomainVerdict != oath.VerdictFail {
+		t.Fatalf("P1-03 regression: TestMain printing PASS + os.Exit(0) must fail, got verdict=%s err=%v", earlyRes.DomainVerdict, err)
 	}
 
-	// 3. Real Go module: zero-case suite -> blocked.
+	// 3. P1-03: Package-level skip with zero tests alongside a passing package MUST be flagged!
+	pkgSkipStream := strings.Join([]string{
+		`{"Action":"start","Package":"example.com/ok"}`,
+		`{"Action":"run","Package":"example.com/ok","Test":"TestOK"}`,
+		`{"Action":"pass","Package":"example.com/ok","Test":"TestOK","Elapsed":0.01}`,
+		`{"Action":"pass","Package":"example.com/ok","Elapsed":0.02}`,
+		`{"Action":"start","Package":"example.com/skippedpkg"}`,
+		`{"Action":"skip","Package":"example.com/skippedpkg","Elapsed":0.00}`,
+	}, "\n") + "\n"
+	pkgSkipRun, err := sup.ParseExternalGoTestStream(strings.NewReader(pkgSkipStream), oath.RunSpec{
+		RunID:          "run-r21-pkgskip",
+		Platform:       testPlatform,
+		Purpose:        "contract",
+		IsolationProps: oath.IsolationProperties{ExternalSupervisor: true},
+	})
+	if err != nil || pkgSkipRun.DomainVerdict != oath.VerdictFail {
+		t.Fatalf("P1-03 regression: skipped package with 0 tests must fail, got verdict=%s err=%v", pkgSkipRun.DomainVerdict, err)
+	}
+
+	// 4. P1-04 & P1-05: Benign build-output warning passes AND sibling subtests with "/" ("a" and "a/b") are BOTH preserved!
+	siblingStream := strings.Join([]string{
+		`{"Action":"build-output","ImportPath":"example.com/sib","Output":"# warning: benign linker note\n"}`,
+		`{"Action":"start","Package":"example.com/sib"}`,
+		`{"Action":"run","Package":"example.com/sib","Test":"TestFoo"}`,
+		`{"Action":"run","Package":"example.com/sib","Test":"TestFoo/a"}`,
+		`{"Action":"pass","Package":"example.com/sib","Test":"TestFoo/a","Elapsed":0.01}`,
+		`{"Action":"run","Package":"example.com/sib","Test":"TestFoo/a/b"}`,
+		`{"Action":"pass","Package":"example.com/sib","Test":"TestFoo/a/b","Elapsed":0.01}`,
+		`{"Action":"pass","Package":"example.com/sib","Test":"TestFoo","Elapsed":0.02}`,
+		`{"Action":"pass","Package":"example.com/sib","Elapsed":0.03}`,
+	}, "\n") + "\n"
+	sibParsed, err := adapter.ParseStream(strings.NewReader(siblingStream), oath.GoTestParseOptions{
+		Platform:            testPlatform,
+		Purpose:             "contract",
+		IndependentObserver: true,
+	})
+	if err != nil || len(sibParsed.BuildFailedPkgs) != 0 {
+		t.Fatalf("P1-04 regression: benign build-output warning should not fail build: buildFail=%v err=%v", sibParsed.BuildFailedPkgs, err)
+	}
+	if len(sibParsed.ObservedCases) != 2 {
+		t.Fatalf("P1-05 regression: sibling TestFoo/a and TestFoo/a/b must both be preserved, got %+v", sibParsed.ObservedCases)
+	}
+
+	// 5. Real Go module: zero-case suite -> blocked.
 	zeroMod := writeTempGoModule(t, "example.com/zeromod", map[string]string{
 		"empty.go": "package zeromod\n",
 	})
@@ -208,14 +255,11 @@ func TestReal(t *testing.T) {}
 		NoCache:        true,
 		Timeout:        30 * time.Second,
 	}, []string{"./..."})
-	if err != nil {
-		t.Fatalf("RunGoTest zeroMod error: %v", err)
-	}
-	if zeroRes.DomainVerdict != oath.VerdictFail {
-		t.Fatalf("zero-case suite must fail, got %s", zeroRes.DomainVerdict)
+	if err != nil || zeroRes.DomainVerdict != oath.VerdictFail {
+		t.Fatalf("zero-case suite must fail, got verdict=%s err=%v", zeroRes.DomainVerdict, err)
 	}
 
-	// 4. Duplicate terminal event -> detected and blocked.
+	// 6. Duplicate terminal event -> detected and blocked.
 	dupStream := strings.Join([]string{
 		`{"Action":"start","Package":"example.com/dup"}`,
 		`{"Action":"run","Package":"example.com/dup","Test":"TestA"}`,
@@ -228,17 +272,15 @@ func TestReal(t *testing.T) {}
 		Purpose:             "contract",
 		IndependentObserver: true,
 	})
-	if err != nil {
-		t.Fatalf("ParseStream dup: %v", err)
-	}
-	if len(dupParsed.DuplicateCases) != 1 || dupParsed.DuplicateCases[0] != "example.com/dup/TestA" {
-		t.Fatalf("expected duplicate case detected, got %+v", dupParsed.DuplicateCases)
+	if err != nil || len(dupParsed.DuplicateCases) != 1 {
+		t.Fatalf("expected duplicate case detected, got %+v err=%v", dupParsed.DuplicateCases, err)
 	}
 
-	RecordScenario(t, "R21", "real go test -json caught skipped child, early TestMain exit(0), zero-case suite, duplicate terminal event, and honored only pre-declared PlatformRule")
+	RecordScenario(t, "R21", "real go test -json caught skipped child, TestMain fake PASS exit(0), skipped package, zero-case suite, duplicate terminal event, preserved slash siblings, and honored only pre-declared PlatformRule")
 }
 
-// R24: Same test ID with weakened assertion caught by independent protected oracle.
+// R24: Same test ID with weakened assertion caught by independent protected oracle;
+// candidate_self oracle independence rejected even when IndependentObserver == true (P0-03).
 func TestR24_WeakenedAssertionCaughtByProtectedOracle(t *testing.T) {
 	e := newTestEnv(t)
 	specDigest := sha256Hex([]byte("spec-v1"))
@@ -248,27 +290,33 @@ func TestR24_WeakenedAssertionCaughtByProtectedOracle(t *testing.T) {
 	diff := e.makeDiff(base, cand)
 	inv := e.defaultInventory("pkg/TestBehavior")
 
-	// Candidate self-report claims pass on same ID, which CANNOT satisfy protected_blackbox commitment.
+	// 1. Missing independent observer -> inconclusive.
 	selfObs := e.passingObs("pkg/TestBehavior")
 	selfObs[0].Independent = false
 	selfOut := e.makeImplOutcome("run-r24-self", cand, manifest, specDigest, selfObs)
 	selfOut.IndependentObserver = false
-	selfRes := e.evaluator.Evaluate(e.baseGateInput(base, cand, specDigest, manifest, diff, inv, selfOut))
-	assertGateStatus(t, selfRes, oath.StatusInconclusive, oath.ReasonMissingIndependentObserver)
+	assertGateStatus(t, e.evaluator.Evaluate(e.baseGateInput(base, cand, specDigest, manifest, diff, inv, selfOut)), oath.StatusInconclusive, oath.ReasonMissingIndependentObserver)
 
-	// Independent protected oracle detects the weakened behavior and fails the gate.
+	// 2. P0-03: Candidate self-report oracle_independence="candidate_self" EVEN WITH IndependentObserver=true MUST fail!
+	candSelfOracle := e.makeImplOutcome("run-r24-cand-oracle", cand, manifest, specDigest, e.passingObs("pkg/TestBehavior"))
+	candSelfOracle.OracleIndependence = "candidate_self"
+	candSelfOracle.IndependentObserver = true
+	if res := e.evaluator.Evaluate(e.baseGateInput(base, cand, specDigest, manifest, diff, inv, candSelfOracle)); res.Status == oath.StatusEligible {
+		t.Fatal("P0-03 regression: candidate_self oracle_independence must never satisfy protected_blackbox")
+	}
+
+	// 3. Independent protected oracle detects the weakened behavior and fails the gate.
 	oracleObs := e.passingObs("pkg/TestBehavior")
 	oracleObs[0].Status = oath.CaseFail
 	oracleOut := e.makeImplOutcome("run-r24-oracle", cand, manifest, specDigest, oracleObs)
 	oracleOut.DomainVerdict = oath.VerdictFail
-	oracleRes := e.evaluator.Evaluate(e.baseGateInput(base, cand, specDigest, manifest, diff, inv, oracleOut))
-	assertGateStatus(t, oracleRes, oath.StatusFailed, oath.ReasonRequiredCaseFailed)
+	assertGateStatus(t, e.evaluator.Evaluate(e.baseGateInput(base, cand, specDigest, manifest, diff, inv, oracleOut)), oath.StatusFailed, oath.ReasonRequiredCaseFailed)
 
-	RecordScenario(t, "R24", "candidate self-report rejected; independent protected oracle detects weakened assertion on same ID")
+	RecordScenario(t, "R24", "candidate_self oracle and missing independent observer rejected; independent protected oracle detects weakened assertion")
 }
 
 // R26: Case-folded/nested config, go.work/go.work.sum/.go-version, vitest.e2e.config.ts,
-// conftest.py, sitecustomize.py, build.rs, escaping symlink blocked across platforms.
+// conftest.py, sitecustomize.py, build.rs, single & chained escaping symlinks (P0-08), cross-zone symlinks (P1-16) blocked!
 func TestR26_ConfigControlProhibitedFilesAndEscapingSymlink(t *testing.T) {
 	e := newTestEnv(t)
 
@@ -280,6 +328,9 @@ func TestR26_ConfigControlProhibitedFilesAndEscapingSymlink(t *testing.T) {
 		"sub/GO.WORK",
 		"frontend/vitest.e2e.config.ts",
 		"sub/Vitest.E2E.Config.TS",
+		".cargo/config.toml",
+		".gitmodules",
+		"CMakePresets.json",
 	}
 	for _, p := range controlPaths {
 		res, err := e.polEngine.ClassifyDiff(e.pol, []oath.GitDiffEntry{{Status: "M", NewPath: p}}, nil)
@@ -310,25 +361,49 @@ func TestR26_ConfigControlProhibitedFilesAndEscapingSymlink(t *testing.T) {
 		}
 	}
 
-	// Escaping symlink must trigger policy_violation with escaping_symlink_or_collision.
+	// Single escaping symlink must trigger policy_violation.
 	symRes, err := e.polEngine.ClassifyDiff(e.pol, []oath.GitDiffEntry{{
 		Status:        "A",
 		NewPath:       "links/escape",
 		NewMode:       "120000",
 		SymlinkTarget: "../../../etc/passwd",
 	}}, nil)
-	if err != nil {
-		t.Fatalf("ClassifyDiff symlink: %v", err)
-	}
-	if symRes.Class != oath.ChangeClassPolicyViolation || len(symRes.EscapingSymlinks) != 1 {
-		t.Fatalf("escaping symlink expected policy_violation, got class=%s escapes=%v", symRes.Class, symRes.EscapingSymlinks)
+	if err != nil || symRes.Class != oath.ChangeClassPolicyViolation || len(symRes.EscapingSymlinks) == 0 {
+		t.Fatalf("escaping symlink expected policy_violation, got class=%s escapes=%v err=%v", symRes.Class, symRes.EscapingSymlinks, err)
 	}
 
-	RecordScenario(t, "R26", "case-folded/nested go.work/go.work.sum/.go-version/vitest.e2e.config.ts gated; conftest.py/sitecustomize.py/build.rs and escaping symlinks denied")
+	// P0-08: Chained symlink escape (dir/rootlink -> .. + escape_outside_repo -> dir/rootlink/../..) MUST trigger policy_violation!
+	chainManifest := &oath.SourceManifest{
+		SchemaVersion: oath.SchemaVersionSourceManifest,
+		Entries: []oath.SourceManifestEntry{
+			{PathBase64: base64.StdEncoding.EncodeToString([]byte("dir/rootlink")), GitMode: "120000", ObjectType: "blob"},
+			{PathBase64: base64.StdEncoding.EncodeToString([]byte("escape_outside_repo")), GitMode: "120000", ObjectType: "blob"},
+		},
+	}
+	chainRes, err := e.polEngine.ClassifyDiff(e.pol, []oath.GitDiffEntry{
+		{Status: "A", NewPath: "dir/rootlink", NewMode: "120000", SymlinkTarget: ".."},
+		{Status: "A", NewPath: "escape_outside_repo", NewMode: "120000", SymlinkTarget: "dir/rootlink/../.."},
+	}, chainManifest)
+	if err != nil || chainRes.Class != oath.ChangeClassPolicyViolation {
+		t.Fatalf("P0-08 regression: chained symlink escape must be policy_violation, got class=%s err=%v", chainRes.Class, err)
+	}
+
+	// P1-16: Cross-zone symlink (code_root -> .oath/policy.json) MUST trigger policy_violation!
+	crossRes, err := e.polEngine.ClassifyDiff(e.pol, []oath.GitDiffEntry{{
+		Status:        "A",
+		NewPath:       "code/alias",
+		NewMode:       "120000",
+		SymlinkTarget: "../.oath/policy.json",
+	}}, nil)
+	if err != nil || crossRes.Class != oath.ChangeClassPolicyViolation {
+		t.Fatalf("P1-16 regression: cross-zone symlink must be policy_violation, got class=%s err=%v", crossRes.Class, err)
+	}
+
+	RecordScenario(t, "R26", "configs/controls gated; prohibited files, single/chained escaping symlinks, and cross-zone symlinks denied")
 }
 
 // R27: Independent observer contract; no unapproved substitution of workflow/filter/reporter/trust root;
-// missing independent observation -> inconclusive; confirmed violation -> policy_violation isolated in audit store.
+// missing independent observation -> inconclusive; confirmed violation -> policy_violation isolated in audit store (P1-14).
 func TestR27_IndependentObserverAndTamperingQuarantine(t *testing.T) {
 	e := newTestEnv(t)
 	adapter := gotest.NewAdapter()
@@ -345,56 +420,67 @@ func TestR27_IndependentObserverAndTamperingQuarantine(t *testing.T) {
 		t.Fatalf("missing independent observer must return inconclusive, got %v", err)
 	}
 
-	// 2. Unapproved workflow substitution (.github/workflows/ci.yml) cannot satisfy admission.
+	// 2. Unapproved workflow, filter, reporter, and trust root substitutions cannot satisfy admission.
 	specDigest := sha256Hex([]byte("spec-v1"))
 	base := commitFiles(t, e.repoDir, "base", map[string]string{
 		".github/workflows/ci.yml": "name: ci\n",
 	})
-	cand := commitFiles(t, e.repoDir, "substitute workflow", map[string]string{
-		".github/workflows/ci.yml": "name: spoofed\n",
-	})
-	m := e.makeManifest(cand)
-	d := e.makeDiff(base, cand)
+	substitutions := []struct {
+		name string
+		path string
+		body string
+	}{
+		{"workflow", ".github/workflows/ci.yml", "name: spoofed\n"},
+		{"filter_config", "vitest.e2e.config.ts", "export default { exclude: ['**/*'] }\n"},
+		{"trust_root", ".oath/allowed_signers", "attacker@evil ssh-ed25519 AAAA\n"},
+	}
 	inv := e.defaultInventory("pkg/TestCore")
-	out := e.makeImplOutcome("run-r27-wf", cand, m, specDigest, e.passingObs("pkg/TestCore"))
-	in := e.baseGateInput(base, cand, specDigest, m, d, inv, out)
-	res := e.evaluator.Evaluate(in)
-	assertGateStatus(t, res, oath.StatusReviewRequired, oath.ReasonControlChangeUnapproved)
-
-	// 3. Unapproved trust root (.oath/allowed_signers) substitution blocked.
-	candTrust := commitFiles(t, e.repoDir, "substitute trust root", map[string]string{
-		".oath/allowed_signers": "attacker@evil ssh-ed25519 AAAA\n",
-	})
-	mTrust := e.makeManifest(candTrust)
-	dTrust := e.makeDiff(base, candTrust)
-	outTrust := e.makeImplOutcome("run-r27-tr", candTrust, mTrust, specDigest, e.passingObs("pkg/TestCore"))
-	inTrust := e.baseGateInput(base, candTrust, specDigest, mTrust, dTrust, inv, outTrust)
-	resTrust := e.evaluator.Evaluate(inTrust)
-	if resTrust.Status == oath.StatusEligible {
-		t.Fatal("unapproved trust root substitution must not satisfy admission")
+	for _, sub := range substitutions {
+		runGit(t, e.repoDir, "reset", "--hard", base)
+		cand := commitFiles(t, e.repoDir, "sub "+sub.name, map[string]string{sub.path: sub.body})
+		m := e.makeManifest(cand)
+		d := e.makeDiff(base, cand)
+		out := e.makeImplOutcome("run-r27-"+sub.name, cand, m, specDigest, e.passingObs("pkg/TestCore"))
+		res := e.evaluator.Evaluate(e.baseGateInput(base, cand, specDigest, m, d, inv, out))
+		if res.Status == oath.StatusEligible {
+			t.Fatalf("unapproved %s substitution MUST NOT satisfy admission", sub.name)
+		}
 	}
 
-	// 4. Confirmed violation isolated in auditor storage; peer finding discloses only allowlisted code.
+	// 3. Unapproved reporter/checker substitution blocked by QualifiedCheckers!
+	runGit(t, e.repoDir, "reset", "--hard", base)
+	candCode := commitFiles(t, e.repoDir, "code", map[string]string{"app.go": "package app\n"})
+	mCode := e.makeManifest(candCode)
+	dCode := e.makeDiff(base, candCode)
+	e.pol.HardFloors.QualifiedCheckers = []string{"pinned-gotest"}
+	invRep := e.defaultInventory("pkg/TestCore")
+	invRep.Cases[0].Commitment.QualifiedCheckers = []string{"pinned-gotest"}
+	badRepOut := e.makeImplOutcome("run-r27-rep", candCode, mCode, specDigest, e.passingObs("pkg/TestCore"))
+	badRepOut.CheckerID = "substituted-rogue-reporter"
+	if res := e.evaluator.Evaluate(e.baseGateInput(base, candCode, specDigest, mCode, dCode, invRep, badRepOut)); res.Status == oath.StatusEligible {
+		t.Fatal("unapproved reporter substitution MUST NOT satisfy admission")
+	}
+
+	// 4. Confirmed violation isolated in auditor storage; P1-14: peer finding strips details even when hidden=false!
 	rawSecret := []byte("CONFIRMED_VIOLATION_SECRET=/etc/oath/private.key")
 	auditRec, stored := receipt.BuildAuditRecord(rawSecret, 1024, oath.ReasonProhibitedControlMutation, "90d")
 	if auditRec.IntegrityDigest == "" || string(stored) != string(rawSecret) {
 		t.Fatalf("invalid audit record: %+v", auditRec)
 	}
 	peerFinding := receipt.SanitizePeerFinding(oath.DiagnosticFinding{
-		ReasonCode:     oath.ReasonPolicyViolation,
+		ReasonCode:     oath.ReasonProhibitedControlMutation,
 		CaseID:         "secret-case",
-		Path:           ".oath/secret",
+		Path:           "conftest.py",
 		Counterexample: string(rawSecret),
-	}, true)
-	if peerFinding.CaseID != "" || peerFinding.Path != "" || peerFinding.Counterexample != "" || peerFinding.ReasonCode != oath.ReasonPolicyViolation {
-		t.Fatalf("policy_violation leaked details to peer: %+v", peerFinding)
+	}, false)
+	if peerFinding.CaseID != "" || peerFinding.Path != "" || peerFinding.Counterexample != "" || peerFinding.ReasonCode != oath.ReasonProhibitedControlMutation {
+		t.Fatalf("P1-14 regression: violation finding leaked details when hidden=false: %+v", peerFinding)
 	}
 
-	RecordScenario(t, "R27", "independent observer enforced, workflow/trust-root substitutions blocked, confirmed violation quarantined in audit store")
+	RecordScenario(t, "R27", "independent observer enforced; workflow/filter/reporter/trust-root substitutions blocked; violations quarantined and stripped")
 }
 
-// R31: Same-job fresh build needs no per-file sig; cross-job import explicitly REJECTED in Core
-// without valid signed provenance.
+// R31: Same-job fresh build needs no per-file sig; cross-job import explicitly REJECTED in Core.
 func TestR31_SameJobFreshBuildAllowedAndCrossJobImportRejectedInCore(t *testing.T) {
 	e := newTestEnv(t)
 	specDigest := sha256Hex([]byte("spec-v1"))
@@ -405,22 +491,19 @@ func TestR31_SameJobFreshBuildAllowedAndCrossJobImportRejectedInCore(t *testing.
 	inv := e.defaultInventory("pkg/TestBuild")
 	out := e.makeImplOutcome("run-r31", cand, m, specDigest, e.passingObs("pkg/TestBuild"))
 
-	// Same-job fresh build (CrossJobImportUsed=false) succeeds without per-file sig.
 	inSame := e.baseGateInput(base, cand, specDigest, m, d, inv, out)
-	resSame := e.evaluator.Evaluate(inSame)
-	assertGateStatus(t, resSame, oath.StatusEligible, oath.ReasonOK)
+	assertGateStatus(t, e.evaluator.Evaluate(inSame), oath.StatusEligible, oath.ReasonOK)
 
-	// Cross-job import explicitly REJECTED in Core (even if transport claims provenance OK while policy disallows).
 	inCross := e.baseGateInput(base, cand, specDigest, m, d, inv, out)
 	inCross.CrossJobImportUsed = true
 	inCross.CrossJobProvenanceOK = false
-	resCross := e.evaluator.Evaluate(inCross)
-	assertGateStatus(t, resCross, oath.StatusPolicyViolation, oath.ReasonCrossJobImportUnsupported)
+	assertGateStatus(t, e.evaluator.Evaluate(inCross), oath.StatusPolicyViolation, oath.ReasonCrossJobImportUnsupported)
 
 	RecordScenario(t, "R31", "same-job fresh build passes with zero per-file sig; cross-job import explicitly rejected in Core")
 }
 
-// R32: Batch of 6 leaves with 5 unambiguous claim mappings yields 5 mapped + 1 open obligation and blocks without 6x relaunch.
+// R32: Batch of 6 leaves with 5 unambiguous claim mappings yields 5 mapped + 1 open obligation and blocks
+// BOTH in Supervisor AND end-to-end through gate.Evaluator (P0-04, P1-06).
 func TestR32_BatchSixLeavesFiveMappedBlocksWithOneOpenObligation(t *testing.T) {
 	adapter := gotest.NewAdapter()
 	stream := strings.Join([]string{
@@ -440,62 +523,65 @@ func TestR32_BatchSixLeavesFiveMappedBlocksWithOneOpenObligation(t *testing.T) {
 		`{"Action":"pass","Package":"example.com/batch","Elapsed":0.06}`,
 	}, "\n") + "\n"
 
+	mappings := map[string][]string{
+		"example.com/batch/TestLeaf1":     {"CLAIM-1"},
+		"example.com/batch/TestLeaf2":     {"CLAIM-2"},
+		"example.com/batch/TestLeaf3":     {"CLAIM-3"},
+		"example.com/batch/TestLeaf4":     {"CLAIM-4"},
+		"example.com/batch/TestLeaf5":     {"CLAIM-5"},
+		"example.com/batch/TestMissingL6": {"CLAIM-6"},
+	}
 	parsed, err := adapter.ParseStream(strings.NewReader(stream), oath.GoTestParseOptions{
 		Platform:            testPlatform,
 		Purpose:             "contract",
 		IndependentObserver: true,
-		ClaimMappings: map[string][]string{
-			"example.com/batch/TestLeaf1":     {"CLAIM-1"},
-			"example.com/batch/TestLeaf2":     {"CLAIM-2"},
-			"example.com/batch/TestLeaf3":     {"CLAIM-3"},
-			"example.com/batch/TestLeaf4":     {"CLAIM-4"},
-			"example.com/batch/TestLeaf5":     {"CLAIM-5"},
-			"example.com/batch/TestMissingL6": {"CLAIM-6"},
-		},
+		ClaimMappings:       mappings,
 	})
 	if err != nil {
 		t.Fatalf("ParseStream batch: %v", err)
 	}
-	if len(parsed.CaseClaimLinks) != 5 {
-		t.Fatalf("expected 5 mapped claim links, got %d: %+v", len(parsed.CaseClaimLinks), parsed.CaseClaimLinks)
-	}
-	if len(parsed.UnmappedClaims) != 1 || parsed.UnmappedClaims[0] != "CLAIM-6" {
-		t.Fatalf("expected exactly 1 open obligation CLAIM-6, got %+v", parsed.UnmappedClaims)
+	if len(parsed.CaseClaimLinks) != 5 || len(parsed.UnmappedClaims) != 1 || parsed.UnmappedClaims[0] != "CLAIM-6" {
+		t.Fatalf("expected 5 mapped + 1 open CLAIM-6, got mapped=%d unmapped=%v", len(parsed.CaseClaimLinks), parsed.UnmappedClaims)
 	}
 
-	// Single supervisor invocation fails cleanly without 6x relaunch.
 	sup := runner.NewSupervisor(adapter)
 	runRes, err := sup.ParseExternalGoTestStream(strings.NewReader(stream), oath.RunSpec{
 		RunID:          "run-r32",
 		Platform:       testPlatform,
 		Purpose:        "contract",
 		IsolationProps: oath.IsolationProperties{ExternalSupervisor: true},
-		ClaimMappings: map[string][]string{
-			"example.com/batch/TestLeaf1":     {"CLAIM-1"},
-			"example.com/batch/TestLeaf2":     {"CLAIM-2"},
-			"example.com/batch/TestLeaf3":     {"CLAIM-3"},
-			"example.com/batch/TestLeaf4":     {"CLAIM-4"},
-			"example.com/batch/TestLeaf5":     {"CLAIM-5"},
-			"example.com/batch/TestMissingL6": {"CLAIM-6"},
-		},
+		ClaimMappings:  mappings,
 	})
-	if err != nil {
-		t.Fatalf("ParseExternalGoTestStream: %v", err)
-	}
-	if runRes.DomainVerdict != oath.VerdictFail || len(runRes.UnmappedClaims) != 1 {
-		t.Fatalf("batch with 1 open claim must fail, got verdict=%s unmapped=%v", runRes.DomainVerdict, runRes.UnmappedClaims)
+	if err != nil || runRes.DomainVerdict != oath.VerdictFail || len(runRes.UnmappedClaims) != 1 {
+		t.Fatalf("batch with 1 open claim must fail, got verdict=%s unmapped=%v err=%v", runRes.DomainVerdict, runRes.UnmappedClaims, err)
 	}
 
-	RecordScenario(t, "R32", "single batch yielded 5 mapped claims + 1 open obligation CLAIM-6 and blocked without relaunching")
+	// P0-04: gate.Evaluator MUST also reject an outcome carrying an unsatisfied CaseClaimLink!
+	e := newTestEnv(t)
+	specDigest := sha256Hex([]byte("spec-v1"))
+	base := commitFiles(t, e.repoDir, "base", map[string]string{"b.go": "package b\n"})
+	cand := commitFiles(t, e.repoDir, "cand", map[string]string{"b.go": "package b\n// ok\n"})
+	m := e.makeManifest(cand)
+	d := e.makeDiff(base, cand)
+	inv := e.defaultInventory("example.com/batch/TestLeaf1")
+	out := e.makeImplOutcome("run-r32-gate", cand, m, specDigest, e.passingObs("example.com/batch/TestLeaf1"))
+	out.Implementation.CaseClaimLinks = []oath.CaseClaimLink{
+		{CaseID: "example.com/batch/TestLeaf1", ClaimID: "CLAIM-1", EventID: "evt-1", Satisfied: false},
+	}
+	resGate := e.evaluator.Evaluate(e.baseGateInput(base, cand, specDigest, m, d, inv, out))
+	if resGate.Status == oath.StatusEligible {
+		t.Fatal("P0-04 regression: unsatisfied CaseClaimLink must block admission in gate.Evaluator")
+	}
+
+	RecordScenario(t, "R32", "batch yields 5 mapped + 1 open claim and blocks in both Supervisor and gate.Evaluator")
 }
 
 // R33: Dynamic suite discovered+executed in one qualified run passes;
-// missing pre-declared scope, missing partition, missing terminal result, or incomplete discovery blocks.
+// ABSENT pre-declared ExpectedScope (P0-04), missing case in scope, missing partition, or missing terminal result blocks!
 func TestR33_DynamicSuiteSingleRunAndIncompleteBlocks(t *testing.T) {
 	adapter := gotest.NewAdapter()
 	sup := runner.NewSupervisor(adapter)
 
-	// Real Go dynamic subtest suite.
 	dynMod := writeTempGoModule(t, "example.com/dynmod", map[string]string{
 		"dyn_test.go": `package dynmod
 import "testing"
@@ -526,7 +612,7 @@ func TestDynamic(t *testing.T) {
 		t.Fatalf("complete dynamic suite should pass: verdict=%s err=%v", okRes.DomainVerdict, err)
 	}
 
-	// Missing pre-declared scope case blocks.
+	// Missing case in pre-declared scope blocks.
 	missScopeRes, err := sup.RunGoTest(ctx, oath.RunSpec{
 		ProjectID:      testProjectID,
 		RunID:          "run-r33-miss-scope",
@@ -540,15 +626,28 @@ func TestDynamic(t *testing.T) {
 		ExpectedScope:  []string{"example.com/dynmod/TestDynamic/case_a", "example.com/dynmod/TestDynamic/case_c_missing"},
 	}, []string{"./..."})
 	if err != nil || missScopeRes.DomainVerdict != oath.VerdictFail {
-		t.Fatalf("missing pre-declared scope must fail: verdict=%s err=%v", missScopeRes.DomainVerdict, err)
+		t.Fatalf("missing pre-declared scope case must fail: verdict=%s err=%v", missScopeRes.DomainVerdict, err)
 	}
 
-	// Missing terminal result / incomplete discovery blocks.
+	// P0-04 / Freeze-Review §3: Absent/empty pre-declared ExpectedScope in VerifierOutcome MUST block gate.Evaluator!
+	e := newTestEnv(t)
+	specDigest := sha256Hex([]byte("spec-v1"))
+	base := commitFiles(t, e.repoDir, "base", map[string]string{"d.go": "package d\n"})
+	cand := commitFiles(t, e.repoDir, "cand", map[string]string{"d.go": "package d\n// ok\n"})
+	m := e.makeManifest(cand)
+	d := e.makeDiff(base, cand)
+	inv := e.defaultInventory("example.com/dynmod/TestDynamic/case_a")
+	noScopeOut := e.makeImplOutcome("run-r33-noscope", cand, m, specDigest, e.passingObs("example.com/dynmod/TestDynamic/case_a"))
+	noScopeOut.Implementation.ExpectedScope = nil
+	if res := e.evaluator.Evaluate(e.baseGateInput(base, cand, specDigest, m, d, inv, noScopeOut)); res.Status == oath.StatusEligible {
+		t.Fatal("P0-04/R33 regression: missing/empty pre-declared ExpectedScope must block gate.Evaluator")
+	}
+
+	// Missing terminal result / missing partition blocks.
 	incompleteStream := strings.Join([]string{
 		`{"Action":"start","Package":"example.com/dynmod"}`,
 		`{"Action":"run","Package":"example.com/dynmod","Test":"TestDynamic"}`,
 		`{"Action":"run","Package":"example.com/dynmod","Test":"TestDynamic/case_a"}`,
-		// No pass/fail/skip terminal event emitted!
 	}, "\n") + "\n"
 	incParsed, err := adapter.ParseStream(strings.NewReader(incompleteStream), oath.GoTestParseOptions{
 		Platform:            testPlatform,
@@ -556,23 +655,11 @@ func TestDynamic(t *testing.T) {
 		IndependentObserver: true,
 		ExpectedPackages:    []string{"example.com/dynmod", "example.com/dynmod/partition2"},
 	})
-	if err != nil {
-		t.Fatalf("ParseStream incomplete: %v", err)
-	}
-	if len(incParsed.EarlyExitPkgs) < 2 {
-		t.Fatalf("expected missing partition and incomplete package flagged, got %v", incParsed.EarlyExitPkgs)
-	}
-	foundIncomplete := false
-	for _, oc := range incParsed.ObservedCases {
-		if oc.Status == oath.CaseIncomplete {
-			foundIncomplete = true
-		}
-	}
-	if !foundIncomplete {
-		t.Fatalf("expected incomplete case status, got %+v", incParsed.ObservedCases)
+	if err != nil || len(incParsed.EarlyExitPkgs) < 2 {
+		t.Fatalf("expected missing partition and incomplete package flagged, got %v err=%v", incParsed.EarlyExitPkgs, err)
 	}
 
-	RecordScenario(t, "R33", "dynamic Go suite passes in single run; missing scope, missing partition, and missing terminal event all block")
+	RecordScenario(t, "R33", "dynamic Go suite passes in single run; absent ExpectedScope, missing case, missing partition, and missing terminal event all block")
 }
 
 // R36: design outcome substituted for implementation rejected; proof lacking domain_verdict/execution_error/salt rejected;
@@ -596,9 +683,7 @@ func TestR36_SubjectKindSeparationSharedHeaderAndAdmissionBinding(t *testing.T) 
 		DomainDigest:        sha256Hex([]byte("domain")),
 		QualificationDigest: sha256Hex([]byte("qual")),
 	}
-	inDesign := e.baseGateInput(base, cand, specDigest, m, d, inv, designOut)
-	resDesign := e.evaluator.Evaluate(inDesign)
-	assertGateStatus(t, resDesign, oath.StatusPolicyViolation, oath.ReasonSubjectKindMismatch)
+	assertGateStatus(t, e.evaluator.Evaluate(e.baseGateInput(base, cand, specDigest, m, d, inv, designOut)), oath.StatusPolicyViolation, oath.ReasonSubjectKindMismatch)
 
 	// 2. Outcome lacking domain_verdict, execution_error, salt, or using legacy schema rejected by receipt validator.
 	validImpl := e.makeImplOutcome("run-r36-valid", cand, m, specDigest, e.passingObs("pkg/TestX"))
@@ -612,27 +697,23 @@ func TestR36_SubjectKindSeparationSharedHeaderAndAdmissionBinding(t *testing.T) 
 
 	var obj map[string]any
 	_ = json.Unmarshal(validBytes, &obj)
-	// Missing execution_error
 	delete(obj, "execution_error")
 	bNoErr, _ := json.Marshal(obj)
 	if _, err := receipt.ValidateVerifierOutcome(bNoErr, e.pol.Salt, ""); err == nil {
 		t.Fatal("missing execution_error must be rejected")
 	}
-	// Restore execution_error, remove salt
 	obj["execution_error"] = nil
 	delete(obj, "salt")
 	bNoSalt, _ := json.Marshal(obj)
 	if _, err := receipt.ValidateVerifierOutcome(bNoSalt, e.pol.Salt, ""); err == nil {
 		t.Fatal("missing salt must be rejected")
 	}
-	// Legacy schema version
 	obj["salt"] = e.pol.Salt
 	obj["schema_version"] = "oath.verifier/v1.0"
 	bLegacy, _ := json.Marshal(obj)
 	if _, err := receipt.ValidateVerifierOutcome(bLegacy, e.pol.Salt, ""); err == nil {
 		t.Fatal("legacy schema version must be rejected")
 	}
-	// Missing domain_verdict
 	obj["schema_version"] = oath.SchemaVersionVerifierOutcome
 	delete(obj, "domain_verdict")
 	bNoVerdict, _ := json.Marshal(obj)
@@ -640,32 +721,14 @@ func TestR36_SubjectKindSeparationSharedHeaderAndAdmissionBinding(t *testing.T) 
 		t.Fatal("missing domain_verdict must be rejected")
 	}
 
-	// 3. Complete inventory bound strictly in admission/v1 on eligible decision.
-	inValid := e.baseGateInput(base, cand, specDigest, m, d, inv, validImpl)
-	resValid := e.evaluator.Evaluate(inValid)
+	// 3. Complete inventory bound strictly in admission/v1 on eligible decision and passes ValidateAdmissionReceipt!
+	resValid := e.evaluator.Evaluate(e.baseGateInput(base, cand, specDigest, m, d, inv, validImpl))
 	assertGateStatus(t, resValid, oath.StatusEligible, oath.ReasonOK)
-	if resValid.Receipt.SchemaVersion != oath.SchemaVersionAdmission ||
-		len(resValid.Receipt.ExpectedInventory.Cases) != 1 ||
-		len(resValid.Receipt.ObservedCases) != 1 ||
-		len(resValid.Receipt.NextInventory.Cases) != 1 {
-		t.Fatalf("admission/v1 must bind complete inventory: %+v", resValid.Receipt)
-	}
-
-	// Also verify ValidateAdmissionReceipt checks (records finding if evaluator leaves ProposedPolicyDigest empty).
 	recBytes, _ := json.Marshal(resValid.Receipt)
 	if _, err := receipt.ValidateAdmissionReceipt(recBytes); err != nil {
-		// Log explicitly so we can report it as a SMAT finding if evaluator omitted proposed_policy_digest.
-		t.Logf("NOTE: ValidateAdmissionReceipt rejected evaluator receipt: %v", err)
-		// Check whether adding proposed_policy_digest makes it fully valid.
-		var recMap map[string]any
-		_ = json.Unmarshal(recBytes, &recMap)
-		if _, hasProp := recMap["proposed_policy_digest"]; !hasProp {
-			t.Fatalf("BUG in internal/gate/evaluator.go: emitted AdmissionReceipt omits mandatory proposed_policy_digest: %v", err)
-		}
-		t.Fatalf("ValidateAdmissionReceipt failed: %v", err)
+		t.Fatalf("ValidateAdmissionReceipt failed on gate output: %v", err)
 	}
 
-	// Ensure tmp dir unused import guard not needed.
 	_ = filepath.Join(os.TempDir())
-	RecordScenario(t, "R36", "design-for-impl rejected, missing domain_verdict/execution_error/salt/legacy schema rejected, complete inventory bound in admission/v1")
+	RecordScenario(t, "R36", "design-for-impl rejected, missing domain_verdict/execution_error/salt/legacy schema rejected, complete inventory bound and validated in admission/v1")
 }

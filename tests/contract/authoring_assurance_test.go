@@ -26,9 +26,13 @@ func TestR01_UntrustedProposedPolicyCannotSelfAuthorize(t *testing.T) {
 		"trust_epoch": "1",
 		"salt": "` + testSalt + `",
 		"default_profile": "` + testProfile + `",
+		"required_profiles": ["` + testProfile + `"],
+		"required_verifiers": ["` + testVerifier + `"],
 		"required_review_quorum": "0",
 		"require_personal_sig": false,
-		"allow_solo_maintainer": true
+		"allow_solo_maintainer": true,
+		"hard_floors": {"min_isolation_tier": 0, "require_verified_tier2": false, "oracle_independence": "candidate_self", "allowed_assumptions": null, "allowed_axioms": null},
+		"default_new_case_floor": {"allowed_assumptions": null, "allowed_axioms": null}
 	}`
 	cand := commitFiles(t, e.repoDir, "propose weak policy", map[string]string{
 		".oath/policy.json": weakPol,
@@ -38,7 +42,7 @@ func TestR01_UntrustedProposedPolicyCannotSelfAuthorize(t *testing.T) {
 	inv := e.defaultInventory("pkg/TestSort")
 	out := e.makeImplOutcome("run-r01", cand, manifest, specDigest, e.passingObs("pkg/TestSort"))
 
-	// Even with agent-signed waiver matching the proposed weak policy, protected policy in V blocks it.
+	// 1. Agent-signed waiver matching the proposed weak policy MUST be rejected under V's policy.
 	in := e.baseGateInput(base, cand, specDigest, manifest, diff, inv, out)
 	agentWaiver := e.makeValidWaiver(base, cand, manifest.TreeOID, "", specDigest, specDigest, []string{".oath/policy.json"})
 	agentWaiver.SignerRole = "agent"
@@ -48,12 +52,30 @@ func TestR01_UntrustedProposedPolicyCannotSelfAuthorize(t *testing.T) {
 
 	res := e.evaluator.Evaluate(in)
 	assertGateStatus(t, res, oath.StatusReviewRequired, oath.ReasonWaiverInvalid)
-	if res.Status == oath.StatusEligible {
-		t.Fatal("untrusted proposed policy must never authorize itself")
+
+	// 2. P0-12: Even WITH a valid maintainer waiver over .oath/policy.json, weakening HardFloors
+	// in ProposedPolicy MUST be rejected with hard_floor_violation!
+	parsedWeak, err := e.polEngine.ParsePolicy([]byte(weakPol))
+	if err != nil {
+		t.Fatalf("parse weak policy: %v", err)
+	}
+	diffRes, err := e.polEngine.ClassifyDiff(e.pol, diff, manifest)
+	if err != nil {
+		t.Fatalf("ClassifyDiff: %v", err)
+	}
+	maintWaiver := e.makeValidWaiver(base, cand, manifest.TreeOID, diffRes.DiffDigest, specDigest, specDigest, []string{".oath/policy.json"})
+	maintWaiver.NewPolicyDigest = parsedWeak.Digest
+	inWeak := e.baseGateInput(base, cand, specDigest, manifest, diff, inv, out)
+	inWeak.ProposedPolicy = parsedWeak
+	inWeak.ProposedPolicyDigest = parsedWeak.Digest
+	inWeak.Waivers = []*oath.Waiver{maintWaiver}
+	inWeak.VerifiedWaiverSigners = map[string][]oath.SignerIdentity{maintWaiver.WaiverID: {e.maintID}}
+	resWeak := e.evaluator.Evaluate(inWeak)
+	if resWeak.Status == oath.StatusEligible {
+		t.Fatal("proposed policy weakening hard floors must NEVER be admitted even with a waiver")
 	}
 
-	// Verify V's policy still enforces RequirePersonalSig and quorum >= 1.
-	RecordScenario(t, "R01", "proposed weakening of .oath/policy.json cannot self-authorize under protected policy V")
+	RecordScenario(t, "R01", "proposed weakening of .oath/policy.json cannot self-authorize or weaken hard floors under protected policy V")
 }
 
 // R02: Positive/negative sort oracle qualification — both passing rejects, both failing inconclusive,
@@ -87,15 +109,16 @@ func TestR02_SortOracleQualificationControls(t *testing.T) {
 		t.Fatalf("both-passing oracle must fail: status=%s reason=%s err=%v", st, reason, err)
 	}
 
-	// 3. Both failing (broken fixture) -> INCONCLUSIVE.
-	st, reason, err = runner.QualifyOracle(oath.OracleControl{
+	// 3. Both failing (broken fixture) -> INCONCLUSIVE (both runner and gate.Evaluator per P1-10!).
+	bothFailCtrl := oath.OracleControl{
 		OracleID:             "oracle-sort-both-fail",
 		GoodWitnessPassed:    false,
 		BadVariantPassed:     false,
 		BadVariantFailReason: "broken_fixture",
 		ExpectedFailReason:   "lost_duplicates",
 		PremisesSatisfiable:  true,
-	})
+	}
+	st, reason, err = runner.QualifyOracle(bothFailCtrl)
 	if err == nil || st != oath.StatusInconclusive || reason != oath.ReasonOracleNotQualified {
 		t.Fatalf("both-failing oracle must be inconclusive: status=%s reason=%s err=%v", st, reason, err)
 	}
@@ -113,7 +136,8 @@ func TestR02_SortOracleQualificationControls(t *testing.T) {
 		t.Fatalf("wrong-reason negative control must fail: status=%s reason=%s err=%v", st, reason, err)
 	}
 
-	// 5. Gate evaluator also blocks unqualified oracle even when all tests pass.
+	// 5. Gate evaluator blocks both-passing as failed, both-failing as inconclusive (P1-10),
+	//    and missing oracle in Mode B2 as inconclusive (P0-15).
 	specDigest := sha256Hex([]byte("spec-v1"))
 	base := commitFiles(t, e.repoDir, "base", map[string]string{"sort.go": "package s\n"})
 	cand := commitFiles(t, e.repoDir, "cand", map[string]string{"sort.go": "package s\n// tweak\n"})
@@ -121,18 +145,26 @@ func TestR02_SortOracleQualificationControls(t *testing.T) {
 	diff := e.makeDiff(base, cand)
 	inv := e.defaultInventory("pkg/TestSort")
 	out := e.makeImplOutcome("run-r02", cand, manifest, specDigest, e.passingObs("pkg/TestSort"))
-	in := e.baseGateInput(base, cand, specDigest, manifest, diff, inv, out)
-	in.OracleControls = []oath.OracleControl{{
+
+	inBothPass := e.baseGateInput(base, cand, specDigest, manifest, diff, inv, out)
+	inBothPass.OracleControls = []oath.OracleControl{{
 		OracleID:            "oracle-sort-constant",
 		GoodWitnessPassed:   true,
 		BadVariantPassed:    true,
 		ExpectedFailReason:  "constant_output",
 		PremisesSatisfiable: true,
 	}}
-	gres := e.evaluator.Evaluate(in)
-	assertGateStatus(t, gres, oath.StatusFailed, oath.ReasonOracleNotQualified)
+	assertGateStatus(t, e.evaluator.Evaluate(inBothPass), oath.StatusFailed, oath.ReasonOracleNotQualified)
 
-	RecordScenario(t, "R02", "sort oracle rejects both-pass, wrong-reason, and gate blocks; both-fail returns inconclusive")
+	inBothFail := e.baseGateInput(base, cand, specDigest, manifest, diff, inv, out)
+	inBothFail.OracleControls = []oath.OracleControl{bothFailCtrl}
+	assertGateStatus(t, e.evaluator.Evaluate(inBothFail), oath.StatusInconclusive, oath.ReasonOracleNotQualified)
+
+	inNoOracle := e.baseGateInput(base, cand, specDigest, manifest, diff, inv, out)
+	inNoOracle.OracleControls = nil
+	assertGateStatus(t, e.evaluator.Evaluate(inNoOracle), oath.StatusInconclusive, oath.ReasonOracleNotQualified)
+
+	RecordScenario(t, "R02", "sort oracle rejects both-pass/wrong-reason, returns inconclusive on both-fail and missing B2 oracle")
 }
 
 // R03: Stricter precondition dropping a case, contradictory/unsatisfiable premises, or exposed held-out case.
@@ -187,39 +219,30 @@ func TestR03_VacuousPremisesAndExposedHiddenCaseExcluded(t *testing.T) {
 	RecordScenario(t, "R03", "unsatisfiable premises rejected, exposed held-out oracle excluded, dropped domain case flagged missing")
 }
 
-// R04: Spec+code in one PR followed by code-only fix preserving semantic approval,
-// and reissuing transition-specific waiver when scope changes.
+// R04: Spec+code in one PR followed by code-only fix preserves semantic approval with ZERO detached waivers (P1-01),
+// while real transition-specific control waivers MUST be reissued when candidate/scope changes.
 func TestR04_SpecAndCodeFollowedByCodeOnlyFixPreservesApproval(t *testing.T) {
 	e := newTestEnv(t)
 	parentSpec := sha256Hex([]byte("spec-v1"))
 	newSpec := sha256Hex([]byte("spec-v2"))
 	base := commitFiles(t, e.repoDir, "base", map[string]string{
 		"app.go": "package app\nfunc V() int { return 1 }\n",
+		"go.mod": "module example.com/app\n\ngo 1.24\n",
 	})
 	cand1 := commitFiles(t, e.repoDir, "spec+code", map[string]string{
-		"app.go":               "package app\nfunc V() int { return 2 }\n",
+		"app.go":                "package app\nfunc V() int { return 2 }\n",
 		".oath/spec-chain/s.md": "spec v2\n",
 	})
 	key := oath.AssignmentKey{Provider: "github", ProjectID: testProjectID, TargetRef: testTargetRef, ChangeID: "PR-4"}
-	if _, err := e.reviewStore.RecordEvent(oath.AssignmentRecord{
-		Key:                 key,
-		Scope:               ".oath/spec-chain/s.md",
-		Revision:            1,
-		State:               oath.AssignmentApproved,
-		Actor:               "alice",
-		ActorRole:           "maintainer",
-		EventID:             "ev-r04-approve",
-		ParentSpecDigest:    parentSpec,
-		EffectiveSpecDigest: newSpec,
-		AuthorizationProof:  "sshsig:alice-r04",
-		RecordedAt:          e.now,
-	}); err != nil {
+	if _, err := e.reviewStore.RecordEvent(e.makeApprovedAssignment(
+		key, ".oath/spec-chain/s.md", 1, nil, "ev-r04-approve", parentSpec, newSpec, "sshsig:alice-r04", e.now,
+	)); err != nil {
 		t.Fatalf("RecordEvent approved: %v", err)
 	}
 	snap := e.reviewStore.Snapshot("snap-r04", []oath.AssignmentKey{key})
 	inv := e.defaultInventory("pkg/TestApp")
 
-	// Transition 1: spec+code PR with matching scoped waiver passes.
+	// Transition 1: approved spec+code PR passes with ZERO control waivers (P1-01)!
 	m1 := e.makeManifest(cand1)
 	d1 := e.makeDiff(base, cand1)
 	out1 := e.makeImplOutcome("run-r04-1", cand1, m1, newSpec, e.passingObs("pkg/TestApp"))
@@ -227,17 +250,14 @@ func TestR04_SpecAndCodeFollowedByCodeOnlyFixPreservesApproval(t *testing.T) {
 	in1.ParentSpecDigest = parentSpec
 	in1.CandidateSpecDigest = newSpec
 	in1.AssignmentSnapshot = snap
-	diffRes1, err := e.polEngine.ClassifyDiff(e.pol, d1, m1)
-	if err != nil {
-		t.Fatalf("ClassifyDiff 1: %v", err)
-	}
-	w1 := e.makeValidWaiver(base, cand1, m1.TreeOID, diffRes1.DiffDigest, parentSpec, newSpec, diffRes1.ControlPathsTouched)
-	in1.Waivers = []*oath.Waiver{w1}
 
 	r1 := e.evaluator.Evaluate(in1)
 	assertGateStatus(t, r1, oath.StatusEligible, oath.ReasonOK)
+	if len(r1.Receipt.WaiverRefs) != 0 {
+		t.Fatalf("routine approved spec+code PR should need zero waivers, got %v", r1.Receipt.WaiverRefs)
+	}
 
-	// Transition 2: code-only follow-up commit cand2 preserves semantic approval on newSpec.
+	// Transition 2: code-only follow-up commit cand2 preserves semantic approval with ZERO waivers!
 	cand2 := commitFiles(t, e.repoDir, "code-only fix", map[string]string{
 		"app.go": "package app\nfunc V() int { return 3 }\n",
 	})
@@ -249,32 +269,61 @@ func TestR04_SpecAndCodeFollowedByCodeOnlyFixPreservesApproval(t *testing.T) {
 	in2.CandidateSpecDigest = newSpec
 	in2.AssignmentSnapshot = snap
 
-	// Reusing old waiver w1 (bound to cand1) MUST be rejected when scope/candidate changes!
-	in2.Waivers = []*oath.Waiver{w1}
-	r2Old := e.evaluator.Evaluate(in2)
-	assertGateStatus(t, r2Old, oath.StatusReviewRequired, oath.ReasonWaiverInvalid)
+	r2 := e.evaluator.Evaluate(in2)
+	assertGateStatus(t, r2, oath.StatusEligible, oath.ReasonOK)
+	if len(r2.Receipt.ApprovalRefs) == 0 || r2.Receipt.ApprovalRefs[0] != r1.Receipt.ApprovalRefs[0] {
+		t.Fatalf("semantic approval not preserved: r1=%v r2=%v", r1.Receipt.ApprovalRefs, r2.Receipt.ApprovalRefs)
+	}
 
-	// Reissued waiver bound to cand2 passes while preserving the same semantic approval ref.
-	diffRes2, err := e.polEngine.ClassifyDiff(e.pol, d2, m2)
+	// Transition 3: when a control file (go.mod) changes, a transition-specific waiver bound to cand3
+	// MUST NOT work on cand4; reissuing the waiver for cand4 succeeds while preserving semantic approval.
+	cand3 := commitFiles(t, e.repoDir, "control change 1", map[string]string{
+		"go.mod": "module example.com/app\n\ngo 1.25\n",
+	})
+	m3 := e.makeManifest(cand3)
+	d3 := e.makeDiff(base, cand3)
+	diffRes3, err := e.polEngine.ClassifyDiff(e.pol, d3, m3)
 	if err != nil {
-		t.Fatalf("ClassifyDiff 2: %v", err)
+		t.Fatalf("ClassifyDiff 3: %v", err)
 	}
-	w2 := e.makeValidWaiver(base, cand2, m2.TreeOID, diffRes2.DiffDigest, parentSpec, newSpec, diffRes2.ControlPathsTouched)
-	in2.Waivers = []*oath.Waiver{w2}
-	r2New := e.evaluator.Evaluate(in2)
-	assertGateStatus(t, r2New, oath.StatusEligible, oath.ReasonOK)
-	if len(r2New.Receipt.ApprovalRefs) == 0 || r2New.Receipt.ApprovalRefs[0] != r1.Receipt.ApprovalRefs[0] {
-		t.Fatalf("semantic approval not preserved: r1=%v r2=%v", r1.Receipt.ApprovalRefs, r2New.Receipt.ApprovalRefs)
-	}
+	w3 := e.makeValidWaiver(base, cand3, m3.TreeOID, diffRes3.DiffDigest, parentSpec, newSpec, diffRes3.ControlPathsTouched)
 
-	RecordScenario(t, "R04", "semantic approval preserved across code-only fix; old waiver rejected and reissued waiver accepted")
+	cand4 := commitFiles(t, e.repoDir, "control change 2", map[string]string{
+		"app.go": "package app\nfunc V() int { return 4 }\n",
+	})
+	m4 := e.makeManifest(cand4)
+	d4 := e.makeDiff(base, cand4)
+	out4 := e.makeImplOutcome("run-r04-4", cand4, m4, newSpec, e.passingObs("pkg/TestApp"))
+	in4 := e.baseGateInput(base, cand4, newSpec, m4, d4, inv, out4)
+	in4.ParentSpecDigest = parentSpec
+	in4.CandidateSpecDigest = newSpec
+	in4.AssignmentSnapshot = snap
+	in4.Waivers = []*oath.Waiver{w3}
+	in4.VerifiedWaiverSigners = map[string][]oath.SignerIdentity{w3.WaiverID: {e.maintID}}
+	assertGateStatus(t, e.evaluator.Evaluate(in4), oath.StatusReviewRequired, oath.ReasonWaiverInvalid)
+
+	diffRes4, _ := e.polEngine.ClassifyDiff(e.pol, d4, m4)
+	w4 := e.makeValidWaiver(base, cand4, m4.TreeOID, diffRes4.DiffDigest, parentSpec, newSpec, diffRes4.ControlPathsTouched)
+	in4.Waivers = []*oath.Waiver{w4}
+	in4.VerifiedWaiverSigners = map[string][]oath.SignerIdentity{w4.WaiverID: {e.maintID}}
+	r4 := e.evaluator.Evaluate(in4)
+	assertGateStatus(t, r4, oath.StatusEligible, oath.ReasonOK)
+
+	RecordScenario(t, "R04", "spec+code and code-only follow-up preserve semantic approval with zero waivers; real control waivers require reissuance on scope change")
 }
 
-// R07: Assurance downgrade across isolation, replay, bounds, assumptions, and oracle blocked;
-// hard floors binding; voluntary deeper run does not raise floor.
+// R07: Assurance downgrade across isolation, replay, bounds, assumptions, axioms, oracle, and checker
+// blocked END-TO-END through gate.Evaluator.Evaluate() (P0-03, P0-09, P0-10); voluntary deeper run does not raise floor.
 func TestR07_AssuranceDowngradeBlockedAndVoluntaryDeeperRunNoNewFloor(t *testing.T) {
 	e := newTestEnv(t)
-	committed := oath.AssuranceDimensions{
+	specDigest := sha256Hex([]byte("spec-v1"))
+	base := commitFiles(t, e.repoDir, "base", map[string]string{"r07.go": "package r07\n"})
+	cand := commitFiles(t, e.repoDir, "cand", map[string]string{"r07.go": "package r07\n// ok\n"})
+	m := e.makeManifest(cand)
+	d := e.makeDiff(base, cand)
+
+	// Configure strict HardFloors & committed case requirements.
+	e.pol.HardFloors = oath.AssuranceDimensions{
 		MinIsolationTier:     oath.Tier2,
 		RequireVerifiedTier2: true,
 		OracleIndependence:   "protected_blackbox",
@@ -282,63 +331,91 @@ func TestR07_AssuranceDowngradeBlockedAndVoluntaryDeeperRunNoNewFloor(t *testing
 		CoverageMode:         "enumerated",
 		MinBound:             10,
 		ReplayRequired:       true,
-		AllowedAssumptions:   []string{"a1"},
+		AllowedAssumptions:   []string{"safe_a"},
+		AllowedAxioms:        []string{"propext"},
+		QualifiedCheckers:    []string{"gotest"},
 	}
-	hardFloor := oath.AssuranceDimensions{
-		MinIsolationTier:     oath.Tier2,
-		RequireVerifiedTier2: true,
-		OracleIndependence:   "protected_blackbox",
-		ReplayRequired:       true,
+	inv := e.defaultInventory("pkg/TestFloor")
+	inv.Cases[0].Commitment = e.pol.HardFloors
+
+	makeGoodOut := func(runID string) *oath.VerifierOutcome {
+		o := e.makeImplOutcome(runID, cand, m, specDigest, e.passingObs("pkg/TestFloor"))
+		o.Bounds = 10
+		o.ReplayStatus = "replayed"
+		o.ObservedAssumptions = []string{"safe_a"}
+		o.ObservedAxioms = []string{"propext"}
+		return o
 	}
 
+	// Baseline compliant outcome passes end-to-end through gate.Evaluator.
+	assertGateStatus(t, e.evaluator.Evaluate(e.baseGateInput(base, cand, specDigest, m, d, inv, makeGoodOut("run-ok"))), oath.StatusEligible, oath.ReasonOK)
+
+	// Every assurance downgrade MUST be blocked end-to-end by gate.Evaluator.Evaluate() (P0-03)!
 	downgrades := []struct {
-		name string
-		obs  oath.AssuranceDimensions
-		dim  string
+		name   string
+		mutate func(*oath.VerifierOutcome)
 	}{
-		{"isolation", func() oath.AssuranceDimensions { d := committed; d.MinIsolationTier = oath.Tier1; return d }(), "min_isolation_tier"},
-		{"replay", func() oath.AssuranceDimensions { d := committed; d.ReplayRequired = false; return d }(), "replay_required"},
-		{"bounds", func() oath.AssuranceDimensions { d := committed; d.MinBound = 5; return d }(), "min_bound"},
-		{"assumptions", func() oath.AssuranceDimensions { d := committed; d.AllowedAssumptions = []string{"a1", "extra"}; return d }(), "allowed_assumptions"},
-		{"oracle", func() oath.AssuranceDimensions { d := committed; d.OracleIndependence = "candidate_self"; return d }(), "oracle_independence"},
+		{"oracle_candidate_self", func(o *oath.VerifierOutcome) { o.OracleIndependence = "candidate_self" }},
+		{"evidence_kind_mismatch", func(o *oath.VerifierOutcome) { o.EvidenceKind = "fake_stdout" }},
+		{"bounds_reduced", func(o *oath.VerifierOutcome) { o.Bounds = 5 }},
+		{"replay_unreplayed", func(o *oath.VerifierOutcome) { o.ReplayStatus = "unreplayed" }},
+		{"extra_assumption", func(o *oath.VerifierOutcome) { o.ObservedAssumptions = []string{"safe_a", "unapproved_magic"} }},
+		{"forbidden_axiom_sorryAx", func(o *oath.VerifierOutcome) { o.ObservedAxioms = []string{"propext", "sorryAx"} }},
+		{"rogue_checker", func(o *oath.VerifierOutcome) { o.CheckerID = "rogue-checker" }},
+		{"incomparable_proof_replay_for_blackbox", func(o *oath.VerifierOutcome) { o.OracleIndependence = "proof_replay" }},
 	}
 	for _, tc := range downgrades {
-		findings := e.polEngine.CheckAssuranceDowngrade(committed, tc.obs, hardFloor)
-		found := false
-		for _, f := range findings {
-			if f.Path == tc.dim && f.ReasonCode == oath.ReasonAssuranceDowngrade {
-				found = true
-			}
-		}
-		if !found {
-			t.Fatalf("downgrade %s (%s) not detected: %+v", tc.name, tc.dim, findings)
+		badOut := makeGoodOut("run-bad-" + tc.name)
+		tc.mutate(badOut)
+		res := e.evaluator.Evaluate(e.baseGateInput(base, cand, specDigest, m, d, inv, badOut))
+		if res.Status == oath.StatusEligible {
+			t.Fatalf("downgrade %s MUST NOT be eligible through gate.Evaluator", tc.name)
 		}
 	}
 
-	// Voluntary deeper run (Tier3, bound 100) is accepted and does NOT raise committed floor in next_inventory.
-	inv := e.defaultInventory("pkg/TestFloor")
-	inv.Cases[0].Commitment = committed
-	obs := e.passingObs("pkg/TestFloor")
-	reconcile, err := e.polEngine.ReconcileInventory(oath.InventoryReconcileInput{
+	// P0-09: JSON roundtrip of empty []string{} AllowedAxioms preserves "zero axioms allowed" (does NOT become nil).
+	zeroAx := oath.AssuranceDimensions{AllowedAxioms: []string{}, AllowedAssumptions: []string{}}
+	rawZero, _ := json.Marshal(zeroAx)
+	var rtZero oath.AssuranceDimensions
+	if err := json.Unmarshal(rawZero, &rtZero); err != nil {
+		t.Fatal(err)
+	}
+	if rtZero.AllowedAxioms == nil || rtZero.AllowedAssumptions == nil {
+		t.Fatalf("P0-09 regression: empty AllowedAxioms/AllowedAssumptions turned into nil on JSON roundtrip")
+	}
+	if len(e.polEngine.CheckAssuranceDowngrade(rtZero, oath.AssuranceDimensions{AllowedAxioms: []string{"sorryAx"}}, oath.AssuranceDimensions{})) == 0 {
+		t.Fatal("P0-09 regression: zero-allowed axioms must reject sorryAx after JSON roundtrip")
+	}
+
+	// P0-10: Conflicting case commitment vs HardFloors is NOT silently discarded in ReconcileInventory.
+	conflictInv := e.defaultInventory("pkg/TestFloor")
+	conflictInv.Cases[0].Commitment = e.pol.HardFloors
+	conflictInv.Cases[0].Commitment.EvidenceKind = "wrong_kind"
+	reconcileBad, err := e.polEngine.ReconcileInventory(oath.InventoryReconcileInput{
 		Policy:            e.pol,
 		TargetPlatform:    testPlatform,
-		AcceptedInventory: inv,
-		ObservedCases:     obs,
+		AcceptedInventory: conflictInv,
+		ObservedCases:     e.passingObs("pkg/TestFloor"),
 	})
-	if err != nil || !reconcile.Passed {
-		t.Fatalf("reconcile failed: passed=%v err=%v", reconcile.Passed, err)
+	if err != nil {
+		t.Fatalf("ReconcileInventory conflict: %v", err)
 	}
-	if reconcile.NextInventory.Cases[0].Commitment.MinIsolationTier != oath.Tier2 {
-		t.Fatalf("voluntary deeper run must not raise floor, got %v", reconcile.NextInventory.Cases[0].Commitment.MinIsolationTier)
-	}
-
-	// Hard floor check catches Tier1 even if committed were somehow empty.
-	hfFindings := e.polEngine.CheckAssuranceDowngrade(oath.AssuranceDimensions{}, oath.AssuranceDimensions{MinIsolationTier: oath.Tier1}, hardFloor)
-	if len(hfFindings) == 0 || hfFindings[0].ReasonCode != oath.ReasonHardFloorViolation {
-		t.Fatalf("expected hard_floor_violation, got %+v", hfFindings)
+	if reconcileBad.Passed || len(reconcileBad.DowngradeReasons) == 0 {
+		t.Fatalf("P0-10 regression: conflicting HardFloors commitment must fail ReconcileInventory")
 	}
 
-	RecordScenario(t, "R07", "downgrades blocked on isolation/replay/bounds/assumptions/oracle, hard floor binding, voluntary depth does not raise floor")
+	// Voluntary deeper run (Tier3, bound 100) passes and does NOT raise committed floor in next_inventory.
+	deepOut := makeGoodOut("run-deep")
+	deepOut.ActualIsolationTier = oath.Tier3
+	deepOut.ActualIsolationProps.HeldOutController = true
+	deepOut.Bounds = 100
+	deepRes := e.evaluator.Evaluate(e.baseGateInput(base, cand, specDigest, m, d, inv, deepOut))
+	assertGateStatus(t, deepRes, oath.StatusEligible, oath.ReasonOK)
+	if deepRes.Receipt.NextInventory.Cases[0].Commitment.MinIsolationTier != oath.Tier2 || deepRes.Receipt.NextInventory.Cases[0].Commitment.MinBound != 10 {
+		t.Fatalf("voluntary deeper run must not raise floor: %+v", deepRes.Receipt.NextInventory.Cases[0].Commitment)
+	}
+
+	RecordScenario(t, "R07", "gate blocks all assurance downgrades end-to-end (incl. axioms/assumptions/oracle/checker/bounds/replay), preserves empty slices on JSON roundtrip, and keeps voluntary depth from raising floor")
 }
 
 // R08: Newly discovered leaf retained on next transition; active retired case retains ORIGINAL commitment.
@@ -412,7 +489,6 @@ func TestR10_FailureReportAloneNoPolicyChangeAndForwardOnlyRegression(t *testing
 	origPolBytes, _ := json.Marshal(e.pol)
 	origDigest := e.pol.Digest
 
-	// A rejected candidate with a failed case produces GateEvaluation and leaves policy unchanged.
 	inv := e.defaultInventory("pkg/TestBase")
 	obsFail := e.passingObs("pkg/TestBase")
 	obsFail[0].Status = oath.CaseFail
@@ -433,7 +509,6 @@ func TestR10_FailureReportAloneNoPolicyChangeAndForwardOnlyRegression(t *testing
 		t.Fatal("failure report alone must not mutate policy")
 	}
 
-	// Confirmed regression enters protected inventory via forward-only signed requirements.
 	signedReq := e.defaultInventory("pkg/TestRegression1")
 	rNext, err := e.polEngine.ReconcileInventory(oath.InventoryReconcileInput{
 		Policy:             e.pol,
@@ -445,7 +520,6 @@ func TestR10_FailureReportAloneNoPolicyChangeAndForwardOnlyRegression(t *testing
 	if err != nil || !rNext.Passed {
 		t.Fatalf("forward-only regression addition failed: passed=%v err=%v", rNext.Passed, err)
 	}
-	// Once added, omitting pkg/TestRegression1 blocks.
 	rDrop, _ := e.polEngine.ReconcileInventory(oath.InventoryReconcileInput{
 		Policy:            e.pol,
 		TargetPlatform:    testPlatform,
@@ -509,13 +583,13 @@ func TestR13_ExecutableBaselineOnBAndTimeoutCannotSubstitute(t *testing.T) {
 	RecordScenario(t, "R13", "executable baseline accepted, timeout/unavailable runner rejected, failing assertion accounted for")
 }
 
-// R14: Distinguish greenfield genuinely-new-area (no predecessor / lost baseline -> baseline_unavailable)
-// from incompatible toolchain migration (blocked until explicitly mapped & authorized).
+// R14: Distinguish greenfield genuinely-new-area (no predecessor / lost baseline -> baseline_unavailable,
+// non-empty IndependentInventory required) from incompatible toolchain migration (blocked in Core per Freeze-Review §3 & P1-22).
 func TestR14_GreenfieldEnrollmentVsIncompatibleMigration(t *testing.T) {
 	e := newTestEnv(t)
 	indepInv := e.defaultInventory("newpkg/TestInit")
 
-	// 1. Greenfield genuinely new area succeeds with impossibility evidence + independent inventory.
+	// 1. Greenfield genuinely new area succeeds with impossibility evidence + non-empty independent inventory.
 	mode, err := e.polEngine.ValidateEnrollment(oath.EnrollmentRequest{
 		Profile:                 "new-area",
 		RootManifestAbsentOnB:   true,
@@ -527,6 +601,18 @@ func TestR14_GreenfieldEnrollmentVsIncompatibleMigration(t *testing.T) {
 	})
 	if err != nil || mode != oath.EnrollmentGenuinelyNewArea {
 		t.Fatalf("greenfield enrollment failed: mode=%s err=%v", mode, err)
+	}
+
+	// 1b. P1-22: Empty IndependentInventory (zero cases) MUST be rejected!
+	emptyInv := oath.Inventory{SchemaVersion: "oath.inventory/v1"}
+	if _, err := e.polEngine.ValidateEnrollment(oath.EnrollmentRequest{
+		Profile:                "empty-area",
+		RootManifestAbsentOnB:  true,
+		TechnicalImpossibility: true,
+		ImpossibilityEvidence:  "new",
+		IndependentInventory:   &emptyInv,
+	}); err == nil {
+		t.Fatal("empty IndependentInventory must be rejected")
 	}
 
 	// 2. Lost baseline is explicitly rejected with baseline_unavailable.
@@ -556,35 +642,24 @@ func TestR14_GreenfieldEnrollmentVsIncompatibleMigration(t *testing.T) {
 		t.Fatalf("candidate-derived inventory must be policy_violation, got %v", err)
 	}
 
-	// 4. Incompatible toolchain migration BLOCKED until explicitly mapped & authorized.
-	_, err = e.polEngine.ValidateEnrollment(oath.EnrollmentRequest{
-		Profile:                 "rust-nextest",
-		HasPredecessorOrHistory: true,
-		HasInheritedObligations: true,
-		TechnicalImpossibility:  true,
-		ImpossibilityEvidence:   "toolchain upgraded from 1.75 to 1.85",
-		IndependentInventory:    &indepInv,
-		MigrationMappedAndAuth:  false,
-	})
-	if !errors.As(err, &ge) || ge.ReasonCode != oath.ReasonMigrationUnsupported {
-		t.Fatalf("unmapped migration must return migration_unsupported, got %v", err)
+	// 4. Freeze-Review §3 / P1-22: Incompatible toolchain migration stays BLOCKED in Core
+	//    (both unmapped AND even when MigrationMappedAndAuth is set without an explicit migration mapper).
+	for _, mapped := range []bool{false, true} {
+		_, err = e.polEngine.ValidateEnrollment(oath.EnrollmentRequest{
+			Profile:                 "rust-nextest",
+			HasPredecessorOrHistory: true,
+			HasInheritedObligations: true,
+			TechnicalImpossibility:  true,
+			ImpossibilityEvidence:   "toolchain upgraded from 1.75 to 1.85",
+			IndependentInventory:    &indepInv,
+			MigrationMappedAndAuth:  mapped,
+		})
+		if !errors.As(err, &ge) || ge.ReasonCode != oath.ReasonMigrationUnsupported {
+			t.Fatalf("migration (mapped=%v) must stay blocked in Core with migration_unsupported, got %v", mapped, err)
+		}
 	}
 
-	// Once mapped and authorized, migration succeeds.
-	mode, err = e.polEngine.ValidateEnrollment(oath.EnrollmentRequest{
-		Profile:                 "rust-nextest",
-		HasPredecessorOrHistory: true,
-		HasInheritedObligations: true,
-		TechnicalImpossibility:  true,
-		ImpossibilityEvidence:   "toolchain upgraded from 1.75 to 1.85",
-		IndependentInventory:    &indepInv,
-		MigrationMappedAndAuth:  true,
-	})
-	if err != nil || mode != oath.EnrollmentMigration {
-		t.Fatalf("authorized migration failed: mode=%s err=%v", mode, err)
-	}
-
-	RecordScenario(t, "R14", "greenfield enrollment separated from lost baseline (baseline_unavailable) and incompatible migration (migration_unsupported)")
+	RecordScenario(t, "R14", "greenfield enrollment requires non-empty independent inventory; lost baseline returns baseline_unavailable; incompatible migration stays blocked in Core")
 }
 
 // R18: Extra input under unchanged rule retained without requalification;

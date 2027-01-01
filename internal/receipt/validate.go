@@ -8,8 +8,8 @@ import (
 	"github.com/Code000-211/oath/pkg/oath"
 )
 
-// ValidateVerifierOutcome strictly validates Record 1 (R36, R45, R46):
-//   - rejects duplicate JSON keys and unknown fields
+// ValidateVerifierOutcome strictly validates Record 1 (R36, R45, R46, P0-02, P0-04):
+//   - rejects duplicate / case-variant JSON keys and unknown fields
 //   - validates SchemaVersionVerifierOutcome and the complete shared mandatory header
 //   - enforces explicit nullable execution_error (absent != null)
 //   - validates salt and observable_inputs_digest whenever expected values are non-empty
@@ -50,6 +50,7 @@ func ValidateVerifierOutcome(raw []byte, expectedSalt, expectedObservableDigest 
 		{"profile", out.Profile},
 		{"trust_domain", out.TrustDomain},
 		{"evidence_kind", out.EvidenceKind},
+		{"oracle_independence", out.OracleIndependence},
 		{"replay_status", out.ReplayStatus},
 		{"domain_verdict", string(out.DomainVerdict)},
 	}
@@ -57,6 +58,9 @@ func ValidateVerifierOutcome(raw []byte, expectedSalt, expectedObservableDigest 
 		if strings.TrimSpace(field.val) == "" {
 			return nil, oath.NewGateError(oath.StatusPolicyViolation, oath.ReasonInvalidSignatureOrSchema, fmt.Sprintf("missing mandatory verifier outcome header field %q", field.name), false, nil)
 		}
+	}
+	if !isLowerHex64(out.ManifestDigest) {
+		return nil, oath.NewGateError(oath.StatusPolicyViolation, oath.ReasonInvalidSignatureOrSchema, "verifier outcome manifest_digest must be a 64-hex sha256 digest", false, nil)
 	}
 
 	switch out.ReplayStatus {
@@ -103,6 +107,18 @@ func ValidateVerifierOutcome(raw []byte, expectedSalt, expectedObservableDigest 
 			strings.TrimSpace(out.Implementation.CandidateTree) == "" {
 			return nil, oath.NewGateError(oath.StatusPolicyViolation, oath.ReasonInvalidSignatureOrSchema, "implementation outcome missing producing_commit or candidate_tree", false, nil)
 		}
+		if !isLowerHex64(out.Implementation.SourceManifest.Digest) {
+			return nil, oath.NewGateError(oath.StatusPolicyViolation, oath.ReasonInvalidSignatureOrSchema, "implementation outcome missing valid 64-hex source_manifest.digest", false, nil)
+		}
+		if out.Implementation.SourceManifest.Digest != out.ManifestDigest {
+			return nil, oath.NewGateError(oath.StatusPolicyViolation, oath.ReasonInvalidSignatureOrSchema, "implementation outcome source_manifest.digest does not match manifest_digest", false, nil)
+		}
+		if strings.TrimSpace(out.Implementation.TestedObjectDigest) == "" {
+			return nil, oath.NewGateError(oath.StatusPolicyViolation, oath.ReasonInvalidSignatureOrSchema, "implementation outcome missing tested_object_digest", false, nil)
+		}
+		if strings.TrimSpace(out.Implementation.EffectiveConfigDigest) == "" {
+			return nil, oath.NewGateError(oath.StatusPolicyViolation, oath.ReasonInvalidSignatureOrSchema, "implementation outcome missing effective_config_digest", false, nil)
+		}
 	default:
 		return nil, oath.NewGateError(oath.StatusPolicyViolation, oath.ReasonSubjectKindMismatch, fmt.Sprintf("invalid subject_kind %q", out.SubjectKind), false, nil)
 	}
@@ -110,7 +126,8 @@ func ValidateVerifierOutcome(raw []byte, expectedSalt, expectedObservableDigest 
 	return &out, nil
 }
 
-// ValidateAdmissionReceipt strictly validates Record 3 (R36, R46, Freeze-Review §2B).
+// ValidateAdmissionReceipt strictly validates Record 3 (R36, R46, Freeze-Review §2B, P1-13).
+// AdmissionReceipt is restricted exclusively to StatusEligible and StatusLanded.
 func ValidateAdmissionReceipt(raw []byte) (*oath.AdmissionReceipt, error) {
 	var rec oath.AdmissionReceipt
 	if err := DecodeStrictJSON(raw, &rec); err != nil {
@@ -143,32 +160,40 @@ func ValidateAdmissionReceipt(raw []byte) (*oath.AdmissionReceipt, error) {
 			return nil, oath.NewGateError(oath.StatusPolicyViolation, oath.ReasonInvalidSignatureOrSchema, fmt.Sprintf("missing mandatory admission receipt field %q", field.name), false, nil)
 		}
 	}
-
-	switch rec.Status {
-	case oath.StatusEligible, oath.StatusLanded, oath.StatusFailed, oath.StatusReviewRequired, oath.StatusInconclusive, oath.StatusStale, oath.StatusPolicyViolation:
-	default:
-		return nil, oath.NewGateError(oath.StatusPolicyViolation, oath.ReasonInvalidSignatureOrSchema, fmt.Sprintf("invalid admission status %q", rec.Status), false, nil)
+	if rec.View.BaseCommit != rec.BaseCommit {
+		return nil, oath.NewGateError(oath.StatusPolicyViolation, oath.ReasonInvalidSignatureOrSchema, "admission receipt view.base_commit must match base_commit", false, nil)
+	}
+	if rec.IssuedAt.IsZero() {
+		return nil, oath.NewGateError(oath.StatusPolicyViolation, oath.ReasonInvalidSignatureOrSchema, "admission receipt issued_at must be set", false, nil)
 	}
 
-	if rec.Status == oath.StatusEligible {
-		if rec.ExpectedSpecDigest != rec.ActualSpecDigest {
-			return nil, oath.NewGateError(oath.StatusPolicyViolation, oath.ReasonSpecMismatch, "eligible admission receipt requires expected_spec_digest == actual_spec_digest", false, nil)
-		}
-		if len(rec.SealedGroupIDs) == 0 || len(rec.SealedRunIDs) == 0 {
-			return nil, oath.NewGateError(oath.StatusPolicyViolation, oath.ReasonInvalidSignatureOrSchema, "eligible admission receipt requires non-empty sealed_group_ids and sealed_run_ids", false, nil)
-		}
-		if len(rec.ImplEvidenceDigests) == 0 {
-			return nil, oath.NewGateError(oath.StatusPolicyViolation, oath.ReasonInvalidSignatureOrSchema, "eligible admission receipt requires non-empty impl_evidence_digests", false, nil)
-		}
-		if strings.TrimSpace(rec.ExpectedInventory.SchemaVersion) == "" || len(rec.ExpectedInventory.Cases) == 0 {
-			return nil, oath.NewGateError(oath.StatusPolicyViolation, oath.ReasonInvalidSignatureOrSchema, "eligible admission receipt requires non-empty expected_inventory", false, nil)
-		}
-		if len(rec.ObservedCases) == 0 {
-			return nil, oath.NewGateError(oath.StatusPolicyViolation, oath.ReasonInvalidSignatureOrSchema, "eligible admission receipt requires non-empty observed_cases", false, nil)
-		}
-		if strings.TrimSpace(rec.NextInventory.SchemaVersion) == "" || len(rec.NextInventory.Cases) == 0 {
-			return nil, oath.NewGateError(oath.StatusPolicyViolation, oath.ReasonInvalidSignatureOrSchema, "eligible admission receipt requires non-empty next_inventory", false, nil)
-		}
+	// Record 3 carries ONLY terminal eligible/landed states (P1-13).
+	switch rec.Status {
+	case oath.StatusEligible, oath.StatusLanded:
+	default:
+		return nil, oath.NewGateError(oath.StatusPolicyViolation, oath.ReasonInvalidSignatureOrSchema, fmt.Sprintf("admission receipt status %q invalid (only eligible/landed allowed)", rec.Status), false, nil)
+	}
+
+	if rec.ExpectedSpecDigest != rec.ActualSpecDigest {
+		return nil, oath.NewGateError(oath.StatusPolicyViolation, oath.ReasonSpecMismatch, "admission receipt requires expected_spec_digest == actual_spec_digest", false, nil)
+	}
+	if len(rec.RequiredProfiles) == 0 || len(rec.RequiredVerifiers) == 0 {
+		return nil, oath.NewGateError(oath.StatusPolicyViolation, oath.ReasonInvalidSignatureOrSchema, "admission receipt requires non-empty required_profiles and required_verifiers", false, nil)
+	}
+	if len(rec.SealedGroupIDs) == 0 || len(rec.SealedRunIDs) == 0 {
+		return nil, oath.NewGateError(oath.StatusPolicyViolation, oath.ReasonInvalidSignatureOrSchema, "admission receipt requires non-empty sealed_group_ids and sealed_run_ids", false, nil)
+	}
+	if len(rec.ImplEvidenceDigests) == 0 {
+		return nil, oath.NewGateError(oath.StatusPolicyViolation, oath.ReasonInvalidSignatureOrSchema, "admission receipt requires non-empty impl_evidence_digests", false, nil)
+	}
+	if strings.TrimSpace(rec.ExpectedInventory.SchemaVersion) == "" || len(rec.ExpectedInventory.Cases) == 0 {
+		return nil, oath.NewGateError(oath.StatusPolicyViolation, oath.ReasonInvalidSignatureOrSchema, "admission receipt requires non-empty expected_inventory", false, nil)
+	}
+	if len(rec.ObservedCases) == 0 {
+		return nil, oath.NewGateError(oath.StatusPolicyViolation, oath.ReasonInvalidSignatureOrSchema, "admission receipt requires non-empty observed_cases", false, nil)
+	}
+	if strings.TrimSpace(rec.NextInventory.SchemaVersion) == "" || len(rec.NextInventory.Cases) == 0 {
+		return nil, oath.NewGateError(oath.StatusPolicyViolation, oath.ReasonInvalidSignatureOrSchema, "admission receipt requires non-empty next_inventory", false, nil)
 	}
 
 	return &rec, nil
@@ -220,10 +245,22 @@ func ValidateGateEvaluation(raw []byte) (*oath.GateEvaluation, error) {
 	return &ev, nil
 }
 
-// ValidateWaiver validates a detached, transition-specific exception envelope (R47).
-func ValidateWaiver(waiver *oath.Waiver, pol *oath.Policy, baseCommit, candCommit, treeDigest, diffDigest string, now time.Time) error {
-	if waiver == nil || pol == nil {
-		return oath.NewGateError(oath.StatusPolicyViolation, oath.ReasonWaiverInvalid, "waiver and policy must not be nil", false, nil)
+// AllowedWaiverRoles defines the strict role allowlist for waiver signers (P0-12).
+var AllowedWaiverRoles = map[string]bool{
+	"maintainer": true,
+	"publisher":  true,
+	"owner":      true,
+	"security":   true,
+}
+
+// ValidateWaiverStructure validates standalone structural and semantic invariants
+// of a waiver even when policy/transition context is not yet supplied (P1-19).
+func ValidateWaiverStructure(waiver *oath.Waiver, now time.Time) error {
+	if waiver == nil {
+		return oath.NewGateError(oath.StatusPolicyViolation, oath.ReasonWaiverInvalid, "waiver must not be nil", false, nil)
+	}
+	if now.IsZero() {
+		now = time.Now().UTC()
 	}
 	if waiver.SchemaVersion != oath.SchemaVersionWaiver {
 		return oath.NewGateError(oath.StatusPolicyViolation, oath.ReasonWaiverInvalid, fmt.Sprintf("invalid waiver schema_version %q, want %q", waiver.SchemaVersion, oath.SchemaVersionWaiver), false, nil)
@@ -239,10 +276,10 @@ func ValidateWaiver(waiver *oath.Waiver, pol *oath.Policy, baseCommit, candCommi
 		return oath.NewGateError(oath.StatusPolicyViolation, oath.ReasonWaiverInvalid, "waiver missing required metadata or identity fields", false, nil)
 	}
 
+	// Strict role allowlist (P0-12): never allow agent/bot/service/verifier/arbitrary strings.
 	role := strings.ToLower(strings.TrimSpace(waiver.SignerRole))
-	switch role {
-	case "agent", "service", "workload", "bot":
-		return oath.NewGateError(oath.StatusPolicyViolation, oath.ReasonWaiverInvalid, fmt.Sprintf("waiver cannot be signed by role %q", waiver.SignerRole), false, nil)
+	if !AllowedWaiverRoles[role] {
+		return oath.NewGateError(oath.StatusPolicyViolation, oath.ReasonWaiverInvalid, fmt.Sprintf("waiver signer_role %q is not in authorized human role allowlist", waiver.SignerRole), false, nil)
 	}
 
 	perm := strings.ToLower(strings.TrimSpace(waiver.PermittedChange))
@@ -252,12 +289,45 @@ func ValidateWaiver(waiver *oath.Waiver, pol *oath.Policy, baseCommit, candCommi
 	if len(waiver.AffectedCases) == 0 && len(waiver.AffectedControls) == 0 {
 		return oath.NewGateError(oath.StatusPolicyViolation, oath.ReasonWaiverInvalid, "waiver must specify at least one affected case or control", false, nil)
 	}
+	// Reject wildcard / generic entries inside AffectedCases or AffectedControls (P0-05).
+	for _, c := range waiver.AffectedCases {
+		norm := strings.ToLower(strings.TrimSpace(c))
+		if norm == "" || norm == "*" || norm == "all" || norm == "any" || norm == "generic" {
+			return oath.NewGateError(oath.StatusPolicyViolation, oath.ReasonWaiverInvalid, fmt.Sprintf("waiver affected_cases contains generic entry %q", c), false, nil)
+		}
+	}
+	for _, c := range waiver.AffectedControls {
+		norm := strings.ToLower(strings.TrimSpace(c))
+		if norm == "" || norm == "*" || norm == "all" || norm == "any" || norm == "generic" {
+			return oath.NewGateError(oath.StatusPolicyViolation, oath.ReasonWaiverInvalid, fmt.Sprintf("waiver affected_controls contains generic entry %q", c), false, nil)
+		}
+	}
 
 	if waiver.ExpiresAt == nil {
 		return oath.NewGateError(oath.StatusPolicyViolation, oath.ReasonWaiverInvalid, "waiver must declare an explicit expiration timestamp", false, nil)
 	}
 	if !now.Before(*waiver.ExpiresAt) {
 		return oath.NewGateError(oath.StatusPolicyViolation, oath.ReasonWaiverExpired, "waiver has expired", false, nil)
+	}
+
+	if !waiver.DistinctFromMeaning {
+		return oath.NewGateError(oath.StatusPolicyViolation, oath.ReasonWaiverInvalid, "waiver must be explicitly distinct from meaning approval", false, nil)
+	}
+
+	if floor := attemptedHardFloorWaiver(waiver.PermittedChange, waiver.AffectedControls); floor != "" {
+		return oath.NewGateError(oath.StatusPolicyViolation, oath.ReasonHardFloorViolation, fmt.Sprintf("waiver cannot relax hard floor %q", floor), false, nil)
+	}
+
+	return nil
+}
+
+// ValidateWaiver validates a detached, transition-specific exception envelope (R47, P0-05, P0-12).
+func ValidateWaiver(waiver *oath.Waiver, pol *oath.Policy, baseCommit, candCommit, treeDigest, diffDigest string, now time.Time) error {
+	if waiver == nil || pol == nil {
+		return oath.NewGateError(oath.StatusPolicyViolation, oath.ReasonWaiverInvalid, "waiver and policy must not be nil", false, nil)
+	}
+	if err := ValidateWaiverStructure(waiver, now); err != nil {
+		return err
 	}
 
 	if waiver.ProjectID != pol.ProjectID ||
@@ -269,8 +339,9 @@ func ValidateWaiver(waiver *oath.Waiver, pol *oath.Policy, baseCommit, candCommi
 		return oath.NewGateError(oath.StatusPolicyViolation, oath.ReasonWaiverInvalid, "waiver target binding does not match (project, ref, base, candidate, tree, diff)", false, nil)
 	}
 
-	if !waiver.DistinctFromMeaning {
-		return oath.NewGateError(oath.StatusPolicyViolation, oath.ReasonWaiverInvalid, "waiver must be explicitly distinct from meaning approval", false, nil)
+	// Bind waiver to active policy digest when present (P0-12).
+	if pol.Digest != "" && waiver.OldPolicyDigest != pol.Digest {
+		return oath.NewGateError(oath.StatusPolicyViolation, oath.ReasonWaiverInvalid, fmt.Sprintf("waiver old_policy_digest %q does not match active policy digest %q", waiver.OldPolicyDigest, pol.Digest), false, nil)
 	}
 
 	if pol.RequirePersonalSig && strings.TrimSpace(waiver.PersonalProofRef) == "" {
@@ -287,10 +358,57 @@ func ValidateWaiver(waiver *oath.Waiver, pol *oath.Policy, baseCommit, candCommi
 		return oath.NewGateError(oath.StatusPolicyViolation, oath.ReasonWaiverInvalid, fmt.Sprintf("waiver quorum %d below required %d", len(uniqueQuorum), pol.RequiredReviewQuorum), false, nil)
 	}
 
-	if floor := attemptedHardFloorWaiver(waiver.PermittedChange, waiver.AffectedControls); floor != "" {
-		return oath.NewGateError(oath.StatusPolicyViolation, oath.ReasonHardFloorViolation, fmt.Sprintf("waiver cannot relax hard floor %q", floor), false, nil)
-	}
+	return nil
+}
 
+// ValidateWaiverCryptoContext enforces cryptographic signer binding, multi-signature
+// quorum count, and policy/spec digest consistency on top of ValidateWaiver (P0-12).
+func ValidateWaiverCryptoContext(
+	waiver *oath.Waiver,
+	pol *oath.Policy,
+	baseCommit, candCommit, treeDigest, diffDigest string,
+	parentSpecDigest, actualSpecDigest, proposedPolicyDigest string,
+	verifiedSigners []oath.SignerIdentity,
+	now time.Time,
+) error {
+	if err := ValidateWaiver(waiver, pol, baseCommit, candCommit, treeDigest, diffDigest, now); err != nil {
+		return err
+	}
+	if proposedPolicyDigest != "" && waiver.NewPolicyDigest != proposedPolicyDigest {
+		return oath.NewGateError(oath.StatusPolicyViolation, oath.ReasonWaiverInvalid, "waiver new_policy_digest does not match proposed policy digest", false, nil)
+	}
+	if parentSpecDigest != "" && waiver.OldSpecDigest != parentSpecDigest {
+		return oath.NewGateError(oath.StatusPolicyViolation, oath.ReasonWaiverInvalid, "waiver old_spec_digest does not match protected parent spec digest", false, nil)
+	}
+	if actualSpecDigest != "" && waiver.NewSpecDigest != actualSpecDigest {
+		return oath.NewGateError(oath.StatusPolicyViolation, oath.ReasonWaiverInvalid, "waiver new_spec_digest does not match actual candidate spec digest", false, nil)
+	}
+	if len(verifiedSigners) > 0 {
+		distinct := make(map[string]oath.SignerIdentity, len(verifiedSigners))
+		primaryMatched := false
+		for _, s := range verifiedSigners {
+			if s.Revoked || !AllowedWaiverRoles[strings.ToLower(strings.TrimSpace(s.Role))] {
+				continue
+			}
+			distinct[s.Principal] = s
+			if s.Principal == waiver.SignerID && strings.EqualFold(s.Role, waiver.SignerRole) {
+				primaryMatched = true
+			}
+		}
+		if !primaryMatched {
+			return oath.NewGateError(oath.StatusPolicyViolation, oath.ReasonWaiverInvalid, fmt.Sprintf("waiver signer_id %q (role %q) not matched by verified cryptographic signer", waiver.SignerID, waiver.SignerRole), false, nil)
+		}
+		minQ := int(pol.RequiredReviewQuorum)
+		if minQ < 1 {
+			minQ = 1
+		}
+		if len(distinct) < minQ {
+			return oath.NewGateError(oath.StatusPolicyViolation, oath.ReasonWaiverInvalid, fmt.Sprintf("cryptographically verified waiver signer quorum %d below required %d", len(distinct), minQ), false, nil)
+		}
+		if pol.RequirePersonalSig && !primaryMatched {
+			return oath.NewGateError(oath.StatusPolicyViolation, oath.ReasonWaiverInvalid, "personal cryptographic signer verification required", false, nil)
+		}
+	}
 	return nil
 }
 

@@ -13,6 +13,7 @@ import (
 	"encoding/pem"
 	"fmt"
 	"strings"
+	"time"
 
 	"github.com/Code000-211/oath/pkg/oath"
 )
@@ -111,6 +112,9 @@ func VerifySSHSIG(sigPEM []byte, pub ed25519.PublicKey, namespace string, msg []
 	}
 	if block.Type != sshsigPEMType {
 		return oath.NewGateError(oath.StatusPolicyViolation, oath.ReasonInvalidSignatureOrSchema, fmt.Sprintf("unexpected PEM block type %q", block.Type), false, nil)
+	}
+	if len(block.Headers) != 0 {
+		return oath.NewGateError(oath.StatusPolicyViolation, oath.ReasonInvalidSignatureOrSchema, "unexpected PEM headers in SSHSIG block", false, nil)
 	}
 
 	r := &sshReader{data: block.Bytes}
@@ -234,6 +238,9 @@ func ParseAllowedSigners(raw []byte) ([]oath.SignerIdentity, error) {
 		var principalParts []string
 		var role string
 		var revoked bool
+		var namespaces []string
+		var validAfter *time.Time
+		var validBefore *time.Time
 
 		for _, item := range splitCommaRespectingQuotes(principalsField) {
 			part := strings.TrimSpace(item)
@@ -261,7 +268,33 @@ func ParseAllowedSigners(raw []byte) ([]oath.SignerIdentity, error) {
 				case strings.EqualFold(part, "revoked") || strings.EqualFold(part, "revoked=true"):
 					revoked = true
 				case strings.HasPrefix(part, "namespaces="):
-					// Valid OpenSSH allowed_signers option; recognized cleanly.
+					val := strings.Trim(strings.TrimPrefix(part, "namespaces="), `"`)
+					for _, ns := range strings.Split(val, ",") {
+						ns = strings.TrimSpace(ns)
+						if ns == "" || ns == "*" {
+							return nil, oath.NewGateError(oath.StatusPolicyViolation, oath.ReasonInvalidSignatureOrSchema, fmt.Sprintf("allowed_signers line %d: invalid namespace entry %q", lineNo+1, ns), false, nil)
+						}
+						namespaces = append(namespaces, ns)
+					}
+					if len(namespaces) == 0 {
+						return nil, oath.NewGateError(oath.StatusPolicyViolation, oath.ReasonInvalidSignatureOrSchema, fmt.Sprintf("allowed_signers line %d: empty namespaces option", lineNo+1), false, nil)
+					}
+				case strings.HasPrefix(part, "valid-after="):
+					val := strings.Trim(strings.TrimPrefix(part, "valid-after="), `"`)
+					ts, err := parseAllowedSignersTime(val)
+					if err != nil {
+						return nil, oath.NewGateError(oath.StatusPolicyViolation, oath.ReasonInvalidSignatureOrSchema, fmt.Sprintf("allowed_signers line %d: invalid valid-after %q", lineNo+1, val), false, err)
+					}
+					validAfter = &ts
+				case strings.HasPrefix(part, "valid-before="):
+					val := strings.Trim(strings.TrimPrefix(part, "valid-before="), `"`)
+					ts, err := parseAllowedSignersTime(val)
+					if err != nil {
+						return nil, oath.NewGateError(oath.StatusPolicyViolation, oath.ReasonInvalidSignatureOrSchema, fmt.Sprintf("allowed_signers line %d: invalid valid-before %q", lineNo+1, val), false, err)
+					}
+					validBefore = &ts
+				default:
+					return nil, oath.NewGateError(oath.StatusPolicyViolation, oath.ReasonInvalidSignatureOrSchema, fmt.Sprintf("allowed_signers line %d: unsupported option %q", lineNo+1, part), false, nil)
 				}
 			}
 		}
@@ -270,14 +303,36 @@ func ParseAllowedSigners(raw []byte) ([]oath.SignerIdentity, error) {
 		}
 
 		signers = append(signers, oath.SignerIdentity{
-			Principal: strings.Join(principalParts, ","),
-			Role:      role,
-			PublicKey: canonicalPubLine,
-			KeyID:     keyID,
-			Revoked:   revoked,
+			Principal:   strings.Join(principalParts, ","),
+			Role:        role,
+			PublicKey:   canonicalPubLine,
+			KeyID:       keyID,
+			Revoked:     revoked,
+			Namespaces:  namespaces,
+			ValidAfter:  validAfter,
+			ValidBefore: validBefore,
 		})
 	}
 	return signers, nil
+}
+
+func parseAllowedSignersTime(raw string) (time.Time, error) {
+	raw = strings.TrimSpace(raw)
+	layouts := []string{
+		time.RFC3339,
+		"20060102150405Z",
+		"200601021504Z",
+		"20060102Z",
+		"20060102150405",
+		"200601021504",
+		"20060102",
+	}
+	for _, layout := range layouts {
+		if ts, err := time.ParseInLocation(layout, raw, time.UTC); err == nil {
+			return ts.UTC(), nil
+		}
+	}
+	return time.Time{}, fmt.Errorf("unrecognized timestamp %q", raw)
 }
 
 func isSSHKeyType(tok string) bool {

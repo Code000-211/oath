@@ -1,188 +1,13 @@
 package policy
 
 import (
-	"bytes"
-	"crypto/sha256"
-	"encoding/hex"
-	"encoding/json"
-	"errors"
-	"fmt"
-	"io"
 	"path"
-	"sort"
 	"strings"
 	"unicode"
 	"unicode/utf8"
-
-	"github.com/Code000-211/oath/pkg/oath"
 )
 
-func sha256Hex(data []byte) string {
-	sum := sha256.Sum256(data)
-	return hex.EncodeToString(sum[:])
-}
-
-// rejectDuplicateJSONKeys walks the JSON token stream recursively and rejects
-// duplicate object keys at any nesting depth as well as trailing non-whitespace tokens.
-func rejectDuplicateJSONKeys(raw []byte) error {
-	if len(bytes.TrimSpace(raw)) == 0 {
-		return oath.NewGateError(oath.StatusPolicyViolation, oath.ReasonInvalidSignatureOrSchema,
-			"empty JSON input", false, nil)
-	}
-	dec := json.NewDecoder(bytes.NewReader(raw))
-	dec.UseNumber()
-	if err := walkJSONValue(dec); err != nil {
-		return err
-	}
-	// Ensure no trailing tokens exist.
-	tok, err := dec.Token()
-	if err != io.EOF {
-		return oath.NewGateError(oath.StatusPolicyViolation, oath.ReasonInvalidSignatureOrSchema,
-			fmt.Sprintf("unexpected trailing JSON token %v", tok), false, err)
-	}
-	return nil
-}
-
-func walkJSONValue(dec *json.Decoder) error {
-	tok, err := dec.Token()
-	if err != nil {
-		return oath.NewGateError(oath.StatusPolicyViolation, oath.ReasonInvalidSignatureOrSchema,
-			"invalid JSON syntax", false, err)
-	}
-	delim, ok := tok.(json.Delim)
-	if !ok {
-		return nil
-	}
-	switch delim {
-	case '{':
-		seen := make(map[string]struct{})
-		for dec.More() {
-			keyTok, err := dec.Token()
-			if err != nil {
-				return oath.NewGateError(oath.StatusPolicyViolation, oath.ReasonInvalidSignatureOrSchema,
-					"invalid JSON object key", false, err)
-			}
-			key, ok := keyTok.(string)
-			if !ok {
-				return oath.NewGateError(oath.StatusPolicyViolation, oath.ReasonInvalidSignatureOrSchema,
-					"JSON object key must be string", false, nil)
-			}
-			if _, dup := seen[key]; dup {
-				return oath.NewGateError(oath.StatusPolicyViolation, oath.ReasonDuplicateJSONKey,
-					fmt.Sprintf("duplicate JSON key %q", key), false, nil)
-			}
-			seen[key] = struct{}{}
-			if err := walkJSONValue(dec); err != nil {
-				return err
-			}
-		}
-		end, err := dec.Token()
-		if err != nil || end != json.Delim('}') {
-			return oath.NewGateError(oath.StatusPolicyViolation, oath.ReasonInvalidSignatureOrSchema,
-				"expected '}' closing JSON object", false, err)
-		}
-	case '[':
-		for dec.More() {
-			if err := walkJSONValue(dec); err != nil {
-				return err
-			}
-		}
-		end, err := dec.Token()
-		if err != nil || end != json.Delim(']') {
-			return oath.NewGateError(oath.StatusPolicyViolation, oath.ReasonInvalidSignatureOrSchema,
-				"expected ']' closing JSON array", false, err)
-		}
-	default:
-		return oath.NewGateError(oath.StatusPolicyViolation, oath.ReasonInvalidSignatureOrSchema,
-			fmt.Sprintf("unexpected JSON delimiter %q", delim), false, nil)
-	}
-	return nil
-}
-
-// canonicalJSONDigest encodes v via json.Marshal, re-serializes objects with
-// sorted keys (RFC 8785 key order for BMP/ASCII strings), and returns SHA-256 hex.
-func canonicalJSONDigest(v any) (string, error) {
-	raw, err := json.Marshal(v)
-	if err != nil {
-		return "", err
-	}
-	canon, err := canonicalizeJSON(raw)
-	if err != nil {
-		return "", err
-	}
-	return sha256Hex(canon), nil
-}
-
-func canonicalizeJSON(raw []byte) ([]byte, error) {
-	dec := json.NewDecoder(bytes.NewReader(raw))
-	dec.UseNumber()
-	var val any
-	if err := dec.Decode(&val); err != nil {
-		return nil, err
-	}
-	var buf bytes.Buffer
-	if err := writeCanonical(&buf, val); err != nil {
-		return nil, err
-	}
-	return buf.Bytes(), nil
-}
-
-func writeCanonical(buf *bytes.Buffer, v any) error {
-	switch x := v.(type) {
-	case nil:
-		buf.WriteString("null")
-	case bool:
-		if x {
-			buf.WriteString("true")
-		} else {
-			buf.WriteString("false")
-		}
-	case json.Number:
-		buf.WriteString(x.String())
-	case string:
-		b, err := json.Marshal(x)
-		if err != nil {
-			return err
-		}
-		buf.Write(b)
-	case []any:
-		buf.WriteByte('[')
-		for i, elem := range x {
-			if i > 0 {
-				buf.WriteByte(',')
-			}
-			if err := writeCanonical(buf, elem); err != nil {
-				return err
-			}
-		}
-		buf.WriteByte(']')
-	case map[string]any:
-		keys := make([]string, 0, len(x))
-		for k := range x {
-			keys = append(keys, k)
-		}
-		sort.Strings(keys)
-		buf.WriteByte('{')
-		for i, k := range keys {
-			if i > 0 {
-				buf.WriteByte(',')
-			}
-			kb, err := json.Marshal(k)
-			if err != nil {
-				return err
-			}
-			buf.Write(kb)
-			buf.WriteByte(':')
-			if err := writeCanonical(buf, x[k]); err != nil {
-				return err
-			}
-		}
-		buf.WriteByte('}')
-	default:
-		return errors.New("unsupported canonical JSON value type")
-	}
-	return nil
-}
+const maxSymlinkHops = 40
 
 // isAmbiguousOrEscapingPath returns true for empty, NUL-containing, control-char,
 // absolute, backslash, drive-letter, UNC, double-slash, or "."/".." segment paths.
@@ -256,6 +81,82 @@ func isEscapingSymlinkTarget(relPath, target string) bool {
 	return false
 }
 
+// resolvePolicySymlinkTarget resolves relPath -> target iteratively against known
+// symlinks from diff (diffSymlinks) and existing symlink paths in manifest
+// (manifestSymlinks). It rejects cycles, >40 hops, repo-root escapes, and ANY
+// traversal through an existing symlink in manifest whose target is unknown.
+func resolvePolicySymlinkTarget(relPath, target string, diffSymlinks map[string]string, manifestSymlinks map[string]bool) (resolvedPath, detail string, ok bool) {
+	if isEscapingSymlinkTarget(relPath, target) {
+		return "", "escaping symlink target", false
+	}
+	var cur []string
+	baseDir := path.Dir(relPath)
+	if baseDir != "." && baseDir != "" {
+		for _, seg := range strings.Split(baseDir, "/") {
+			if seg != "" && seg != "." {
+				cur = append(cur, seg)
+			}
+		}
+	}
+	rem := make([]string, 0, 8)
+	for _, seg := range strings.Split(target, "/") {
+		if seg != "" && seg != "." {
+			rem = append(rem, seg)
+		}
+	}
+	hops := 0
+	for len(rem) > 0 {
+		seg := rem[0]
+		rem = rem[1:]
+		switch seg {
+		case "", ".":
+			continue
+		case "..":
+			if len(cur) == 0 {
+				return "", "chained symlink escapes repository root", false
+			}
+			cur = cur[:len(cur)-1]
+		default:
+			cur = append(cur, seg)
+			cand := strings.Join(cur, "/")
+			candKey := canonicalFoldKey(cand)
+			if tgt, inDiff := diffSymlinks[candKey]; inDiff {
+				hops++
+				if hops > maxSymlinkHops {
+					return "", "symlink chain exceeded maximum hop limit", false
+				}
+				if isEscapingSymlinkTarget(cand, tgt) {
+					return "", "chained symlink references escaping target", false
+				}
+				cur = cur[:len(cur)-1]
+				tSegs := strings.Split(tgt, "/")
+				next := make([]string, 0, len(tSegs)+len(rem))
+				for _, ts := range tSegs {
+					if ts != "" && ts != "." {
+						next = append(next, ts)
+					}
+				}
+				next = append(next, rem...)
+				if len(next) > 4096 {
+					return "", "symlink expansion exceeded maximum path length", false
+				}
+				rem = next
+			} else if manifestSymlinks[candKey] {
+				return "", "symlink traverses existing manifest symlink", false
+			}
+		}
+	}
+	return strings.Join(cur, "/"), "", true
+}
+
+func trimTrailingDotsSpacesPath(rawPath string) string {
+	segs := strings.Split(rawPath, "/")
+	for i, seg := range segs {
+		segs[i] = strings.TrimRight(seg, ". ")
+	}
+	return strings.Join(segs, "/")
+}
+
 func hasDriveLetter(s string) bool {
 	if len(s) < 2 {
 		return false
@@ -264,10 +165,12 @@ func hasDriveLetter(s string) bool {
 	return ((c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z')) && s[1] == ':'
 }
 
-// canonicalFoldKey produces a case-folded, Unicode NFD-normalized key for
-// cross-platform collision detection and case-insensitive rule matching.
+// canonicalFoldKey produces a case-folded, trailing dot/space-normalized,
+// Unicode NFD-normalized key for cross-platform collision detection and
+// case-insensitive rule matching.
 func canonicalFoldKey(s string) string {
-	nfd := toNFD(s)
+	norm := trimTrailingDotsSpacesPath(s)
+	nfd := toNFD(norm)
 	var b strings.Builder
 	b.Grow(len(nfd))
 	for _, r := range nfd {

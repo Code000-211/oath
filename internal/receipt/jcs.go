@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"io"
 	"math"
+	"reflect"
 	"sort"
 	"strconv"
 	"strings"
@@ -92,11 +93,26 @@ func CanonicalizeJSON(raw []byte) ([]byte, error) {
 	return buf.Bytes(), nil
 }
 
-// DecodeStrictJSON rejects duplicate keys and trailing garbage before decoding
-// raw into dst with DisallowUnknownFields enabled.
+// DecodeStrictJSON rejects duplicate keys (including case-variant collisions
+// against Go struct fields), unknown fields, non-exact-case field names, and
+// trailing garbage before decoding raw into dst (P0-02, R46).
 func DecodeStrictJSON(raw []byte, dst any) error {
-	if err := RejectDuplicateKeys(raw); err != nil {
+	if !utf8.Valid(raw) {
+		return oath.NewGateError(oath.StatusPolicyViolation, oath.ReasonInvalidSignatureOrSchema, "invalid UTF-8 in JSON input", false, nil)
+	}
+	p := &strictJSONParser{data: raw}
+	node, err := p.parseValue(0)
+	if err != nil {
 		return err
+	}
+	p.skipWS()
+	if p.pos != len(p.data) {
+		return oath.NewGateError(oath.StatusPolicyViolation, oath.ReasonInvalidSignatureOrSchema, fmt.Sprintf("trailing data after JSON value at byte offset %d", p.pos), false, nil)
+	}
+	if dst != nil {
+		if err := validateExactKeysForType(node, reflect.TypeOf(dst)); err != nil {
+			return err
+		}
 	}
 	dec := json.NewDecoder(bytes.NewReader(raw))
 	dec.DisallowUnknownFields()
@@ -109,6 +125,116 @@ func DecodeStrictJSON(raw []byte, dst any) error {
 		return oath.NewGateError(oath.StatusPolicyViolation, oath.ReasonInvalidSignatureOrSchema, "trailing tokens after JSON document", false, err)
 	}
 	return nil
+}
+
+var (
+	jsonUnmarshalerType = reflect.TypeOf((*json.Unmarshaler)(nil)).Elem()
+	jsonRawMessageType  = reflect.TypeOf(json.RawMessage(nil))
+)
+
+// validateExactKeysForType prevents Go's encoding/json case-insensitive struct
+// field matching from allowing "DOMAIN_VERDICT" to match or overwrite "domain_verdict" (P0-02).
+func validateExactKeysForType(node jsonNode, t reflect.Type) error {
+	if t == nil || node.kind == kindNull {
+		return nil
+	}
+	for t.Kind() == reflect.Pointer {
+		t = t.Elem()
+	}
+	if t == jsonRawMessageType {
+		return nil
+	}
+	// Custom json.Unmarshaler types (e.g. time.Time, oath.Counter, oath.NullableError) handle their own syntax.
+	if t.Implements(jsonUnmarshalerType) || reflect.PointerTo(t).Implements(jsonUnmarshalerType) {
+		return nil
+	}
+	switch t.Kind() {
+	case reflect.Interface:
+		return nil
+	case reflect.Slice, reflect.Array:
+		if node.kind != kindArray {
+			return nil
+		}
+		elemType := t.Elem()
+		for _, elem := range node.arrVal {
+			if err := validateExactKeysForType(elem, elemType); err != nil {
+				return err
+			}
+		}
+		return nil
+	case reflect.Map:
+		if node.kind != kindObject {
+			return nil
+		}
+		valType := t.Elem()
+		for _, m := range node.objVal {
+			if err := validateExactKeysForType(m.val, valType); err != nil {
+				return err
+			}
+		}
+		return nil
+	case reflect.Struct:
+		if node.kind != kindObject {
+			return nil
+		}
+		fields := structJSONFields(t)
+		seenFold := make(map[string]string, len(node.objVal))
+		for _, m := range node.objVal {
+			lower := strings.ToLower(m.key)
+			if prev, dup := seenFold[lower]; dup {
+				return oath.NewGateError(oath.StatusPolicyViolation, oath.ReasonDuplicateJSONKey, fmt.Sprintf("case-colliding duplicate JSON keys %q and %q", prev, m.key), false, nil)
+			}
+			seenFold[lower] = m.key
+
+			ft, exactOK := fields[m.key]
+			if !exactOK {
+				return oath.NewGateError(oath.StatusPolicyViolation, oath.ReasonInvalidSignatureOrSchema, fmt.Sprintf("unknown or non-exact-case JSON key %q for type %s", m.key, t.Name()), false, nil)
+			}
+			if err := validateExactKeysForType(m.val, ft); err != nil {
+				return err
+			}
+		}
+		return nil
+	default:
+		return nil
+	}
+}
+
+func structJSONFields(t reflect.Type) map[string]reflect.Type {
+	out := make(map[string]reflect.Type)
+	collectStructJSONFields(t, out)
+	return out
+}
+
+func collectStructJSONFields(t reflect.Type, out map[string]reflect.Type) {
+	for i := 0; i < t.NumField(); i++ {
+		sf := t.Field(i)
+		if !sf.IsExported() && !sf.Anonymous {
+			continue
+		}
+		tag := sf.Tag.Get("json")
+		if tag == "-" {
+			continue
+		}
+		name, _, _ := strings.Cut(tag, ",")
+		if sf.Anonymous && name == "" {
+			ft := sf.Type
+			for ft.Kind() == reflect.Pointer {
+				ft = ft.Elem()
+			}
+			if ft.Kind() == reflect.Struct {
+				collectStructJSONFields(ft, out)
+				continue
+			}
+		}
+		if !sf.IsExported() {
+			continue
+		}
+		if name == "" {
+			name = sf.Name
+		}
+		out[name] = sf.Type
+	}
 }
 
 // SHA256Canonical marshals v as JSON, canonicalizes it per RFC 8785 (rejecting

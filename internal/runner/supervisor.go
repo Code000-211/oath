@@ -5,7 +5,6 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -16,6 +15,7 @@ import (
 	"sync"
 
 	"github.com/Code000-211/oath/internal/adapter/gotest"
+	"github.com/Code000-211/oath/internal/receipt"
 	"github.com/Code000-211/oath/pkg/oath"
 )
 
@@ -44,6 +44,16 @@ func (s *Supervisor) RunGoTest(ctx context.Context, spec oath.RunSpec, packages 
 	}
 	if ctx == nil {
 		ctx = context.Background()
+	}
+
+	// Reject flag injection via positional package arguments (P2-04).
+	if err := validatePackages(packages); err != nil {
+		res := &oath.RunResult{
+			RunID:          spec.RunID,
+			ExecutionError: oath.SomeExecutionError(oath.ReasonPolicyViolation),
+			DomainVerdict:  oath.VerdictUnknown,
+		}
+		return res, err
 	}
 
 	// Validate cache separation before creating directories or executing.
@@ -80,34 +90,8 @@ func (s *Supervisor) RunGoTest(ctx context.Context, spec oath.RunSpec, packages 
 		return nil, fmt.Errorf("create private TMPDIR: %w", err)
 	}
 
-	// Merge safe isolated defaults into allowed env map copy.
-	allowedCopy := make(map[string]string, len(spec.AllowedEnv)+4)
-	for k, v := range spec.AllowedEnv {
-		allowedCopy[k] = v
-	}
-	allowedCopy["HOME"] = homeDir
-	allowedCopy["TMPDIR"] = tmpDir
-	if spec.BuildCacheDir != "" && !spec.NoCache {
-		allowedCopy["GOCACHE"] = filepath.Clean(spec.BuildCacheDir)
-	} else {
-		coldCache := filepath.Join(ephemeralRoot, "gocache")
-		if err := os.MkdirAll(coldCache, 0o700); err != nil {
-			return nil, fmt.Errorf("create cold GOCACHE: %w", err)
-		}
-		allowedCopy["GOCACHE"] = coldCache
-	}
-	// Ensure immutable PATH can find the requested go binary when caller did not specify PATH.
-	cmdName := spec.Command
-	if cmdName == "" {
-		cmdName = "go"
-	}
-	if _, hasPATH := allowedCopy["PATH"]; !hasPATH {
-		if resolved, lookErr := exec.LookPath(cmdName); lookErr == nil {
-			allowedCopy["PATH"] = filepath.Dir(resolved) + ":/usr/bin:/bin"
-		}
-	}
-
-	envEntries, envDigest, err := BuildMinimalEnv(allowedCopy, nil)
+	// Validate caller-supplied AllowedEnv strictly via BuildMinimalEnv FIRST (P0-11, P1-20).
+	baseEntries, _, err := BuildMinimalEnv(spec.AllowedEnv, nil)
 	if err != nil {
 		res := &oath.RunResult{
 			RunID:          spec.RunID,
@@ -117,7 +101,27 @@ func (s *Supervisor) RunGoTest(ctx context.Context, spec oath.RunSpec, packages 
 		return res, err
 	}
 
-	// Resolve executable strictly against the minimal env PATH (or direct path if absolute/relative).
+	// Inject Supervisor-managed private HOME, TMPDIR, and GOCACHE AFTER allowlist validation.
+	goCacheDir := filepath.Join(ephemeralRoot, "gocache")
+	if spec.BuildCacheDir != "" && !spec.NoCache {
+		goCacheDir = filepath.Clean(spec.BuildCacheDir)
+	} else {
+		if err := os.MkdirAll(goCacheDir, 0o700); err != nil {
+			return nil, fmt.Errorf("create cold GOCACHE: %w", err)
+		}
+	}
+	envEntries, envDigest := injectInternalEnv(baseEntries, map[string]string{
+		"HOME":    homeDir,
+		"TMPDIR":  tmpDir,
+		"GOCACHE": goCacheDir,
+	})
+
+	// Resolve executable strictly against the minimal env PATH (defaultImmutablePATH or
+	// explicitly allowlisted spec.AllowedEnv["PATH"]), NEVER ambient os.Environ() (P1-20).
+	cmdName := spec.Command
+	if cmdName == "" {
+		cmdName = "go"
+	}
 	resolvedCmd, err := resolveExecutable(cmdName, envEntries)
 	if err != nil {
 		res := &oath.RunResult{
@@ -146,7 +150,17 @@ func (s *Supervisor) RunGoTest(ctx context.Context, spec oath.RunSpec, packages 
 	// Build protected go test args: always inject -json and -count=1 (for protected runs / --no-cache).
 	forceCountOne := ShouldForceCountOne(spec.IsolationTier, spec.NoCache, true)
 	args := buildGoTestArgs(spec.Args, packages, forceCountOne)
-	invocationDigest := computeInvocationDigest(resolvedCmd, args, spec)
+	invocationDigest, err := computeInvocationDigest(resolvedCmd, args, spec)
+	if err != nil {
+		res := &oath.RunResult{
+			RunID:             spec.RunID,
+			EnvironmentDigest: envDigest,
+			CommandDigest:     commandDigest,
+			ExecutionError:    oath.SomeExecutionError(oath.ReasonPolicyViolation),
+			DomainVerdict:     oath.VerdictUnknown,
+		}
+		return res, err
+	}
 
 	res := &oath.RunResult{
 		RunID:             spec.RunID,
@@ -272,10 +286,20 @@ func (s *Supervisor) ParseExternalGoTestStream(r io.Reader, spec oath.RunSpec) (
 		return res, nil
 	}
 
-	if _, envDigest, err := BuildMinimalEnv(spec.AllowedEnv, nil); err == nil {
-		res.EnvironmentDigest = envDigest
+	_, envDigest, err := BuildMinimalEnv(spec.AllowedEnv, nil)
+	if err != nil {
+		res.ExecutionError = oath.SomeExecutionError(oath.ReasonPolicyViolation)
+		res.DomainVerdict = oath.VerdictUnknown
+		return res, err
 	}
-	res.InvocationDigest = computeInvocationDigest(spec.Command, spec.Args, spec)
+	res.EnvironmentDigest = envDigest
+	invDigest, err := computeInvocationDigest(spec.Command, spec.Args, spec)
+	if err != nil {
+		res.ExecutionError = oath.SomeExecutionError(oath.ReasonPolicyViolation)
+		res.DomainVerdict = oath.VerdictUnknown
+		return res, err
+	}
+	res.InvocationDigest = invDigest
 	res.StreamClosedCleanly = true
 	s.parseAndPopulate(bytes.NewReader(res.RawStdout), spec, true, res)
 	return res, nil
@@ -317,6 +341,14 @@ func (s *Supervisor) parseAndPopulate(r io.Reader, spec oath.RunSpec, independen
 		return
 	}
 
+	// Any unsatisfied case-claim link must fail the run (P1-06, R32).
+	for _, link := range parseRes.CaseClaimLinks {
+		if !link.Satisfied {
+			res.DomainVerdict = oath.VerdictFail
+			return
+		}
+	}
+
 	for _, obs := range parseRes.ObservedCases {
 		switch obs.Status {
 		case oath.CasePass:
@@ -339,6 +371,43 @@ func (s *Supervisor) parseAndPopulate(r io.Reader, spec oath.RunSpec, independen
 		return
 	}
 	res.DomainVerdict = oath.VerdictPass
+}
+
+func validatePackages(packages []string) error {
+	for _, pkg := range packages {
+		if strings.HasPrefix(pkg, "-") {
+			return oath.NewGateError(
+				oath.StatusPolicyViolation,
+				oath.ReasonPolicyViolation,
+				fmt.Sprintf("package argument %q must not start with '-'", pkg),
+				false,
+				nil,
+			)
+		}
+	}
+	return nil
+}
+
+func injectInternalEnv(baseEntries []string, internal map[string]string) ([]string, string) {
+	upperInternal := make(map[string]bool, len(internal))
+	for k := range internal {
+		upperInternal[strings.ToUpper(k)] = true
+	}
+	envMap := make(map[string]string, len(baseEntries)+len(internal))
+	for _, kv := range baseEntries {
+		k, v, ok := strings.Cut(kv, "=")
+		if !ok {
+			continue
+		}
+		if upperInternal[strings.ToUpper(k)] {
+			continue
+		}
+		envMap[k] = v
+	}
+	for k, v := range internal {
+		envMap[k] = v
+	}
+	return finalizeEnvEntries(envMap)
 }
 
 func buildGoTestArgs(baseArgs, packages []string, forceCountOne bool) []string {
@@ -402,7 +471,12 @@ func buildGoTestArgs(baseArgs, packages []string, forceCountOne bool) []string {
 		final = append(final, prefix...)
 		final = append(final, out...)
 	}
-	final = append(final, packages...)
+	for _, pkg := range packages {
+		if strings.HasPrefix(pkg, "-") {
+			continue
+		}
+		final = append(final, pkg)
+	}
 	return final
 }
 
@@ -450,7 +524,7 @@ func sha256File(path string) (string, error) {
 	return hex.EncodeToString(h.Sum(nil)), nil
 }
 
-func computeInvocationDigest(resolvedCmd string, args []string, spec oath.RunSpec) string {
+func computeInvocationDigest(resolvedCmd string, args []string, spec oath.RunSpec) (string, error) {
 	payload := struct {
 		Command  string   `json:"command"`
 		Args     []string `json:"args"`
@@ -470,9 +544,7 @@ func computeInvocationDigest(resolvedCmd string, args []string, spec oath.RunSpe
 		Group:    spec.Group,
 		NoCache:  spec.NoCache,
 	}
-	b, _ := json.Marshal(payload)
-	sum := sha256.Sum256(b)
-	return hex.EncodeToString(sum[:])
+	return receipt.SHA256Canonical(payload)
 }
 
 type boundedBuffer struct {

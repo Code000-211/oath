@@ -14,6 +14,7 @@ import (
 	"testing"
 
 	"github.com/Code000-211/oath/internal/gitplumb"
+	"github.com/Code000-211/oath/internal/receipt"
 	"github.com/Code000-211/oath/pkg/oath"
 )
 
@@ -538,5 +539,275 @@ func TestProbeCapabilities(t *testing.T) {
 	}
 	if len(probe.Blockers) == 0 {
 		t.Fatal("expected honest blockers describing unverified forge properties")
+	}
+}
+
+func TestChainedSymlinkEscapeAndCycleRejectedP008(t *testing.T) {
+	repo := initTestRepo(t)
+	writeFile(t, repo, "src/ok.txt", "ok\n", 0o644)
+	if err := os.MkdirAll(filepath.Join(repo, "dir"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	// Exact Neon exploit: dir/rootlink -> .. and escape -> dir/rootlink/../..
+	if err := os.Symlink("..", filepath.Join(repo, "dir/rootlink")); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink("dir/rootlink/../..", filepath.Join(repo, "escape")); err != nil {
+		t.Fatal(err)
+	}
+	runGit(t, repo, "add", ".")
+	runGit(t, repo, "commit", "-m", "chained escape")
+	chainCommit := runGit(t, repo, "rev-parse", "HEAD")
+
+	c, err := gitplumb.New(repo)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx := context.Background()
+	dest := filepath.Join(t.TempDir(), "out")
+	if err := c.MaterializeIsolatedCheckout(ctx, chainCommit, dest); err == nil {
+		t.Fatal("P0-08: expected rejection of chained symlink escape dir/rootlink/../..")
+	} else {
+		var ge *oath.GateError
+		if !errors.As(err, &ge) || ge.ReasonCode != oath.ReasonEscapingSymlinkOrCollision {
+			t.Fatalf("expected ReasonEscapingSymlinkOrCollision, got %v", err)
+		}
+	}
+
+	// Multi-hop chain escape: a/l1 -> ../b/l2, b/l2 -> .., escape2 -> a/l1/../..
+	repo2 := initTestRepo(t)
+	if err := os.MkdirAll(filepath.Join(repo2, "a"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Join(repo2, "b"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink("../b/l2", filepath.Join(repo2, "a/l1")); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink("..", filepath.Join(repo2, "b/l2")); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink("a/l1/../..", filepath.Join(repo2, "escape2")); err != nil {
+		t.Fatal(err)
+	}
+	runGit(t, repo2, "add", ".")
+	runGit(t, repo2, "commit", "-m", "multi-hop escape")
+	c2, err := gitplumb.New(repo2)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := c2.MaterializeIsolatedCheckout(ctx, "HEAD", filepath.Join(t.TempDir(), "out2")); err == nil {
+		t.Fatal("P0-08: expected rejection of multi-hop chained symlink escape")
+	}
+
+	// Cycle: loop1 -> loop2, loop2 -> loop1
+	repo3 := initTestRepo(t)
+	if err := os.Symlink("loop2", filepath.Join(repo3, "loop1")); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink("loop1", filepath.Join(repo3, "loop2")); err != nil {
+		t.Fatal(err)
+	}
+	runGit(t, repo3, "add", ".")
+	runGit(t, repo3, "commit", "-m", "symlink cycle")
+	c3, err := gitplumb.New(repo3)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := c3.MaterializeIsolatedCheckout(ctx, "HEAD", filepath.Join(t.TempDir(), "out3")); err == nil {
+		t.Fatal("P0-08: expected rejection of symlink cycle")
+	}
+
+	// Valid internal chained symlink MUST still succeed.
+	repo4 := initTestRepo(t)
+	writeFile(t, repo4, "a/real.txt", "real\n", 0o644)
+	if err := os.MkdirAll(filepath.Join(repo4, "b"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Join(repo4, "c"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink("../a/real.txt", filepath.Join(repo4, "b/l1")); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink("../b/l1", filepath.Join(repo4, "c/l2")); err != nil {
+		t.Fatal(err)
+	}
+	runGit(t, repo4, "add", ".")
+	runGit(t, repo4, "commit", "-m", "valid internal chain")
+	c4, err := gitplumb.New(repo4)
+	if err != nil {
+		t.Fatal(err)
+	}
+	dest4 := filepath.Join(t.TempDir(), "out4")
+	if err := c4.MaterializeIsolatedCheckout(ctx, "HEAD", dest4); err != nil {
+		t.Fatalf("valid internal symlink chain should materialize: %v", err)
+	}
+	if got, err := os.ReadFile(filepath.Join(dest4, "c/l2")); err != nil || string(got) != "real\n" {
+		t.Fatalf("reading materialized valid symlink chain failed: %q %v", got, err)
+	}
+}
+
+func TestReadBlobAtRejectsSymlinkP116(t *testing.T) {
+	repo := initTestRepo(t)
+	writeFile(t, repo, "real.json", `{"ok":true}`, 0o644)
+	if err := os.Symlink("real.json", filepath.Join(repo, "policy.json")); err != nil {
+		t.Fatal(err)
+	}
+	runGit(t, repo, "add", ".")
+	runGit(t, repo, "commit", "-m", "symlink policy")
+
+	c, err := gitplumb.New(repo)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := c.ReadBlobAt(context.Background(), "HEAD", "policy.json"); err == nil {
+		t.Fatal("P1-16: ReadBlobAt must reject mode 120000 symlink")
+	} else {
+		var ge *oath.GateError
+		if !errors.As(err, &ge) || ge.Status != oath.StatusPolicyViolation || ge.ReasonCode != oath.ReasonEscapingSymlinkOrCollision {
+			t.Fatalf("unexpected error for ReadBlobAt symlink: %v", err)
+		}
+	}
+}
+
+func TestMaterializeRejectsLFSPointerP125(t *testing.T) {
+	repo := initTestRepo(t)
+	lfsPtr := "version https://git-lfs.github.com/spec/v1\noid sha256:4d7a214614ab2935c943f9e0ff69d22eadbb8f32b1258daaa5e2ca24d17e2393\nsize 12345\n"
+	writeFile(t, repo, "weights.bin", lfsPtr, 0o644)
+	runGit(t, repo, "add", ".")
+	runGit(t, repo, "commit", "-m", "lfs")
+
+	c, err := gitplumb.New(repo)
+	if err != nil {
+		t.Fatal(err)
+	}
+	dest := filepath.Join(t.TempDir(), "lfs_out")
+	if err := c.MaterializeIsolatedCheckout(context.Background(), "HEAD", dest); err == nil {
+		t.Fatal("P1-25: expected MaterializeIsolatedCheckout to reject LFS pointer")
+	} else {
+		var ge *oath.GateError
+		if !errors.As(err, &ge) || ge.Status != oath.StatusPolicyViolation || ge.ReasonCode != oath.ReasonPolicyViolation {
+			t.Fatalf("unexpected error for LFS checkout: %v", err)
+		}
+	}
+}
+
+func TestManifestDigestUsesRFC8785P115(t *testing.T) {
+	repo := initTestRepo(t)
+	writeFile(t, repo, "a<b&c>.txt", "hello\n", 0o644)
+	runGit(t, repo, "add", ".")
+	runGit(t, repo, "commit", "-m", "jcs")
+
+	c, err := gitplumb.New(repo)
+	if err != nil {
+		t.Fatal(err)
+	}
+	m, err := c.BuildSourceManifest(context.Background(), "HEAD", false, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	type canonicalEntry struct {
+		GitMode      string `json:"git_mode"`
+		LFSPointer   bool   `json:"lfs_pointer,omitempty"`
+		ObjectType   string `json:"object_type"`
+		PathBase64   string `json:"path_base64"`
+		SHA256       string `json:"sha256"`
+		SubmoduleOID string `json:"submodule_oid,omitempty"`
+	}
+	type canonicalManifest struct {
+		CommitOID     string           `json:"commit_oid"`
+		Entries       []canonicalEntry `json:"entries"`
+		SchemaVersion string           `json:"schema_version"`
+		TreeOID       string           `json:"tree_oid"`
+	}
+	cm := canonicalManifest{
+		CommitOID:     m.CommitOID,
+		Entries:       make([]canonicalEntry, len(m.Entries)),
+		SchemaVersion: m.SchemaVersion,
+		TreeOID:       m.TreeOID,
+	}
+	for i, e := range m.Entries {
+		cm.Entries[i] = canonicalEntry{
+			GitMode:      e.GitMode,
+			LFSPointer:   e.LFSPointer,
+			ObjectType:   e.ObjectType,
+			PathBase64:   e.PathBase64,
+			SHA256:       e.SHA256,
+			SubmoduleOID: e.SubmoduleOID,
+		}
+	}
+	want, err := receipt.SHA256Canonical(cm)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if m.Digest != want {
+		t.Fatalf("P1-15: manifest digest %s != RFC 8785 digest %s", m.Digest, want)
+	}
+}
+
+func TestTrailingDotSpaceCollisionAndInvalidUTF8P201(t *testing.T) {
+	repo := initTestRepo(t)
+	writeFile(t, repo, "init.txt", "x", 0o644)
+	runGit(t, repo, "add", ".")
+	runGit(t, repo, "commit", "-m", "init")
+	blobOID := runGitStdin(t, repo, []byte("x"), "hash-object", "-w", "--stdin")
+
+	// Windows trailing dot collision: go.mod vs go.mod.
+	dotTree := runGitStdin(t, repo, []byte("100644 blob "+blobOID+"\tgo.mod\n100644 blob "+blobOID+"\tgo.mod.\n"), "mktree")
+	dotCommit := runGit(t, repo, "commit-tree", dotTree, "-m", "dot collision")
+	c, err := gitplumb.New(repo)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := c.MaterializeIsolatedCheckout(context.Background(), dotCommit, filepath.Join(t.TempDir(), "dot")); err == nil {
+		t.Fatal("P2-01: expected rejection of go.mod vs go.mod. collision")
+	}
+
+	// Windows trailing space collision: go.mod vs "go.mod "
+	spaceTree := runGitStdin(t, repo, []byte("100644 blob "+blobOID+"\tgo.mod\n100644 blob "+blobOID+"\tgo.mod \n"), "mktree")
+	spaceCommit := runGit(t, repo, "commit-tree", spaceTree, "-m", "space collision")
+	if err := c.MaterializeIsolatedCheckout(context.Background(), spaceCommit, filepath.Join(t.TempDir(), "space")); err == nil {
+		t.Fatal("P2-01: expected rejection of go.mod vs 'go.mod ' collision")
+	}
+
+	// Invalid UTF-8 path rejected.
+	badEntry := append([]byte("100644 blob "+blobOID+"\tbad"), 0xff, '\n')
+	badTree := runGitStdin(t, repo, badEntry, "mktree")
+	badCommit := runGit(t, repo, "commit-tree", badTree, "-m", "bad utf8")
+	if err := c.MaterializeIsolatedCheckout(context.Background(), badCommit, filepath.Join(t.TempDir(), "utf8")); err == nil {
+		t.Fatal("P2-01: expected rejection of invalid UTF-8 path")
+	}
+}
+
+func TestNewSanitizesAmbientPATHP205(t *testing.T) {
+	repo := initTestRepo(t)
+	writeFile(t, repo, "f.txt", "1\n", 0o644)
+	runGit(t, repo, "add", ".")
+	runGit(t, repo, "commit", "-m", "init")
+
+	evilDir := t.TempDir()
+	evilGit := filepath.Join(evilDir, "git")
+	if err := os.WriteFile(evilGit, []byte("#!/bin/sh\necho PWNED >&2\nexit 99\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	origWD, err := os.Getwd()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chdir(evilDir); err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = os.Chdir(origWD) }()
+
+	// Prepend "." and empty entry before real PATH; sanitized PATH must ignore them.
+	t.Setenv("PATH", ".::"+os.Getenv("PATH"))
+	c, err := gitplumb.New(repo)
+	if err != nil {
+		t.Fatalf("New with relative PATH failed: %v", err)
+	}
+	if ver, err := c.Version(context.Background()); err != nil || strings.Contains(ver, "PWNED") {
+		t.Fatalf("P2-05: relative PATH entry executed Trojan git: ver=%q err=%v", ver, err)
 	}
 }

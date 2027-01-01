@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/ed25519"
 	"crypto/sha256"
+	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
@@ -11,6 +12,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"runtime"
+	"sort"
 	"strings"
 	"testing"
 	"time"
@@ -209,6 +211,39 @@ func sha256Hex(b []byte) string {
 	return hex.EncodeToString(sum[:])
 }
 
+func computeSpecDigestFromManifest(pe *policy.Engine, pol *oath.Policy, m *oath.SourceManifest) string {
+	type specEntry struct {
+		pathBase64 string
+		gitMode    string
+		objectType string
+		sha256Hex  string
+	}
+	var entries []specEntry
+	if m != nil {
+		for _, ent := range m.Entries {
+			rawPath, err := base64.StdEncoding.DecodeString(ent.PathBase64)
+			if err != nil {
+				continue
+			}
+			if pe.ClassifyZone(pol, string(rawPath)) == oath.ZoneSpecRoot {
+				entries = append(entries, specEntry{
+					pathBase64: ent.PathBase64,
+					gitMode:    ent.GitMode,
+					objectType: ent.ObjectType,
+					sha256Hex:  ent.SHA256,
+				})
+			}
+		}
+	}
+	sort.Slice(entries, func(i, j int) bool { return entries[i].pathBase64 < entries[j].pathBase64 })
+	h := sha256.New()
+	h.Write([]byte("oath.spec-digest/v1\n"))
+	for _, ent := range entries {
+		fmt.Fprintf(h, "%s\t%s\t%s\t%s\n", ent.pathBase64, ent.gitMode, ent.objectType, ent.sha256Hex)
+	}
+	return hex.EncodeToString(h.Sum(nil))
+}
+
 func runGit(t *testing.T, dir string, args ...string) string {
 	t.Helper()
 	cmd := exec.Command("git", args...)
@@ -344,7 +379,7 @@ func (e *testEnv) makeImplOutcome(runID, candCommit string, manifest *oath.Sourc
 		SchemaVersion:            oath.SchemaVersionVerifierOutcome,
 		ProjectID:                testProjectID,
 		SubjectKind:              oath.SubjectKindImplementation,
-		ManifestDigest:           sha256Hex([]byte(runID + "|" + candCommit + "|" + md)),
+		ManifestDigest:           md,
 		Purpose:                  "contract",
 		Group:                    testGroup,
 		ObligationRevision:       "rev-1",
@@ -405,21 +440,92 @@ func (e *testEnv) makeView(baseCommit, regRev string) oath.AuthoritativeView {
 	}
 }
 
+func (e *testEnv) makeApprovedAssignment(key oath.AssignmentKey, scope string, rev oath.Counter, pred *oath.Counter, eventID, parentSpec, newSpec, proof string, ts time.Time) oath.AssignmentRecord {
+	return oath.AssignmentRecord{
+		Key:                  key,
+		Scope:                scope,
+		Revision:             rev,
+		PredecessorRevision:  pred,
+		State:                oath.AssignmentApproved,
+		Actor:                e.maintID.Principal,
+		ActorRole:            "maintainer",
+		EventID:              eventID,
+		ParentSpecDigest:     parentSpec,
+		ProposalDigest:       sha256Hex([]byte("proposal:" + newSpec)),
+		CanonicalDeltaDigest: sha256Hex([]byte("delta:" + parentSpec + "->" + newSpec)),
+		EffectiveSpecDigest:  newSpec,
+		RenderedRevisionHash: sha256Hex([]byte("rendered:" + eventID)),
+		AuthorizationProof:   proof,
+		RecordedAt:           ts,
+	}
+}
+
+func (e *testEnv) makeCompleteAdmissionReceipt(baseCommit, candCommit string, view oath.AuthoritativeView, specDigest string) (*oath.AdmissionReceipt, string) {
+	e.t.Helper()
+	treeOID := runGit(e.t, e.repoDir, "rev-parse", candCommit+"^{tree}")
+	m := e.makeManifest(candCommit)
+	inv := e.defaultInventory("pkg/TestPublished")
+	obs := e.passingObs("pkg/TestPublished")
+	rec := &oath.AdmissionReceipt{
+		SchemaVersion:        oath.SchemaVersionAdmission,
+		ProjectID:            testProjectID,
+		TargetRef:            testTargetRef,
+		BaseCommit:           baseCommit,
+		CandidateCommit:      candCommit,
+		CandidateTree:        treeOID,
+		SourceManifestDigest: m.Digest,
+		View:                 view,
+		ActivePolicyDigest:   e.pol.Digest,
+		ProposedPolicyDigest: e.pol.Digest,
+		ExpectedSpecDigest:   specDigest,
+		ActualSpecDigest:     specDigest,
+		TrustEpoch:           e.pol.TrustEpoch,
+		RequiredSigners:      []string{e.verifierID.Principal},
+		AssignmentSnapshot: oath.AssignmentSnapshot{
+			SnapshotID:          "snap-pub",
+			AuthoritativeLookup: true,
+			AuthoritativeAbsent: true,
+		},
+		RequiredProfiles:    []string{testProfile},
+		RequiredVerifiers:   []string{testVerifier},
+		ExpectedInventory:   inv,
+		ObservedCases:       obs,
+		NextInventory:       inv,
+		SealedGroupIDs:      []string{testGroup},
+		SealedRunIDs:        []string{"run-pub-1"},
+		ImplEvidenceDigests: []string{sha256Hex([]byte("impl-ev-" + candCommit))},
+		Status:              oath.StatusEligible,
+		IssuedAt:            e.now,
+	}
+	digest, err := receipt.SHA256Canonical(rec)
+	if err != nil {
+		e.t.Fatalf("SHA256Canonical receipt: %v", err)
+	}
+	return rec, digest
+}
+
 func (e *testEnv) baseGateInput(baseCommit, candCommit, specDigest string, manifest *oath.SourceManifest, diff []oath.GitDiffEntry, inv oath.Inventory, out *oath.VerifierOutcome) oath.GateInput {
+	expObs := ""
+	if out != nil {
+		expObs = out.ObservableInputsDigest
+	}
 	return oath.GateInput{
-		Mode:                oath.ModeEnforced,
-		Scope:               "gate",
-		ProjectID:           testProjectID,
-		TargetRef:           testTargetRef,
-		BaseCommit:          baseCommit,
-		CandidateCommit:     candCommit,
-		View:                e.makeView(baseCommit, ""),
-		Policy:              e.pol,
-		ParentSpecDigest:    specDigest,
-		CandidateSpecDigest: specDigest,
-		Diff:                diff,
-		SourceManifest:      manifest,
-		AcceptedInventory:   inv,
+		Mode:                      oath.ModeEnforced,
+		Scope:                     "gate",
+		ProjectID:                 testProjectID,
+		TargetRef:                 testTargetRef,
+		BaseCommit:                baseCommit,
+		CandidateCommit:           candCommit,
+		View:                      e.makeView(baseCommit, ""),
+		Policy:                    e.pol,
+		ProposedPolicyDigest:      e.pol.Digest,
+		ExpectedObservableDigest:  expObs,
+		ConfiguredRequiredSigners: []string{e.verifierID.Principal, e.maintID.Principal},
+		ParentSpecDigest:          specDigest,
+		CandidateSpecDigest:       specDigest,
+		Diff:                      diff,
+		SourceManifest:            manifest,
+		AcceptedInventory:         inv,
 		AssignmentSnapshot: oath.AssignmentSnapshot{
 			SnapshotID:          "snap-1",
 			AuthoritativeLookup: true,
@@ -473,10 +579,10 @@ func (e *testEnv) makeValidWaiver(baseCommit, candCommit, treeOID, diffDigest, o
 func assertGateStatus(t *testing.T, out *oath.GateOutput, wantStatus oath.GateStatus, wantReason string) {
 	t.Helper()
 	if out.Status != wantStatus {
-		t.Fatalf("gate status=%q reason=%q, want status=%q reason=%q", out.Status, out.ReasonCode, wantStatus, wantReason)
+		t.Fatalf("gate status=%q reason=%q, want status=%q reason=%q (findings=%+v)", out.Status, out.ReasonCode, wantStatus, wantReason, out.Findings)
 	}
 	if wantReason != "" && out.ReasonCode != wantReason {
-		t.Fatalf("gate reason=%q, want %q (status=%q)", out.ReasonCode, wantReason, out.Status)
+		t.Fatalf("gate reason=%q, want %q (status=%q findings=%+v)", out.ReasonCode, wantReason, out.Status, out.Findings)
 	}
 	if out.Status == oath.StatusEligible {
 		if out.Receipt == nil || out.Evaluation != nil {

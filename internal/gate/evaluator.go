@@ -8,8 +8,11 @@ import (
 	"errors"
 	"fmt"
 	"sort"
+	"strings"
 
+	"github.com/Code000-211/oath/internal/receipt"
 	"github.com/Code000-211/oath/internal/review"
+	"github.com/Code000-211/oath/internal/runner"
 	"github.com/Code000-211/oath/pkg/oath"
 )
 
@@ -226,12 +229,42 @@ func (e *Evaluator) Evaluate(in oath.GateInput) *oath.GateOutput {
 	}
 	approvalRefs := append([]string(nil), handoffRes.ApprovalRefs...)
 
-	// 5. Oracle qualification (R02, R03, R18, R24).
-	if openObs, findings := validateOracles(in.OracleControls); len(openObs) > 0 {
+	// 5. Oracle qualification (R02, R03, R18, R24, P0-15, P1-10).
+	if in.Mode == oath.ModeEnforced &&
+		in.Policy.HardFloors.OracleIndependence != "" &&
+		in.Policy.HardFloors.OracleIndependence != "candidate_self" &&
+		len(in.OracleControls) == 0 {
+		obs := []oath.OpenObligation{{
+			ID:         "oracle-qualification",
+			Kind:       "oracle",
+			ReasonCode: oath.ReasonOracleNotQualified,
+			Detail:     "mode B2 requires at least one qualified oracle control for non-self oracle independence",
+		}}
+		findings := []oath.DiagnosticFinding{{ReasonCode: oath.ReasonOracleNotQualified}}
 		return e.buildBlocked(
 			in,
-			oath.StatusFailed,
+			oath.StatusInconclusive,
 			oath.ReasonOracleNotQualified,
+			false,
+			diffRes,
+			nil,
+			expectedSpec,
+			actualSpec,
+			existingDigests,
+			obs,
+			nil,
+			findings,
+		)
+	}
+	if oracleStatus, openObs, findings := validateOracles(in.OracleControls); len(openObs) > 0 {
+		primaryReason := oath.ReasonOracleNotQualified
+		if len(findings) > 0 {
+			primaryReason = oath.SafeReasonCode(findings[0].ReasonCode)
+		}
+		return e.buildBlocked(
+			in,
+			oracleStatus,
+			primaryReason,
 			false,
 			diffRes,
 			nil,
@@ -244,11 +277,36 @@ func (e *Evaluator) Evaluate(in oath.GateInput) *oath.GateOutput {
 		)
 	}
 
-	// 6. Control changes & waivers (R01, R43, R47).
+	// 6. Control changes, hard floors & waivers (R01, R04, R43, R47, P0-05, P0-12, P1-01).
 	// Always validate waivers against the protected policy in V — never candidate policy.
 	diffDigest := ""
 	if diffRes != nil {
 		diffDigest = diffRes.DiffDigest
+	}
+	if in.ProposedPolicy != nil {
+		if floorFindings := e.polEngine.CheckAssuranceDowngrade(in.Policy.HardFloors, in.ProposedPolicy.HardFloors, in.Policy.HardFloors); len(floorFindings) > 0 {
+			sanitized := make([]oath.DiagnosticFinding, 0, len(floorFindings))
+			for _, ff := range floorFindings {
+				sanitized = append(sanitized, e.receiptSvc.SanitizePeerFinding(oath.DiagnosticFinding{
+					ReasonCode: oath.ReasonHardFloorViolation,
+					Path:       ff.Path,
+				}, true))
+			}
+			return e.buildBlocked(
+				in,
+				oath.StatusPolicyViolation,
+				oath.ReasonHardFloorViolation,
+				false,
+				diffRes,
+				nil,
+				expectedSpec,
+				actualSpec,
+				existingDigests,
+				nil,
+				nil,
+				sanitized,
+			)
+		}
 	}
 	var waiverRefs []string
 	if diffRes != nil && diffRes.Class == oath.ChangeClassInconclusive {
@@ -267,8 +325,8 @@ func (e *Evaluator) Evaluate(in oath.GateInput) *oath.GateOutput {
 			[]oath.DiagnosticFinding{{ReasonCode: oath.ReasonIncompleteExecution}},
 		)
 	}
-	if diffRes != nil && diffRes.Class == oath.ChangeClassReviewRequired {
-		satisfied, refs, failReason := e.validateControlWaivers(in, candTree, diffDigest, diffRes.ControlPathsTouched)
+	if diffRes != nil && diffRes.Class == oath.ChangeClassReviewRequired && needsControlWaiver(diffRes, handoffRes.SpecApproved) {
+		satisfied, refs, failReason := e.validateControlWaivers(in, candTree, diffDigest, diffRes.ControlPathsTouched, actualSpec)
 		if !satisfied {
 			openDecs := append([]oath.OpenDecision(nil), diffRes.ReviewReasons...)
 			if len(openDecs) == 0 {
@@ -299,8 +357,8 @@ func (e *Evaluator) Evaluate(in oath.GateInput) *oath.GateOutput {
 		waiverRefs = refs
 	}
 
-	// 7. Verifier outcome validation (R27, R36, R44, R45, R46).
-	val := e.validateOutcomes(in, candTree, manifestDigest, isLocalAdvisory)
+	// 7. Verifier outcome validation (R27, R32, R33, R36, R44, R45, R46, P0-03, P0-04, P0-06).
+	val := e.validateOutcomes(in, candTree, manifestDigest, expectedSpec, isLocalAdvisory)
 	if !val.passed {
 		return e.buildBlocked(
 			in,
@@ -331,11 +389,21 @@ func (e *Evaluator) Evaluate(in oath.GateInput) *oath.GateOutput {
 		ObservedByCandidate: val.observedByCandidateOnly && len(val.observedCases) > 0,
 	})
 	if err != nil {
+		// Preserve GateError status/reason rather than flattening to infra_fault (P1-17).
+		st := oath.StatusInconclusive
+		rc := oath.ReasonInfraFault
+		retryable := false
+		var ge *oath.GateError
+		if errors.As(err, &ge) {
+			st = ge.Status
+			rc = oath.SafeReasonCode(ge.ReasonCode)
+			retryable = ge.Retryable
+		}
 		return e.buildBlocked(
 			in,
-			oath.StatusInconclusive,
-			oath.ReasonInfraFault,
-			false,
+			st,
+			rc,
+			retryable,
 			diffRes,
 			nil,
 			expectedSpec,
@@ -343,7 +411,7 @@ func (e *Evaluator) Evaluate(in oath.GateInput) *oath.GateOutput {
 			existingDigests,
 			nil,
 			nil,
-			[]oath.DiagnosticFinding{{ReasonCode: oath.ReasonInfraFault}},
+			[]oath.DiagnosticFinding{{ReasonCode: rc, Retryable: retryable}},
 		)
 	}
 	if !invRes.Passed {
@@ -364,20 +432,50 @@ func (e *Evaluator) Evaluate(in oath.GateInput) *oath.GateOutput {
 		)
 	}
 
-	// 9. Exact 3-Record emission: ALL conjuncts hold -> AdmissionReceipt only (Evaluation == nil).
+	// 9. Mode A (ModeLocal) NEVER mints a publishable AdmissionReceipt (P0-16).
+	if in.Mode == oath.ModeLocal {
+		summary := oath.CLISummary{
+			Scope:      in.Scope,
+			Mode:       in.Mode,
+			Status:     oath.StatusEligible,
+			Reason:     oath.ReasonOK,
+			Retryable:  false,
+			BaseCommit: in.BaseCommit,
+			Candidate:  in.CandidateCommit,
+			Findings:   val.advisoryFindings,
+		}
+		return &oath.GateOutput{
+			Status:          oath.StatusEligible,
+			ExitCode:        oath.ExitCodeForStatus(oath.StatusEligible),
+			ReasonCode:      oath.ReasonOK,
+			Retryable:       false,
+			Receipt:         nil,
+			Evaluation:      nil,
+			DiffClass:       diffRes,
+			InventoryResult: invRes,
+			Findings:        val.advisoryFindings,
+			CLISummary:      summary,
+		}
+	}
+
+	// 10. Exact 3-Record emission: ALL conjuncts hold -> AdmissionReceipt only (Evaluation == nil).
 	requiredSigners := collectRequiredSigners(in)
 	proposedPolicyDigest := in.Policy.Digest
-	for _, w := range in.Waivers {
-		if w != nil && w.NewPolicyDigest != "" {
-			for _, ref := range waiverRefs {
-				if ref == w.WaiverID {
-					proposedPolicyDigest = w.NewPolicyDigest
-					break
+	if in.ProposedPolicyDigest != "" {
+		proposedPolicyDigest = in.ProposedPolicyDigest
+	} else {
+		for _, w := range in.Waivers {
+			if w != nil && w.NewPolicyDigest != "" {
+				for _, ref := range waiverRefs {
+					if ref == w.WaiverID {
+						proposedPolicyDigest = w.NewPolicyDigest
+						break
+					}
 				}
 			}
 		}
 	}
-	receipt := &oath.AdmissionReceipt{
+	receiptObj := &oath.AdmissionReceipt{
 		SchemaVersion:         oath.SchemaVersionAdmission,
 		ProjectID:             in.ProjectID,
 		TargetRef:             in.TargetRef,
@@ -423,7 +521,7 @@ func (e *Evaluator) Evaluate(in oath.GateInput) *oath.GateOutput {
 		ExitCode:        oath.ExitCodeForStatus(oath.StatusEligible),
 		ReasonCode:      oath.ReasonOK,
 		Retryable:       false,
-		Receipt:         receipt,
+		Receipt:         receiptObj,
 		Evaluation:      nil,
 		DiffClass:       diffRes,
 		InventoryResult: invRes,
@@ -432,7 +530,27 @@ func (e *Evaluator) Evaluate(in oath.GateInput) *oath.GateOutput {
 	}
 }
 
-func (e *Evaluator) validateControlWaivers(in oath.GateInput, treeDigest, diffDigest string, touchedControls []string) (bool, []string, string) {
+// needsControlWaiver implements R04 / P1-01: if ONLY SpecPathsTouched changed and
+// handoff already approved the spec change, no separate detached Waiver is needed.
+func needsControlWaiver(diffRes *oath.DiffClassificationResult, specApproved bool) bool {
+	if diffRes == nil {
+		return false
+	}
+	if len(diffRes.ControlPathsTouched) > 0 {
+		return true
+	}
+	if !specApproved {
+		return true
+	}
+	for _, r := range diffRes.ReviewReasons {
+		if r.ReasonCode != oath.ReasonSpecUnapprovedEdit && r.ReasonCode != oath.ReasonAssignmentPending {
+			return true
+		}
+	}
+	return false
+}
+
+func (e *Evaluator) validateControlWaivers(in oath.GateInput, treeDigest, diffDigest string, touchedControls []string, actualSpec string) (bool, []string, string) {
 	failReason := oath.ReasonControlChangeUnapproved
 	var validRefs []string
 	for _, w := range in.Waivers {
@@ -443,7 +561,20 @@ func (e *Evaluator) validateControlWaivers(in oath.GateInput, treeDigest, diffDi
 			failReason = oath.ReasonWaiverAlreadyConsumed
 			continue
 		}
-		if err := e.receiptSvc.ValidateWaiver(w, in.Policy, in.BaseCommit, in.CandidateCommit, treeDigest, diffDigest, in.Now); err != nil {
+		// Enforce full cryptographic signer + quorum + policy/spec digest binding (P0-12).
+		if err := receipt.ValidateWaiverCryptoContext(
+			w,
+			in.Policy,
+			in.BaseCommit,
+			in.CandidateCommit,
+			treeDigest,
+			diffDigest,
+			in.ParentSpecDigest,
+			actualSpec,
+			in.ProposedPolicyDigest,
+			in.VerifiedWaiverSigners[w.WaiverID],
+			in.Now,
+		); err != nil {
 			var ge *oath.GateError
 			if errors.As(err, &ge) {
 				failReason = oath.SafeReasonCode(ge.ReasonCode)
@@ -452,13 +583,14 @@ func (e *Evaluator) validateControlWaivers(in oath.GateInput, treeDigest, diffDi
 			}
 			continue
 		}
-		// Meaning approval alone never authorizes a downgrade or control waiver (R47).
-		if !w.DistinctFromMeaning {
-			failReason = oath.ReasonWaiverInvalid
-			continue
-		}
-		if w.SignerRole == "agent" {
-			failReason = oath.ReasonWaiverInvalid
+		// Also honor any injected ReceiptService.ValidateWaiver check (e.g. contract/unit tests).
+		if err := e.receiptSvc.ValidateWaiver(w, in.Policy, in.BaseCommit, in.CandidateCommit, treeDigest, diffDigest, in.Now); err != nil {
+			var ge *oath.GateError
+			if errors.As(err, &ge) {
+				failReason = oath.SafeReasonCode(ge.ReasonCode)
+			} else {
+				failReason = oath.ReasonWaiverInvalid
+			}
 			continue
 		}
 		if !coversControls(w.AffectedControls, touchedControls) {
@@ -474,53 +606,62 @@ func (e *Evaluator) validateControlWaivers(in oath.GateInput, treeDigest, diffDi
 	return false, nil, failReason
 }
 
+// coversControls verifies that every touched control path is explicitly covered
+// by allowed. Empty allowed with non-empty touched returns false, and wildcard
+// "*" is strictly prohibited (P0-05). Comparisons are case-insensitive.
 func coversControls(allowed, touched []string) bool {
-	if len(allowed) == 0 || len(touched) == 0 {
+	if len(touched) == 0 {
 		return true
+	}
+	if len(allowed) == 0 {
+		return false
 	}
 	set := make(map[string]bool, len(allowed))
 	for _, a := range allowed {
-		set[a] = true
+		norm := strings.ToLower(strings.TrimSpace(a))
+		if norm == "" || norm == "*" || norm == "all" || norm == "any" || norm == "generic" {
+			continue
+		}
+		set[norm] = true
 	}
 	for _, t := range touched {
-		if !set[t] && !set["*"] {
+		if !set[strings.ToLower(strings.TrimSpace(t))] {
 			return false
 		}
 	}
 	return true
 }
 
-func validateOracles(controls []oath.OracleControl) ([]oath.OpenObligation, []oath.DiagnosticFinding) {
+// validateOracles delegates directly to runner.QualifyOracle and preserves
+// StatusInconclusive vs StatusFailed (P1-10).
+func validateOracles(controls []oath.OracleControl) (oath.GateStatus, []oath.OpenObligation, []oath.DiagnosticFinding) {
 	var obs []oath.OpenObligation
 	var findings []oath.DiagnosticFinding
+	overall := oath.StatusEligible
 	for _, oc := range controls {
-		var detail string
-		switch {
-		case !oc.GoodWitnessPassed || oc.GoodWitnessError != "":
-			detail = "positive witness failed"
-		case oc.BadVariantPassed || oc.BadVariantError != "":
-			detail = "negative control failed to reject bad variant"
-		case oc.ExpectedFailReason != "" && oc.BadVariantFailReason != oc.ExpectedFailReason:
-			detail = fmt.Sprintf("negative control fail reason %q != expected %q", oc.BadVariantFailReason, oc.ExpectedFailReason)
-		case !oc.PremisesSatisfiable && !oc.EmptyDomainApproved:
-			detail = "vacuous premises without empty-domain approval"
-		case oc.IsHeldOut && oc.ExposedToAgent:
-			detail = "held-out oracle was exposed to agent"
-		}
-		if detail != "" {
+		st, rc, err := runner.QualifyOracle(oc)
+		if err != nil || st != oath.StatusEligible {
+			safeRC := oath.SafeReasonCode(rc)
+			detail := ""
+			if err != nil {
+				detail = err.Error()
+			}
 			obs = append(obs, oath.OpenObligation{
 				ID:         oc.OracleID,
 				Kind:       "oracle",
-				ReasonCode: oath.ReasonOracleNotQualified,
+				ReasonCode: safeRC,
 				Detail:     detail,
 			})
 			findings = append(findings, oath.DiagnosticFinding{
-				ReasonCode: oath.ReasonOracleNotQualified,
+				ReasonCode: safeRC,
 				CaseID:     oc.OracleID,
 			})
+			if overall == oath.StatusEligible || statusPriority(st) > statusPriority(overall) {
+				overall = st
+			}
 		}
 	}
-	return obs, findings
+	return overall, obs, findings
 }
 
 type outcomeValidationResult struct {
@@ -538,11 +679,12 @@ type outcomeValidationResult struct {
 	implDigests             []string
 }
 
-func (e *Evaluator) validateOutcomes(in oath.GateInput, candTree, manifestDigest string, isLocalAdvisory bool) outcomeValidationResult {
+func (e *Evaluator) validateOutcomes(in oath.GateInput, candTree, manifestDigest, expectedSpec string, isLocalAdvisory bool) outcomeValidationResult {
 	res := outcomeValidationResult{
 		passed:                  true,
 		observedByCandidateOnly: true,
 	}
+	hasConflict := false
 
 	fail := func(status oath.GateStatus, reason, id, detail string, hide bool) {
 		reason = oath.SafeReasonCode(reason)
@@ -557,6 +699,11 @@ func (e *Evaluator) validateOutcomes(in oath.GateInput, candTree, manifestDigest
 			ReasonCode: reason,
 			Detail:     detail,
 		})
+		// Never let StatusFailed overwrite an authoritative conflict (P1-24);
+		// only StatusPolicyViolation supersedes conflict for disclosure.
+		if hasConflict && status != oath.StatusPolicyViolation {
+			return
+		}
 		if res.passed || statusPriority(status) > statusPriority(res.status) {
 			res.passed = false
 			res.status = status
@@ -573,6 +720,7 @@ func (e *Evaluator) validateOutcomes(in oath.GateInput, candTree, manifestDigest
 			ReasonCode: reason,
 			Detail:     detail,
 		})
+		hasConflict = true
 		// Authoritative conflicts must block symmetrically in either arrival order (R44),
 		// while preserving policy_violation precedence for disclosure (§5).
 		if res.passed || res.status != oath.StatusPolicyViolation {
@@ -582,10 +730,28 @@ func (e *Evaluator) validateOutcomes(in oath.GateInput, candTree, manifestDigest
 		}
 	}
 
+	// Require non-empty active policy digest (P0-04 fail closed).
+	if strings.TrimSpace(in.Policy.Digest) == "" {
+		fail(oath.StatusPolicyViolation, oath.ReasonInvalidSignatureOrSchema, "policy", "missing active policy digest", true)
+		return res
+	}
+
+	// Index inventory case commitments from AcceptedInventory and SignedRequirements (P0-03).
+	caseCommitments := make(map[string]oath.AssuranceDimensions, len(in.AcceptedInventory.Cases)+len(in.SignedRequirements.Cases))
+	for _, ic := range in.AcceptedInventory.Cases {
+		caseCommitments[ic.ID] = ic.Commitment
+	}
+	for _, ic := range in.SignedRequirements.Cases {
+		if _, exists := caseCommitments[ic.ID]; !exists {
+			caseCommitments[ic.ID] = ic.Commitment
+		}
+	}
+
 	coveredImplProfiles := make(map[string]bool)
 	coveredImplVerifiers := make(map[string]bool)
 	designProfiles := make(map[string]bool)
 	designVerifiers := make(map[string]bool)
+	validImplWithCases := false
 
 	type groupKey struct {
 		kind     oath.SubjectKind
@@ -640,7 +806,7 @@ func (e *Evaluator) validateOutcomes(in oath.GateInput, candTree, manifestDigest
 			fail(oath.StatusFailed, oath.ReasonSaltMismatch, id, "verifier outcome salt mismatch", false)
 			continue
 		}
-		if in.Policy.Digest != "" && o.PolicyDigest != in.Policy.Digest {
+		if o.PolicyDigest != in.Policy.Digest {
 			fail(oath.StatusStale, oath.ReasonAssignmentAdvanced, id, "verifier outcome policy_digest mismatch", false)
 			continue
 		}
@@ -650,6 +816,18 @@ func (e *Evaluator) validateOutcomes(in oath.GateInput, candTree, manifestDigest
 		}
 		if o.ObservableInputsDigest == "" {
 			fail(oath.StatusFailed, oath.ReasonObservableInputsMismatch, id, "missing observable_inputs_digest", false)
+			continue
+		}
+		if in.ExpectedObservableDigest != "" && o.ObservableInputsDigest != in.ExpectedObservableDigest {
+			fail(oath.StatusFailed, oath.ReasonObservableInputsMismatch, id, "observable_inputs_digest mismatch", false)
+			continue
+		}
+		if expectedSpec != "" && o.SpecIdentity != expectedSpec {
+			fail(oath.StatusFailed, oath.ReasonSpecMismatch, id, "verifier outcome spec_identity mismatch", false)
+			continue
+		}
+		if in.Platform != "" && o.Platform != in.Platform {
+			fail(oath.StatusFailed, oath.ReasonObservableInputsMismatch, id, "verifier outcome platform mismatch", false)
 			continue
 		}
 		if !o.IndependentObserver {
@@ -710,7 +888,7 @@ func (e *Evaluator) validateOutcomes(in oath.GateInput, candTree, manifestDigest
 			}
 		}
 
-		// Subject-kind-specific checks (R36, R45, Freeze-Review §2B).
+		// Subject-kind-specific checks (R32, R33, R36, R45, P0-03, P0-04, Freeze-Review §2B).
 		switch o.SubjectKind {
 		case oath.SubjectKindDesign:
 			if o.Design == nil {
@@ -738,10 +916,76 @@ func (e *Evaluator) validateOutcomes(in oath.GateInput, candTree, manifestDigest
 				fail(oath.StatusFailed, oath.ReasonObservableInputsMismatch, id, "candidate_tree does not match source manifest tree_oid", false)
 				continue
 			}
-			if manifestDigest != "" && o.Implementation.SourceManifest.Digest != "" && o.Implementation.SourceManifest.Digest != manifestDigest {
-				fail(oath.StatusFailed, oath.ReasonObservableInputsMismatch, id, "source manifest digest mismatch", false)
+			if manifestDigest == "" || o.ManifestDigest != manifestDigest || o.Implementation.SourceManifest.Digest == "" || o.Implementation.SourceManifest.Digest != manifestDigest {
+				fail(oath.StatusFailed, oath.ReasonObservableInputsMismatch, id, "manifest_digest or source_manifest.digest mismatch", false)
 				continue
 			}
+			// R33: pre-declared ExpectedScope must be non-empty and cover observed cases.
+			if len(o.Implementation.ExpectedScope) == 0 {
+				fail(oath.StatusInconclusive, oath.ReasonIncompleteExecution, id, "missing pre-declared expected_scope", false)
+				continue
+			}
+			scopeSet := make(map[string]bool, len(o.Implementation.ExpectedScope))
+			for _, sc := range o.Implementation.ExpectedScope {
+				if trimmed := strings.TrimSpace(sc); trimmed != "" {
+					scopeSet[trimmed] = true
+				}
+			}
+			scopeUncovered := false
+			for _, oc := range o.Implementation.ObservedCases {
+				if !scopeSet[oc.ID] && (oc.Package == "" || !scopeSet[oc.Package]) {
+					fail(oath.StatusInconclusive, oath.ReasonIncompleteExecution, oc.ID, "observed case not covered by expected_scope", false)
+					scopeUncovered = true
+					break
+				}
+			}
+			if scopeUncovered {
+				continue
+			}
+			// R32: every CaseClaimLink must be Satisfied with a non-empty EventID.
+			claimFailed := false
+			for _, link := range o.Implementation.CaseClaimLinks {
+				if !link.Satisfied || strings.TrimSpace(link.EventID) == "" {
+					linkID := link.ClaimID
+					if linkID == "" {
+						linkID = link.CaseID
+					}
+					fail(oath.StatusFailed, oath.ReasonRequiredCaseFailed, linkID, "unsatisfied or unlinked case_claim_link", false)
+					claimFailed = true
+					break
+				}
+			}
+			if claimFailed {
+				continue
+			}
+			// P0-03: Check full AssuranceDimensions via CheckAssuranceDowngrade against
+			// HardFloors AND every matched InventoryCase.Commitment.
+			if !isLocalAdvisory {
+				obsFloor := observedAssuranceFromOutcome(o, in.Policy.HardFloors)
+				if dd := e.polEngine.CheckAssuranceDowngrade(in.Policy.HardFloors, obsFloor, in.Policy.HardFloors); len(dd) > 0 {
+					for _, d := range dd {
+						fail(oath.StatusFailed, d.ReasonCode, id, "assurance dimension violation: "+d.Path, false)
+					}
+					continue
+				}
+				caseDowngraded := false
+				for _, oc := range o.Implementation.ObservedCases {
+					if comm, ok := caseCommitments[oc.ID]; ok {
+						obsCase := observedAssuranceFromOutcome(o, comm)
+						if dd := e.polEngine.CheckAssuranceDowngrade(comm, obsCase, in.Policy.HardFloors); len(dd) > 0 {
+							for _, d := range dd {
+								fail(oath.StatusFailed, d.ReasonCode, oc.ID, "case assurance downgrade: "+d.Path, false)
+							}
+							caseDowngraded = true
+							break
+						}
+					}
+				}
+				if caseDowngraded {
+					continue
+				}
+			}
+
 			// Check per-case authoritative contradiction across runs (R44).
 			conflictFound := false
 			for _, oc := range o.Implementation.ObservedCases {
@@ -756,6 +1000,9 @@ func (e *Evaluator) validateOutcomes(in oath.GateInput, candTree, manifestDigest
 				continue
 			}
 
+			if len(o.Implementation.ObservedCases) > 0 {
+				validImplWithCases = true
+			}
 			coveredImplProfiles[o.Profile] = true
 			coveredImplVerifiers[o.VerifierID] = true
 			res.observedByCandidateOnly = false
@@ -801,6 +1048,11 @@ func (e *Evaluator) validateOutcomes(in oath.GateInput, candTree, manifestDigest
 		}
 	}
 
+	// P0-06: Zero-outcome / zero-test suite can NEVER pass as eligible.
+	if !validImplWithCases && res.passed {
+		fail(oath.StatusFailed, oath.ReasonZeroTestSuite, "outcomes", "at least one valid implementation outcome with observed cases is required", false)
+	}
+
 	res.sealedGroupIDs = sortedSetKeys(groupSet)
 	res.sealedRunIDs = sortedSetKeys(runSet)
 	res.designDigests = sortedSetKeys(designSet)
@@ -808,9 +1060,39 @@ func (e *Evaluator) validateOutcomes(in oath.GateInput, candTree, manifestDigest
 	return res
 }
 
+func observedAssuranceFromOutcome(o *oath.VerifierOutcome, target oath.AssuranceDimensions) oath.AssuranceDimensions {
+	var checkers []string
+	if strings.TrimSpace(o.CheckerID) != "" {
+		checkers = []string{o.CheckerID}
+	}
+	coverageMode := ""
+	if o.Complete && o.Implementation != nil && len(o.Implementation.ExpectedScope) > 0 {
+		coverageMode = "enumerated"
+	}
+	return oath.AssuranceDimensions{
+		MinIsolationTier:     o.ActualIsolationTier,
+		RequireVerifiedTier2: o.ActualIsolationProps.VerifiedTier2(),
+		OracleIndependence:   o.OracleIndependence,
+		EvidenceKind:         o.EvidenceKind,
+		CoverageMode:         coverageMode,
+		MinBound:             o.Bounds,
+		ReplayRequired:       o.ReplayStatus == "replayed",
+		AllowedAssumptions:   o.ObservedAssumptions,
+		AllowedAxioms:        o.ObservedAxioms,
+		QualifiedCheckers:    checkers,
+		ToolchainConstraint:  target.ToolchainConstraint,
+		ProofFormat:          target.ProofFormat,
+		ProvenanceRequired:   o.VerifierBinaryDigest != "" && o.CheckerDigest != "" && o.InvocationDigest != "" && o.EnvironmentDigest != "",
+		FreshnessRequired:    o.Salt != "" && o.ObservableInputsDigest != "" && o.DependencyManifestDigest != "",
+		RawDigestsRequired:   o.ManifestDigest != "" && (o.Implementation == nil || (o.Implementation.SourceManifest.Digest != "" && o.Implementation.TestedObjectDigest != "")),
+	}
+}
+
 func isContradictoryCaseStatus(a, b oath.CaseOutcomeStatus) bool {
-	return (a == oath.CasePass && (b == oath.CaseFail || b == oath.CaseBuildFail || b == oath.CaseXPass)) ||
-		(b == oath.CasePass && (a == oath.CaseFail || a == oath.CaseBuildFail || a == oath.CaseXPass))
+	contradictsPass := func(s oath.CaseOutcomeStatus) bool {
+		return s == oath.CaseFail || s == oath.CaseBuildFail || s == oath.CaseXPass || s == oath.CaseSkip || s == oath.CaseXFail
+	}
+	return (a == oath.CasePass && contradictsPass(b)) || (b == oath.CasePass && contradictsPass(a))
 }
 
 func classifyInventoryFailure(inv *oath.InventoryReconcileResult) (oath.GateStatus, string, []oath.OpenObligation, []oath.DiagnosticFinding) {
@@ -980,6 +1262,16 @@ func collectOutcomeDigests(outcomes []*oath.VerifierOutcome) []string {
 }
 
 func collectRequiredSigners(in oath.GateInput) []string {
+	// Prefer configured required signers from protected view V (P1-24).
+	if len(in.ConfiguredRequiredSigners) > 0 {
+		set := make(map[string]bool, len(in.ConfiguredRequiredSigners))
+		for _, s := range in.ConfiguredRequiredSigners {
+			if trimmed := strings.TrimSpace(s); trimmed != "" {
+				set[trimmed] = true
+			}
+		}
+		return sortedSetKeys(set)
+	}
 	set := make(map[string]bool)
 	for _, s := range in.VerifiedSigners {
 		if s.Principal != "" && !s.Revoked {

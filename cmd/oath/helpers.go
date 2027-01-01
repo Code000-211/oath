@@ -28,6 +28,8 @@ const (
 	defaultTargetRef   = "refs/heads/main"
 	policyRelPath      = ".oath/policy.json"
 	signersRelPath     = ".oath/allowed_signers"
+	revocationsRelPath = ".oath/revocations"
+	oraclesRelPath     = ".oath/oracles.json"
 	maxInputFileBytes  = 16 * 1024 * 1024 // 16 MiB
 	maxSpecStdinBytes  = 1 * 1024 * 1024  // 1 MiB
 	maxJSONOutputBytes = 1 * 1024 * 1024
@@ -327,31 +329,160 @@ func loadProtectedPolicy(
 		".oath/policy.json not found on protected base B", false, nil)
 }
 
+// loadAllowedSigners enforces P0-01:
+//   - Always reads .oath/allowed_signers AND .oath/revocations from protected base B
+//     (marking all keys parsed from .oath/revocations as Revoked=true).
+//   - In ModeEnforced (B2), any --allowed-signers override is REJECTED.
+//   - In ModeObserve (B1) bootstrap (only when absent on B), any path inside
+//     gp.RepoRoot() is REJECTED so candidate working trees cannot supply trust roots.
 func loadAllowedSigners(
 	ctx context.Context,
 	gp *gitplumb.Client,
 	baseOID string,
 	explicitPath string,
+	mode oath.DeploymentMode,
 ) ([]oath.SignerIdentity, error) {
+	if explicitPath != "" && mode == oath.ModeEnforced {
+		return nil, oath.NewGateError(oath.StatusPolicyViolation, oath.ReasonPolicyViolation,
+			"--allowed-signers override is forbidden in mode B2; commit trust roots on protected base B", false, nil)
+	}
+
+	var baseSigners []oath.SignerIdentity
+	var revocations []oath.SignerIdentity
+	baseExists := false
+
+	if gp != nil && baseOID != "" {
+		raw, err := gp.ReadBlobAt(ctx, baseOID, signersRelPath)
+		if err == nil {
+			baseExists = true
+			baseSigners, err = receipt.ParseAllowedSigners(raw)
+			if err != nil {
+				return nil, err
+			}
+		} else if !errors.Is(err, os.ErrNotExist) {
+			return nil, err
+		}
+
+		revRaw, revErr := gp.ReadBlobAt(ctx, baseOID, revocationsRelPath)
+		if revErr == nil {
+			parsedRev, parseErr := receipt.ParseAllowedSigners(revRaw)
+			if parseErr != nil {
+				return nil, parseErr
+			}
+			for i := range parsedRev {
+				parsedRev[i].Revoked = true
+			}
+			revocations = append(revocations, parsedRev...)
+		} else if !errors.Is(revErr, os.ErrNotExist) {
+			return nil, revErr
+		}
+	}
+
 	if explicitPath != "" {
+		if baseExists {
+			return nil, oath.NewGateError(oath.StatusPolicyViolation, oath.ReasonPolicyViolation,
+				"--allowed-signers cannot override existing .oath/allowed_signers on protected base B", false, nil)
+		}
+		if gp != nil && isPathInsideDir(explicitPath, gp.RepoRoot()) {
+			return nil, oath.NewGateError(oath.StatusPolicyViolation, oath.ReasonPolicyViolation,
+				"candidate-tree allowed_signers cannot supply trust root", false, nil)
+		}
 		raw, err := readFileBounded(explicitPath, maxInputFileBytes)
 		if err != nil {
 			return nil, oath.NewGateError(oath.StatusInconclusive, oath.ReasonInvalidSignatureOrSchema,
 				fmt.Sprintf("read --allowed-signers %q", explicitPath), false, err)
 		}
-		return receipt.ParseAllowedSigners(raw)
+		parsed, err := receipt.ParseAllowedSigners(raw)
+		if err != nil {
+			return nil, err
+		}
+		return append(parsed, revocations...), nil
 	}
-	if gp == nil || baseOID == "" {
+
+	if !baseExists && len(revocations) == 0 {
 		return nil, nil
 	}
-	raw, err := gp.ReadBlobAt(ctx, baseOID, signersRelPath)
-	if err != nil {
-		if errors.Is(err, os.ErrNotExist) {
-			return nil, nil
+	return append(baseSigners, revocations...), nil
+}
+
+// loadOracles loads qualified OracleControl entries from protected base B
+// (.oath/oracles.json) or an explicit --oracles path (P0-15).
+func loadOracles(
+	ctx context.Context,
+	gp *gitplumb.Client,
+	receiptSvc *receipt.Service,
+	baseOID string,
+	explicitPath string,
+	mode oath.DeploymentMode,
+) ([]oath.OracleControl, error) {
+	var baseRaw []byte
+	baseExists := false
+	if gp != nil && baseOID != "" {
+		raw, err := gp.ReadBlobAt(ctx, baseOID, oraclesRelPath)
+		if err == nil {
+			baseExists = true
+			baseRaw = raw
+		} else if !errors.Is(err, os.ErrNotExist) {
+			return nil, err
 		}
+	}
+
+	if explicitPath != "" {
+		if baseExists && mode == oath.ModeEnforced {
+			return nil, oath.NewGateError(oath.StatusPolicyViolation, oath.ReasonPolicyViolation,
+				"--oracles cannot override existing .oath/oracles.json on protected base B in mode B2", false, nil)
+		}
+		if !baseExists && gp != nil && isPathInsideDir(explicitPath, gp.RepoRoot()) {
+			return nil, oath.NewGateError(oath.StatusPolicyViolation, oath.ReasonPolicyViolation,
+				"candidate-tree oracles file cannot authorize itself", false, nil)
+		}
+		raw, err := readFileBounded(explicitPath, maxInputFileBytes)
+		if err != nil {
+			return nil, oath.NewGateError(oath.StatusInconclusive, oath.ReasonOracleNotQualified,
+				fmt.Sprintf("read --oracles %q", explicitPath), false, err)
+		}
+		var controls []oath.OracleControl
+		if err := receiptSvc.DecodeStrictJSON(raw, &controls); err != nil {
+			return nil, err
+		}
+		return controls, nil
+	}
+
+	if !baseExists {
+		return nil, nil
+	}
+	var controls []oath.OracleControl
+	if err := receiptSvc.DecodeStrictJSON(baseRaw, &controls); err != nil {
 		return nil, err
 	}
-	return receipt.ParseAllowedSigners(raw)
+	return controls, nil
+}
+
+func configuredRequiredSigners(allowed []oath.SignerIdentity) []string {
+	seen := make(map[string]bool)
+	for _, s := range allowed {
+		if !s.Revoked && strings.TrimSpace(s.Principal) != "" {
+			seen[s.Principal] = true
+		}
+	}
+	out := make([]string, 0, len(seen))
+	for p := range seen {
+		out = append(out, p)
+	}
+	sort.Strings(out)
+	return out
+}
+
+func statementHasSubjectSHA256(stmt *oath.InTotoStatement, wantHex string) bool {
+	if stmt == nil || wantHex == "" {
+		return false
+	}
+	for _, s := range stmt.Subject {
+		if s.Digest["sha256"] == wantHex {
+			return true
+		}
+	}
+	return false
 }
 
 func loadDSSEEnvelopeFile(path string) (*oath.DSSEEnvelope, error) {

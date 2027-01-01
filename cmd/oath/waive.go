@@ -119,7 +119,7 @@ func cmdWaive(args []string, stdout, stderr io.Writer) int {
 				gp = c
 			}
 		}
-		allowed, err := loadAllowedSigners(context.Background(), gp, *baseOID, *signersPath)
+		allowed, err := loadAllowedSigners(context.Background(), gp, *baseOID, *signersPath, oath.ModeObserve)
 		if err != nil {
 			st, rc, _ := gateErrDetails(err, oath.StatusPolicyViolation, oath.ReasonInvalidSignatureOrSchema)
 			logDiag(stderr, *quiet, "load allowed_signers: %v", err)
@@ -150,7 +150,12 @@ func cmdWaive(args []string, stdout, stderr io.Writer) int {
 				Reason: rc,
 			})
 		}
-		stmt, signer, err := receiptSvc.VerifyEnvelope(env, oath.SSHSIGNamespaceWaiver, allowed, []string{"maintainer", "publisher"})
+		minQuorum := 1
+		if pol != nil && int(pol.RequiredReviewQuorum) > minQuorum {
+			minQuorum = int(pol.RequiredReviewQuorum)
+		}
+		waiverRoles := []string{"maintainer", "publisher", "owner", "security"}
+		stmt, signers, err := receipt.VerifyEnvelopeQuorum(env, oath.SSHSIGNamespaceWaiver, allowed, waiverRoles, minQuorum, now)
 		if err != nil {
 			st, rc, _ := gateErrDetails(err, oath.StatusPolicyViolation, oath.ReasonWaiverInvalid)
 			logDiag(stderr, *quiet, "verify waiver envelope: %v", err)
@@ -170,6 +175,16 @@ func cmdWaive(args []string, stdout, stderr io.Writer) int {
 				Reason: oath.ReasonWaiverInvalid,
 			})
 		}
+		predSum := sha256.Sum256(stmt.Predicate)
+		if !statementHasSubjectSHA256(stmt, hex.EncodeToString(predSum[:])) {
+			logDiag(stderr, *quiet, "waiver envelope subject does not bind waiver payload digest")
+			return emitWaiveResult(*jsonOut, *quiet, stdout, stderr, waiveSummary{
+				Scope:  "waive",
+				Mode:   oath.ModeObserve,
+				Status: oath.StatusPolicyViolation,
+				Reason: oath.ReasonWaiverInvalid,
+			})
+		}
 		var w oath.Waiver
 		if err := receiptSvc.DecodeStrictJSON(stmt.Predicate, &w); err != nil {
 			st, rc, _ := gateErrDetails(err, oath.StatusPolicyViolation, oath.ReasonWaiverInvalid)
@@ -181,8 +196,41 @@ func cmdWaive(args []string, stdout, stderr io.Writer) int {
 				Reason: rc,
 			})
 		}
+		// P1-19: ALWAYS validate structural/semantic waiver invariants AND bind
+		// w.SignerID / w.SignerRole to a verified cryptographic signer even when
+		// --policy or target flags are omitted.
+		if err := receipt.ValidateWaiverStructure(&w, now); err != nil {
+			st, rc, _ := gateErrDetails(err, oath.StatusPolicyViolation, oath.ReasonWaiverInvalid)
+			logDiag(stderr, *quiet, "validate waiver structure: %v", err)
+			return emitWaiveResult(*jsonOut, *quiet, stdout, stderr, waiveSummary{
+				Scope:    "waive",
+				Mode:     oath.ModeObserve,
+				Status:   st,
+				Reason:   rc,
+				WaiverID: w.WaiverID,
+			})
+		}
+		signerMatched := false
+		principal := ""
+		for _, s := range signers {
+			if s.Principal == w.SignerID && strings.EqualFold(s.Role, w.SignerRole) {
+				signerMatched = true
+				principal = s.Principal
+				break
+			}
+		}
+		if !signerMatched {
+			logDiag(stderr, *quiet, "waiver signer_id %q (role %q) not matched by verified cryptographic signer", w.SignerID, w.SignerRole)
+			return emitWaiveResult(*jsonOut, *quiet, stdout, stderr, waiveSummary{
+				Scope:    "waive",
+				Mode:     oath.ModeObserve,
+				Status:   oath.StatusPolicyViolation,
+				Reason:   oath.ReasonWaiverInvalid,
+				WaiverID: w.WaiverID,
+			})
+		}
 		if pol != nil && (*baseOID != "" || *candOID != "" || *treeOID != "" || *diffDigest != "") {
-			if err := receiptSvc.ValidateWaiver(&w, pol, *baseOID, *candOID, *treeOID, *diffDigest, now); err != nil {
+			if err := receipt.ValidateWaiverCryptoContext(&w, pol, *baseOID, *candOID, *treeOID, *diffDigest, *oldSpec, *newSpec, *newPolicy, signers, now); err != nil {
 				st, rc, _ := gateErrDetails(err, oath.StatusPolicyViolation, oath.ReasonWaiverInvalid)
 				logDiag(stderr, *quiet, "validate waiver scope: %v", err)
 				return emitWaiveResult(*jsonOut, *quiet, stdout, stderr, waiveSummary{
@@ -193,19 +241,6 @@ func cmdWaive(args []string, stdout, stderr io.Writer) int {
 					WaiverID: w.WaiverID,
 				})
 			}
-		} else if w.ExpiresAt != nil && !now.Before(*w.ExpiresAt) {
-			logDiag(stderr, *quiet, "waiver %q has expired", w.WaiverID)
-			return emitWaiveResult(*jsonOut, *quiet, stdout, stderr, waiveSummary{
-				Scope:    "waive",
-				Mode:     oath.ModeObserve,
-				Status:   oath.StatusPolicyViolation,
-				Reason:   oath.ReasonWaiverExpired,
-				WaiverID: w.WaiverID,
-			})
-		}
-		principal := ""
-		if signer != nil {
-			principal = signer.Principal
 		}
 		return emitWaiveResult(*jsonOut, *quiet, stdout, stderr, waiveSummary{
 			Scope:    "waive",
@@ -273,8 +308,7 @@ func cmdWaive(args []string, stdout, stderr io.Writer) int {
 		nspec = ospec
 	}
 	role := strings.TrimSpace(*signerRole)
-	switch strings.ToLower(role) {
-	case "agent", "service", "workload", "bot":
+	if !receipt.AllowedWaiverRoles[strings.ToLower(role)] {
 		logDiag(stderr, *quiet, "waiver cannot be signed by role %q", role)
 		return emitWaiveResult(*jsonOut, *quiet, stdout, stderr, waiveSummary{
 			Scope:  "waive",

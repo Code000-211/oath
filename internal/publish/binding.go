@@ -10,9 +10,12 @@ import (
 	"os"
 	"path/filepath"
 	"sort"
+	"strings"
 	"sync"
+	"syscall"
 	"time"
 
+	"github.com/Code000-211/oath/internal/receipt"
 	"github.com/Code000-211/oath/pkg/oath"
 )
 
@@ -33,90 +36,146 @@ type BindingRecord struct {
 }
 
 type persistedBindingStore struct {
-	SchemaVersion string                           `json:"schema_version"`
-	Bindings      map[string]BindingRecord         `json:"bindings"`
-	Evaluations   map[string][]oath.GateEvaluation `json:"evaluations"`
+	SchemaVersion   string                           `json:"schema_version"`
+	Bindings        map[string]BindingRecord         `json:"bindings"`
+	Evaluations     map[string][]oath.GateEvaluation `json:"evaluations"`
+	ConsumedWaivers map[string]bool                  `json:"consumed_waivers,omitempty"`
 }
 
-// BindingStore is a thread-safe, optionally durable JSON store for write-once
-// eligible publication bindings and append-only intermediate gate evaluations.
+// BindingStore is a thread-safe, cross-process-locked, optionally durable JSON
+// store for write-once eligible publication bindings, append-only intermediate
+// gate evaluations, and durably consumed one-use waivers.
 // All disk I/O runs off the read lock.
 type BindingStore struct {
 	path    string
 	writeMu sync.Mutex
 
-	mu          sync.RWMutex
-	bindings    map[string]BindingRecord
-	evaluations map[string][]oath.GateEvaluation
+	mu              sync.RWMutex
+	bindings        map[string]BindingRecord
+	evaluations     map[string][]oath.GateEvaluation
+	consumedWaivers map[string]bool
 }
 
 // NewBindingStore opens or initializes a BindingStore. An empty path runs in memory.
 func NewBindingStore(path string) (*BindingStore, error) {
 	s := &BindingStore{
-		path:        path,
-		bindings:    make(map[string]BindingRecord),
-		evaluations: make(map[string][]oath.GateEvaluation),
+		path:            path,
+		bindings:        make(map[string]BindingRecord),
+		evaluations:     make(map[string][]oath.GateEvaluation),
+		consumedWaivers: make(map[string]bool),
 	}
 	if path == "" {
 		return s, nil
 	}
-	data, err := os.ReadFile(path)
+	if err := s.reloadLocked(); err != nil {
+		return nil, err
+	}
+	return s, nil
+}
+
+func (s *BindingStore) reloadLocked() error {
+	if s.path == "" {
+		return nil
+	}
+	data, err := os.ReadFile(s.path)
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) {
-			return s, nil
+			return nil
 		}
-		return nil, fmt.Errorf("read binding store %q: %w", path, err)
+		return fmt.Errorf("read binding store %q: %w", s.path, err)
 	}
 	if len(bytes.TrimSpace(data)) == 0 {
-		return s, nil
+		return nil
 	}
 	var ps persistedBindingStore
-	if err := json.Unmarshal(data, &ps); err != nil {
-		return nil, fmt.Errorf("decode binding store %q: %w", path, err)
+	if err := receipt.DecodeStrictJSON(data, &ps); err != nil {
+		return fmt.Errorf("decode binding store %q: %w", s.path, err)
 	}
 	if ps.SchemaVersion != "" && ps.SchemaVersion != bindingStoreSchemaVersion {
-		return nil, fmt.Errorf("unsupported binding store schema version %q", ps.SchemaVersion)
+		return fmt.Errorf("unsupported binding store schema version %q", ps.SchemaVersion)
 	}
+	bindings := make(map[string]BindingRecord, len(ps.Bindings))
 	for k, v := range ps.Bindings {
-		s.bindings[k] = cloneBinding(v)
+		bindings[k] = cloneBinding(v)
 	}
+	evals := make(map[string][]oath.GateEvaluation, len(ps.Evaluations))
 	for k, evs := range ps.Evaluations {
 		cp := make([]oath.GateEvaluation, len(evs))
 		for i, ev := range evs {
 			cp[i] = cloneEvaluation(ev)
 		}
-		s.evaluations[k] = cp
+		evals[k] = cp
 	}
-	return s, nil
+	consumed := make(map[string]bool, len(ps.ConsumedWaivers))
+	for wid, used := range ps.ConsumedWaivers {
+		if used && wid != "" {
+			consumed[wid] = true
+		}
+	}
+	s.mu.Lock()
+	s.bindings = bindings
+	s.evaluations = evals
+	s.consumedWaivers = consumed
+	s.mu.Unlock()
+	return nil
+}
+
+// validateEligibleReceipt verifies AdmissionReceipt schema/completeness AND
+// exact canonical SHA-256 digest binding (P0-14).
+func validateEligibleReceipt(r *oath.AdmissionReceipt, receiptDigest string) error {
+	if r == nil {
+		return oath.NewGateError(oath.StatusPolicyViolation, oath.ReasonInvalidSignatureOrSchema, "admission receipt must not be nil", false, nil)
+	}
+	if receiptDigest == "" {
+		return oath.NewGateError(oath.StatusPolicyViolation, oath.ReasonInvalidSignatureOrSchema, "receipt_digest must be non-empty", false, nil)
+	}
+	if r.Status != oath.StatusEligible {
+		return oath.NewGateError(
+			oath.StatusPolicyViolation,
+			oath.ReasonInvalidSignatureOrSchema,
+			fmt.Sprintf("only eligible receipts may consume write-once binding, got %q", r.Status),
+			false,
+			nil,
+		)
+	}
+	raw, err := json.Marshal(r)
+	if err != nil {
+		return oath.NewGateError(oath.StatusPolicyViolation, oath.ReasonInvalidSignatureOrSchema, "marshal admission receipt", false, err)
+	}
+	if _, err := receipt.ValidateAdmissionReceipt(raw); err != nil {
+		return err
+	}
+	computedDigest, err := receipt.SHA256Canonical(r)
+	if err != nil {
+		return oath.NewGateError(oath.StatusPolicyViolation, oath.ReasonInvalidSignatureOrSchema, "canonicalize admission receipt", false, err)
+	}
+	if computedDigest != receiptDigest {
+		return oath.NewGateError(
+			oath.StatusPolicyViolation,
+			oath.ReasonInvalidSignatureOrSchema,
+			fmt.Sprintf("receipt_digest mismatch: computed %q, got %q", computedDigest, receiptDigest),
+			false,
+			nil,
+		)
+	}
+	return nil
 }
 
 // BindEligible performs a strictly conditional write-once create for (project, ref, B, C).
 // Intermediate non-eligible evaluations are rejected (R43, R50).
 // Re-binding the exact same receiptDigest returns the existing record with created=false.
 // Re-binding a different receiptDigest returns a GateError with ReasonReceiptAlreadyBound.
-func (s *BindingStore) BindEligible(key oath.ReceiptBindingKey, receipt *oath.AdmissionReceipt, receiptDigest string) (*BindingRecord, bool, error) {
+func (s *BindingStore) BindEligible(key oath.ReceiptBindingKey, recInput *oath.AdmissionReceipt, receiptDigest string) (*BindingRecord, bool, error) {
 	if key.ProjectID == "" || key.TargetRef == "" || key.BaseCommit == "" || key.CandidateCommit == "" {
 		return nil, false, oath.NewGateError(oath.StatusPolicyViolation, oath.ReasonObservableInputsMismatch, "binding key fields must be non-empty", false, nil)
 	}
-	if receipt == nil {
-		return nil, false, oath.NewGateError(oath.StatusPolicyViolation, oath.ReasonInvalidSignatureOrSchema, "admission receipt must not be nil", false, nil)
+	if err := validateEligibleReceipt(recInput, receiptDigest); err != nil {
+		return nil, false, err
 	}
-	if receiptDigest == "" {
-		return nil, false, oath.NewGateError(oath.StatusPolicyViolation, oath.ReasonInvalidSignatureOrSchema, "receipt_digest must be non-empty", false, nil)
-	}
-	if receipt.Status != oath.StatusEligible {
-		return nil, false, oath.NewGateError(
-			oath.StatusPolicyViolation,
-			oath.ReasonInvalidSignatureOrSchema,
-			fmt.Sprintf("only eligible receipts may consume write-once binding, got %q", receipt.Status),
-			false,
-			nil,
-		)
-	}
-	if receipt.ProjectID != key.ProjectID ||
-		receipt.TargetRef != key.TargetRef ||
-		receipt.BaseCommit != key.BaseCommit ||
-		receipt.CandidateCommit != key.CandidateCommit {
+	if recInput.ProjectID != key.ProjectID ||
+		recInput.TargetRef != key.TargetRef ||
+		recInput.BaseCommit != key.BaseCommit ||
+		recInput.CandidateCommit != key.CandidateCommit {
 		return nil, false, oath.NewGateError(
 			oath.StatusPolicyViolation,
 			oath.ReasonObservableInputsMismatch,
@@ -130,6 +189,17 @@ func (s *BindingStore) BindEligible(key oath.ReceiptBindingKey, receipt *oath.Ad
 
 	s.writeMu.Lock()
 	defer s.writeMu.Unlock()
+
+	if s.path != "" {
+		unlock, err := lockFileExclusive(s.path + ".lock")
+		if err != nil {
+			return nil, false, oath.NewGateError(oath.StatusInconclusive, oath.ReasonInfraFault, "acquire binding store lock", true, err)
+		}
+		defer unlock()
+		if err := s.reloadLocked(); err != nil {
+			return nil, false, oath.NewGateError(oath.StatusInconclusive, oath.ReasonInfraFault, "reload binding store", true, err)
+		}
+	}
 
 	s.mu.RLock()
 	if existing, ok := s.bindings[kStr]; ok {
@@ -153,16 +223,17 @@ func (s *BindingStore) BindEligible(key oath.ReceiptBindingKey, receipt *oath.Ad
 	rec := BindingRecord{
 		Key:           key,
 		ReceiptDigest: receiptDigest,
-		Receipt:       cloneReceipt(*receipt),
+		Receipt:       cloneReceipt(*recInput),
 		BoundAt:       time.Now().UTC(),
 	}
 	nextBindings[kStr] = cloneBinding(rec)
 
 	nextEvals := cloneEvaluationsMap(s.evaluations)
+	nextConsumed := cloneBoolMap(s.consumedWaivers)
 	s.mu.RUnlock()
 
 	if s.path != "" {
-		if err := persistBindingStore(s.path, nextBindings, nextEvals); err != nil {
+		if err := persistBindingStore(s.path, nextBindings, nextEvals, nextConsumed); err != nil {
 			return nil, false, oath.NewGateError(oath.StatusInconclusive, oath.ReasonInfraFault, "persist binding store", true, err)
 		}
 	}
@@ -207,6 +278,17 @@ func (s *BindingStore) RecordEvaluation(eval *oath.GateEvaluation) error {
 	s.writeMu.Lock()
 	defer s.writeMu.Unlock()
 
+	if s.path != "" {
+		unlock, err := lockFileExclusive(s.path + ".lock")
+		if err != nil {
+			return oath.NewGateError(oath.StatusInconclusive, oath.ReasonInfraFault, "acquire binding store lock", true, err)
+		}
+		defer unlock()
+		if err := s.reloadLocked(); err != nil {
+			return oath.NewGateError(oath.StatusInconclusive, oath.ReasonInfraFault, "reload binding store", true, err)
+		}
+	}
+
 	s.mu.RLock()
 	nextBindings := make(map[string]BindingRecord, len(s.bindings))
 	for k, v := range s.bindings {
@@ -214,10 +296,11 @@ func (s *BindingStore) RecordEvaluation(eval *oath.GateEvaluation) error {
 	}
 	nextEvals := cloneEvaluationsMap(s.evaluations)
 	nextEvals[kStr] = append(nextEvals[kStr], cloneEvaluation(*eval))
+	nextConsumed := cloneBoolMap(s.consumedWaivers)
 	s.mu.RUnlock()
 
 	if s.path != "" {
-		if err := persistBindingStore(s.path, nextBindings, nextEvals); err != nil {
+		if err := persistBindingStore(s.path, nextBindings, nextEvals, nextConsumed); err != nil {
 			return oath.NewGateError(oath.StatusInconclusive, oath.ReasonInfraFault, "persist evaluation history", true, err)
 		}
 	}
@@ -226,6 +309,67 @@ func (s *BindingStore) RecordEvaluation(eval *oath.GateEvaluation) error {
 	s.evaluations = nextEvals
 	s.mu.Unlock()
 	return nil
+}
+
+// MarkWaiverConsumed durably records a waiverID as consumed (P0-12 / P1-11).
+func (s *BindingStore) MarkWaiverConsumed(waiverID string) error {
+	wid := strings.TrimSpace(waiverID)
+	if wid == "" {
+		return oath.NewGateError(oath.StatusPolicyViolation, oath.ReasonWaiverInvalid, "waiverID must not be empty", false, nil)
+	}
+
+	s.writeMu.Lock()
+	defer s.writeMu.Unlock()
+
+	if s.path != "" {
+		unlock, err := lockFileExclusive(s.path + ".lock")
+		if err != nil {
+			return oath.NewGateError(oath.StatusInconclusive, oath.ReasonInfraFault, "acquire binding store lock", true, err)
+		}
+		defer unlock()
+		if err := s.reloadLocked(); err != nil {
+			return oath.NewGateError(oath.StatusInconclusive, oath.ReasonInfraFault, "reload binding store", true, err)
+		}
+	}
+
+	s.mu.RLock()
+	if s.consumedWaivers[wid] {
+		s.mu.RUnlock()
+		return nil
+	}
+	nextBindings := make(map[string]BindingRecord, len(s.bindings))
+	for k, v := range s.bindings {
+		nextBindings[k] = cloneBinding(v)
+	}
+	nextEvals := cloneEvaluationsMap(s.evaluations)
+	nextConsumed := cloneBoolMap(s.consumedWaivers)
+	nextConsumed[wid] = true
+	s.mu.RUnlock()
+
+	if s.path != "" {
+		if err := persistBindingStore(s.path, nextBindings, nextEvals, nextConsumed); err != nil {
+			return oath.NewGateError(oath.StatusInconclusive, oath.ReasonInfraFault, "persist consumed waivers", true, err)
+		}
+	}
+
+	s.mu.Lock()
+	s.consumedWaivers = nextConsumed
+	s.mu.Unlock()
+	return nil
+}
+
+// IsWaiverConsumed reports whether waiverID has been durably consumed.
+func (s *BindingStore) IsWaiverConsumed(waiverID string) bool {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return s.consumedWaivers[strings.TrimSpace(waiverID)]
+}
+
+// ConsumedWaivers returns a cloned map of all durably consumed waiver IDs.
+func (s *BindingStore) ConsumedWaivers() map[string]bool {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return cloneBoolMap(s.consumedWaivers)
 }
 
 // EvaluationsFor returns a cloned history of intermediate evaluations for key.
@@ -285,7 +429,17 @@ func cloneEvaluationsMap(m map[string][]oath.GateEvaluation) map[string][]oath.G
 	return out
 }
 
-func persistBindingStore(path string, bindings map[string]BindingRecord, evaluations map[string][]oath.GateEvaluation) error {
+func cloneBoolMap(m map[string]bool) map[string]bool {
+	out := make(map[string]bool, len(m)+1)
+	for k, v := range m {
+		if v {
+			out[k] = true
+		}
+	}
+	return out
+}
+
+func persistBindingStore(path string, bindings map[string]BindingRecord, evaluations map[string][]oath.GateEvaluation, consumedWaivers map[string]bool) error {
 	// Ensure deterministic map ordering isn't required by JSON consumers; sort is cosmetic here.
 	keys := make([]string, 0, len(bindings))
 	for k := range bindings {
@@ -293,15 +447,34 @@ func persistBindingStore(path string, bindings map[string]BindingRecord, evaluat
 	}
 	sort.Strings(keys)
 	ps := persistedBindingStore{
-		SchemaVersion: bindingStoreSchemaVersion,
-		Bindings:      bindings,
-		Evaluations:   evaluations,
+		SchemaVersion:   bindingStoreSchemaVersion,
+		Bindings:        bindings,
+		Evaluations:     evaluations,
+		ConsumedWaivers: consumedWaivers,
 	}
 	data, err := json.MarshalIndent(ps, "", "  ")
 	if err != nil {
 		return err
 	}
 	return writeFileAtomic(path, data, 0o600)
+}
+
+func lockFileExclusive(lockPath string) (func(), error) {
+	if err := os.MkdirAll(filepath.Dir(lockPath), 0o755); err != nil {
+		return nil, err
+	}
+	f, err := os.OpenFile(lockPath, os.O_CREATE|os.O_RDWR, 0o600)
+	if err != nil {
+		return nil, err
+	}
+	if err := syscall.Flock(int(f.Fd()), syscall.LOCK_EX); err != nil {
+		_ = f.Close()
+		return nil, err
+	}
+	return func() {
+		_ = syscall.Flock(int(f.Fd()), syscall.LOCK_UN)
+		_ = f.Close()
+	}, nil
 }
 
 func writeFileAtomic(path string, data []byte, perm os.FileMode) error {

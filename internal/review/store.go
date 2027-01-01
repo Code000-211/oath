@@ -4,20 +4,36 @@ package review
 
 import (
 	"bytes"
-	"crypto/sha256"
-	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
 	"sort"
+	"strings"
 	"sync"
+	"syscall"
+	"time"
 
+	"github.com/Code000-211/oath/internal/receipt"
 	"github.com/Code000-211/oath/pkg/oath"
 )
 
 const storeSchemaVersion = "oath.review-store/v1"
+
+// AllowedHumanRoles defines the strict human role allowlist for protected
+// assignment approvals and lifecycle transitions (P0-13).
+var AllowedHumanRoles = map[string]bool{
+	"maintainer": true,
+	"publisher":  true,
+	"owner":      true,
+	"reviewer":   true,
+	"security":   true,
+}
+
+func isAllowedHumanRole(role string) bool {
+	return AllowedHumanRoles[strings.ToLower(strings.TrimSpace(role))]
+}
 
 // KeyString returns an unambiguous canonical string key for an AssignmentKey.
 func KeyString(k oath.AssignmentKey) string {
@@ -76,7 +92,7 @@ func NewStore(path string) (*Store, error) {
 		return s, nil
 	}
 	var ps persistedStore
-	if err := json.Unmarshal(data, &ps); err != nil {
+	if err := receipt.DecodeStrictJSON(data, &ps); err != nil {
 		return nil, fmt.Errorf("decode review store %q: %w", path, err)
 	}
 	if ps.SchemaVersion != "" && ps.SchemaVersion != storeSchemaVersion {
@@ -121,6 +137,20 @@ func (s *Store) RecordEvent(rec oath.AssignmentRecord) (*oath.AssignmentRecord, 
 
 	s.writeMu.Lock()
 	defer s.writeMu.Unlock()
+
+	// Acquire cross-process flock and reload-merge-persist when backed by a file (P1-11).
+	var unlock func()
+	if s.path != "" {
+		var lockErr error
+		unlock, lockErr = lockFileExclusive(s.path + ".lock")
+		if lockErr != nil {
+			return nil, oath.NewGateError(oath.StatusInconclusive, oath.ReasonInfraFault, "acquire review store lock", true, lockErr)
+		}
+		defer unlock()
+		if err := s.reloadLocked(); err != nil {
+			return nil, oath.NewGateError(oath.StatusInconclusive, oath.ReasonInfraFault, "reload review store", true, err)
+		}
+	}
 
 	// Snapshot current state under RLock; release before any disk I/O.
 	s.mu.RLock()
@@ -335,8 +365,17 @@ func validateStateRequirements(rec oath.AssignmentRecord) error {
 		}
 		return nil
 	case oath.AssignmentApproved:
-		if rec.ActorRole == "agent" {
-			return oath.NewGateError(oath.StatusPolicyViolation, oath.ReasonAssignmentInvalid, "agent role cannot approve a protected assignment", false, nil)
+		if !isAllowedHumanRole(rec.ActorRole) {
+			return oath.NewGateError(oath.StatusPolicyViolation, oath.ReasonAssignmentInvalid, fmt.Sprintf("actor_role %q is not in authorized human role allowlist", rec.ActorRole), false, nil)
+		}
+		if rec.ProposalDigest == "" {
+			return oath.NewGateError(oath.StatusInconclusive, oath.ReasonAssignmentInvalid, "approved assignment requires proposal_digest", false, nil)
+		}
+		if rec.CanonicalDeltaDigest == "" {
+			return oath.NewGateError(oath.StatusInconclusive, oath.ReasonAssignmentInvalid, "approved assignment requires canonical_delta_digest", false, nil)
+		}
+		if rec.RenderedRevisionHash == "" {
+			return oath.NewGateError(oath.StatusInconclusive, oath.ReasonAssignmentInvalid, "approved assignment requires rendered_revision_hash", false, nil)
 		}
 		if rec.EffectiveSpecDigest == "" {
 			return oath.NewGateError(oath.StatusInconclusive, oath.ReasonAssignmentInvalid, "approved assignment requires effective_spec_digest", false, nil)
@@ -346,8 +385,8 @@ func validateStateRequirements(rec oath.AssignmentRecord) error {
 		}
 		return nil
 	case oath.AssignmentWithdrawn, oath.AssignmentSuperseded, oath.AssignmentReturnedToParent:
-		if rec.ActorRole == "agent" {
-			return oath.NewGateError(oath.StatusPolicyViolation, oath.ReasonAssignmentInvalid, "agent role cannot perform lifecycle transition", false, nil)
+		if !isAllowedHumanRole(rec.ActorRole) {
+			return oath.NewGateError(oath.StatusPolicyViolation, oath.ReasonAssignmentInvalid, fmt.Sprintf("actor_role %q is not in authorized human role allowlist", rec.ActorRole), false, nil)
 		}
 		if rec.AuthorizationProof == "" {
 			return oath.NewGateError(oath.StatusPolicyViolation, oath.ReasonAssignmentInvalid, fmt.Sprintf("%s transition requires authorization_proof", rec.State), false, nil)
@@ -359,21 +398,76 @@ func validateStateRequirements(rec oath.AssignmentRecord) error {
 }
 
 func canonicalRecordDigest(rec oath.AssignmentRecord) (string, error) {
-	// Normalize timestamps to UTC for deterministic digesting across round-trips.
+	// Exclude transient delivery timestamp RecordedAt so retried deliveries with
+	// updated timestamps remain cleanly idempotent (P1-15), and hash using RFC 8785 JCS.
 	norm := cloneRecord(rec)
-	if !norm.RecordedAt.IsZero() {
-		norm.RecordedAt = norm.RecordedAt.UTC()
-	}
+	norm.RecordedAt = time.Time{}
 	if norm.ExpiresAt != nil {
 		t := norm.ExpiresAt.UTC()
 		norm.ExpiresAt = &t
 	}
-	raw, err := json.Marshal(norm)
-	if err != nil {
-		return "", err
+	return receipt.SHA256Canonical(norm)
+}
+
+func (s *Store) reloadLocked() error {
+	if s.path == "" {
+		return nil
 	}
-	sum := sha256.Sum256(raw)
-	return "sha256:" + hex.EncodeToString(sum[:]), nil
+	data, err := os.ReadFile(s.path)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return nil
+		}
+		return err
+	}
+	if len(bytes.TrimSpace(data)) == 0 {
+		return nil
+	}
+	var ps persistedStore
+	if err := receipt.DecodeStrictJSON(data, &ps); err != nil {
+		return err
+	}
+	if ps.SchemaVersion != "" && ps.SchemaVersion != storeSchemaVersion {
+		return fmt.Errorf("unsupported review store schema version %q", ps.SchemaVersion)
+	}
+	history := make(map[string][]oath.AssignmentRecord, len(ps.History))
+	for k, recs := range ps.History {
+		cloned := make([]oath.AssignmentRecord, len(recs))
+		for i, r := range recs {
+			cloned[i] = cloneRecord(r)
+		}
+		history[k] = cloned
+	}
+	events := make(map[string]eventEntry, len(ps.Events))
+	for _, ev := range ps.Events {
+		events[ev.EventID] = eventEntry{
+			digest: ev.Digest,
+			record: cloneRecord(ev.Record),
+		}
+	}
+	s.mu.Lock()
+	s.history = history
+	s.events = events
+	s.mu.Unlock()
+	return nil
+}
+
+func lockFileExclusive(lockPath string) (func(), error) {
+	if err := os.MkdirAll(filepath.Dir(lockPath), 0o755); err != nil {
+		return nil, err
+	}
+	f, err := os.OpenFile(lockPath, os.O_CREATE|os.O_RDWR, 0o600)
+	if err != nil {
+		return nil, err
+	}
+	if err := syscall.Flock(int(f.Fd()), syscall.LOCK_EX); err != nil {
+		_ = f.Close()
+		return nil, err
+	}
+	return func() {
+		_ = syscall.Flock(int(f.Fd()), syscall.LOCK_UN)
+		_ = f.Close()
+	}, nil
 }
 
 func cloneRecord(r oath.AssignmentRecord) oath.AssignmentRecord {

@@ -2,9 +2,11 @@ package gate
 
 import (
 	"errors"
+	"strings"
 	"testing"
 	"time"
 
+	"github.com/Code000-211/oath/internal/policy"
 	"github.com/Code000-211/oath/internal/review"
 	"github.com/Code000-211/oath/pkg/oath"
 )
@@ -151,30 +153,45 @@ func validGateInput() oath.GateInput {
 		},
 		VerifierOutcomes: []*oath.VerifierOutcome{
 			{
-				SchemaVersion:          oath.SchemaVersionVerifierOutcome,
-				ProjectID:              "proj-oath",
-				SubjectKind:            oath.SubjectKindImplementation,
-				ManifestDigest:         "sha256:out-1",
-				Group:                  "grp-1",
-				RunID:                  "run-1",
-				VerifierID:             "ci-verifier",
-				Profile:                "go",
-				PolicyDigest:           "sha256:pol1",
-				TrustEpoch:             1,
-				Salt:                   "salt-v1",
-				ObservableInputsDigest: "sha256:obs-1",
-				ActualIsolationTier:    oath.Tier2,
-				ActualIsolationProps:   tier2Props(),
-				IndependentObserver:    true,
-				Complete:               true,
-				DomainVerdict:          oath.VerdictPass,
-				ExecutionError:         oath.NullExecutionError(),
+				SchemaVersion:            oath.SchemaVersionVerifierOutcome,
+				ProjectID:                "proj-oath",
+				SubjectKind:              oath.SubjectKindImplementation,
+				ManifestDigest:           "sha256:manifestC",
+				Group:                    "grp-1",
+				RunID:                    "run-1",
+				VerifierID:               "ci-verifier",
+				VerifierBinaryDigest:     strings.Repeat("a", 64),
+				CheckerID:                "gotest",
+				CheckerDigest:            strings.Repeat("b", 64),
+				InvocationDigest:         strings.Repeat("c", 64),
+				EnvironmentDigest:        strings.Repeat("d", 64),
+				DependencyManifestDigest: "sha256:manifestC",
+				Platform:                 "linux/amd64",
+				Profile:                  "go",
+				PolicyDigest:             "sha256:pol1",
+				SpecIdentity:             "sha256:spec1",
+				TrustEpoch:               1,
+				Salt:                     "salt-v1",
+				ObservableInputsDigest:   "sha256:obs-1",
+				ActualIsolationTier:      oath.Tier2,
+				ActualIsolationProps:     tier2Props(),
+				EvidenceKind:             "go_test_json",
+				OracleIndependence:       "protected_blackbox",
+				IndependentObserver:      true,
+				Complete:                 true,
+				Bounds:                   1,
+				ReplayStatus:             "not_applicable",
+				DomainVerdict:            oath.VerdictPass,
+				ExecutionError:           oath.NullExecutionError(),
 				Implementation: &oath.ImplOutcomePayload{
-					ProducingCommit: "commitC",
-					CandidateTree:   "treeC",
-					SourceManifest:  oath.SourceManifest{Digest: "sha256:manifestC", TreeOID: "treeC"},
+					ProducingCommit:       "commitC",
+					CandidateTree:         "treeC",
+					SourceManifest:        oath.SourceManifest{Digest: "sha256:manifestC", TreeOID: "treeC"},
+					TestedObjectDigest:    "sha256:manifestC",
+					EffectiveConfigDigest: "sha256:pol1",
+					ExpectedScope:         []string{"pkg/TestFoo"},
 					ObservedCases: []oath.ObservedCase{
-						{ID: "pkg/TestFoo", Status: oath.CasePass, TerminalCount: 1, Independent: true},
+						{ID: "pkg/TestFoo", Package: "pkg", Test: "TestFoo", Leaf: "TestFoo", Purpose: "unit", Platform: "linux/amd64", Status: oath.CasePass, TerminalCount: 1, Independent: true},
 					},
 				},
 			},
@@ -288,7 +305,7 @@ func TestEvaluateControlChangeAndWaivers(t *testing.T) {
 	if out.Status != oath.StatusReviewRequired || out.ExitCode != oath.ExitReviewRequired || out.Receipt != nil || out.Evaluation == nil {
 		t.Fatalf("expected review_required GateEvaluation, got %+v", out)
 	}
-	if len(out.Evaluation.ExistingOutcomeDigests) != 1 || out.Evaluation.ExistingOutcomeDigests[0] != "sha256:out-1" {
+	if len(out.Evaluation.ExistingOutcomeDigests) != 1 || out.Evaluation.ExistingOutcomeDigests[0] != "sha256:manifestC" {
 		t.Fatalf("expected existing outcome digests preserved, got %+v", out.Evaluation.ExistingOutcomeDigests)
 	}
 
@@ -296,14 +313,30 @@ func TestEvaluateControlChangeAndWaivers(t *testing.T) {
 	in = validGateInput()
 	exp := in.Now.Add(time.Hour)
 	in.Waivers = []*oath.Waiver{{
+		SchemaVersion:       oath.SchemaVersionWaiver,
 		WaiverID:            "w-1",
+		ProjectID:           "proj-oath",
+		TargetRef:           "refs/heads/main",
 		BaseCommit:          "commitB",
 		CandidateCommit:     "commitC",
+		TreeDigest:          "treeC",
+		DiffDigest:          "sha256:diff1",
+		OldPolicyDigest:     "sha256:pol1",
+		NewPolicyDigest:     "sha256:pol1",
+		OldSpecDigest:       "sha256:spec1",
+		NewSpecDigest:       "sha256:spec1",
 		AffectedControls:    []string{"go.mod"},
+		PermittedChange:     "bump_go_version",
+		Reason:              "approved upgrade",
+		SignerID:            "maint@oath",
 		SignerRole:          "maintainer",
+		QuorumSigners:       []string{"maint@oath"},
 		ExpiresAt:           &exp,
 		DistinctFromMeaning: false,
 	}}
+	in.VerifiedWaiverSigners = map[string][]oath.SignerIdentity{
+		"w-1": {{Principal: "maint@oath", Role: "maintainer"}},
+	}
 	out = ev.Evaluate(in)
 	if out.Status != oath.StatusReviewRequired || out.ReasonCode != oath.ReasonWaiverInvalid {
 		t.Fatalf("expected meaning-only waiver rejected, got %+v", out)
@@ -381,8 +414,8 @@ func TestEvaluateVerifierOutcomeChecks(t *testing.T) {
 	in.Mode = oath.ModeLocal
 	in.Scope = "check"
 	out = ev.Evaluate(in)
-	if out.Status != oath.StatusEligible || out.CLISummary.Mode != oath.ModeLocal || len(out.Findings) == 0 {
-		t.Fatalf("expected advisory finding in ModeLocal check, got %+v", out)
+	if out.Status != oath.StatusEligible || out.CLISummary.Mode != oath.ModeLocal || len(out.Findings) == 0 || out.Receipt != nil {
+		t.Fatalf("expected advisory finding and nil Receipt in ModeLocal check (P0-16), got %+v", out)
 	}
 
 	// Authoritative contradiction across outcomes blocks symmetrically in BOTH arrival orders (R44).
@@ -446,5 +479,175 @@ func TestEvaluateUsesErrorWrappingSafely(t *testing.T) {
 	out := ev.Evaluate(validGateInput())
 	if out.Status != oath.StatusInconclusive || out.ReasonCode != oath.ReasonInfraFault {
 		t.Fatalf("expected infra_fault on ClassifyDiff error, got %+v", out)
+	}
+}
+
+func TestEvaluateSecurityHardeningRegressions(t *testing.T) {
+	realPol := policy.NewEngine()
+	ev := NewEvaluator(realPol, &stubReceiptService{}, review.NewResolver(nil))
+
+	// P0-03: Assurance downgrade against HardFloors blocked by real CheckAssuranceDowngrade.
+	in := validGateInput()
+	in.Policy.HardFloors.OracleIndependence = "protected_blackbox"
+	in.Policy.HardFloors.EvidenceKind = "go_test_json"
+	in.Policy.HardFloors.MinBound = 10
+	in.Policy.HardFloors.ReplayRequired = true
+	in.Policy.HardFloors.AllowedAxioms = []string{"propext"}
+	in.Policy.HardFloors.AllowedAssumptions = []string{"safe_a"}
+	in.Policy.HardFloors.QualifiedCheckers = []string{"pinned-go"}
+	in.OracleControls = []oath.OracleControl{{
+		OracleID:             "orc-1",
+		GoodWitnessPassed:    true,
+		BadVariantPassed:     false,
+		BadVariantFailReason: "wrong_answer",
+		ExpectedFailReason:   "wrong_answer",
+		PremisesSatisfiable:  true,
+	}}
+	in.VerifierOutcomes[0].OracleIndependence = "candidate_self"
+	in.VerifierOutcomes[0].Bounds = 0
+	in.VerifierOutcomes[0].ReplayStatus = "unreplayed"
+	in.VerifierOutcomes[0].ObservedAxioms = []string{"sorryAx"}
+	in.VerifierOutcomes[0].ObservedAssumptions = []string{"magic"}
+	in.VerifierOutcomes[0].CheckerID = "rogue-checker"
+	out := ev.Evaluate(in)
+	if out.Status == oath.StatusEligible || out.Receipt != nil {
+		t.Fatalf("P0-03: downgraded assurance dimensions must be blocked, got %+v", out)
+	}
+
+	// P0-04: Empty Policy.Digest, wrong SpecIdentity, wrong Platform, empty ExpectedScope, unsatisfied CaseClaimLink.
+	for name, mutate := range map[string]func(*oath.GateInput){
+		"empty_policy_digest": func(g *oath.GateInput) { g.Policy.Digest = "" },
+		"wrong_manifest":      func(g *oath.GateInput) { g.VerifierOutcomes[0].ManifestDigest = "sha256:wrong" },
+		"empty_src_manifest":  func(g *oath.GateInput) { g.VerifierOutcomes[0].Implementation.SourceManifest.Digest = "" },
+		"wrong_obs_digest":    func(g *oath.GateInput) { g.ExpectedObservableDigest = "sha256:expected-obs" },
+		"wrong_spec_identity": func(g *oath.GateInput) { g.VerifierOutcomes[0].SpecIdentity = "sha256:old-spec" },
+		"wrong_platform":      func(g *oath.GateInput) { g.VerifierOutcomes[0].Platform = "windows/arm64" },
+		"empty_expected_scope": func(g *oath.GateInput) {
+			g.VerifierOutcomes[0].Implementation.ExpectedScope = nil
+		},
+		"unsatisfied_claim": func(g *oath.GateInput) {
+			g.VerifierOutcomes[0].Implementation.CaseClaimLinks = []oath.CaseClaimLink{
+				{CaseID: "pkg/TestFoo", ClaimID: "C1", EventID: "ev-1", Satisfied: false},
+			}
+		},
+	} {
+		g := validGateInput()
+		mutate(&g)
+		res := ev.Evaluate(g)
+		if res.Status == oath.StatusEligible || res.Receipt != nil {
+			t.Fatalf("P0-04 (%s): expected rejection, got %+v", name, res)
+		}
+	}
+
+	// P0-05: coversControls forbids empty allowed and wildcard "*"; case-insensitive match works.
+	if coversControls(nil, []string{"go.mod"}) {
+		t.Fatal("P0-05: empty allowed must NOT cover touched controls")
+	}
+	if coversControls([]string{"*"}, []string{"go.mod"}) {
+		t.Fatal("P0-05: wildcard * must NOT cover touched controls")
+	}
+	if !coversControls([]string{"GO.MOD"}, []string{"go.mod"}) {
+		t.Fatal("P0-05: case-insensitive control match failed")
+	}
+
+	// P0-06: zero outcomes fails with zero_test_suite.
+	gZero := validGateInput()
+	gZero.VerifierOutcomes = nil
+	resZero := ev.Evaluate(gZero)
+	if resZero.Status == oath.StatusEligible || resZero.Receipt != nil {
+		t.Fatalf("P0-06: zero outcomes must not pass, got %+v", resZero)
+	}
+
+	// P0-12: ProposedPolicy weakening HardFloors rejected even with waiver.
+	gFloor := validGateInput()
+	weak := *gFloor.Policy
+	weak.HardFloors.MinIsolationTier = oath.Tier0
+	weak.HardFloors.RequireVerifiedTier2 = false
+	gFloor.ProposedPolicy = &weak
+	gFloor.ProposedPolicyDigest = "sha256:weak"
+	resFloor := ev.Evaluate(gFloor)
+	if resFloor.Status != oath.StatusPolicyViolation || resFloor.ReasonCode != oath.ReasonHardFloorViolation {
+		t.Fatalf("P0-12: expected hard_floor_violation, got %+v", resFloor)
+	}
+
+	// P0-15 & P1-10: Mode B2 requires OracleControl for non-self oracle; crash returns StatusInconclusive.
+	gOrc := validGateInput()
+	gOrc.Policy.HardFloors.OracleIndependence = "protected_blackbox"
+	gOrc.VerifierOutcomes[0].OracleIndependence = "protected_blackbox"
+	resOrc := ev.Evaluate(gOrc)
+	if resOrc.Status != oath.StatusInconclusive || resOrc.ReasonCode != oath.ReasonOracleNotQualified {
+		t.Fatalf("P0-15: expected inconclusive/oracle_not_qualified in B2 without oracles, got %+v", resOrc)
+	}
+	st, obs, _ := validateOracles([]oath.OracleControl{{OracleID: "orc-crash", GoodWitnessError: "boom", PremisesSatisfiable: true}})
+	if len(obs) == 0 || st != oath.StatusInconclusive {
+		t.Fatalf("P1-10: expected inconclusive on oracle crash, got status=%s obs=%+v", st, obs)
+	}
+	st, obs, _ = validateOracles([]oath.OracleControl{{OracleID: "orc-empty", GoodWitnessPassed: true, BadVariantPassed: false, ExpectedFailReason: "", PremisesSatisfiable: true}})
+	if len(obs) == 0 || st != oath.StatusFailed {
+		t.Fatalf("P1-10: expected failed on empty ExpectedFailReason, got status=%s obs=%+v", st, obs)
+	}
+
+	// P1-01: Routine approved spec change needs NO detached control waiver.
+	if needsControlWaiver(&oath.DiffClassificationResult{
+		Class:            oath.ChangeClassReviewRequired,
+		SpecPathsTouched: []string{".oath/spec-chain/s.md"},
+		ReviewReasons:    []oath.OpenDecision{{ReasonCode: oath.ReasonSpecUnapprovedEdit}},
+	}, true) {
+		t.Fatal("P1-01: approved spec-only change must NOT require a detached control waiver")
+	}
+
+	// P1-17: ReconcileInventory GateError preserved (not flattened to infra_fault).
+	evInvErr := NewEvaluator(&stubPolicyEngine{
+		invErr: oath.NewGateError(oath.StatusPolicyViolation, oath.ReasonAssuranceDowngrade, "bad rename", false, nil),
+	}, &stubReceiptService{}, review.NewResolver(nil))
+	resInvErr := evInvErr.Evaluate(validGateInput())
+	if resInvErr.Status != oath.StatusPolicyViolation || resInvErr.ReasonCode != oath.ReasonAssuranceDowngrade {
+		t.Fatalf("P1-17: expected GateError preserved, got %+v", resInvErr)
+	}
+
+	// P1-24: AuthoritativeConflict not overwritten by subsequent StatusFailed; ConfiguredRequiredSigners used.
+	gConf := validGateInput()
+	gConf.ConfiguredRequiredSigners = []string{"configured@oath"}
+	failOut := *gConf.VerifierOutcomes[0]
+	failOut.RunID = "run-2"
+	failOut.Group = "grp-2"
+	failOut.DomainVerdict = oath.VerdictFail
+	gConf.VerifiedSigners["run-2"] = oath.SignerIdentity{Principal: "ci2@oath", Role: "verifier"}
+	conflictOut := *gConf.VerifierOutcomes[0]
+	conflictOut.RunID = "run-3"
+	conflictOut.Group = "grp-1"
+	conflictOut.DomainVerdict = oath.VerdictFail
+	gConf.VerifiedSigners["run-3"] = oath.SignerIdentity{Principal: "ci3@oath", Role: "verifier"}
+	gConf.VerifierOutcomes = append(gConf.VerifierOutcomes, &conflictOut, &failOut)
+	resConf := ev.Evaluate(gConf)
+	if resConf.Status != oath.StatusInconclusive || resConf.ReasonCode != oath.ReasonAuthoritativeConflict {
+		t.Fatalf("P1-24: expected authoritative_conflict preserved over failed, got %+v", resConf)
+	}
+	if !isContradictoryCaseStatus(oath.CasePass, oath.CaseSkip) || !isContradictoryCaseStatus(oath.CasePass, oath.CaseXFail) {
+		t.Fatal("P1-24: expected pass vs skip/xfail treated as contradictory")
+	}
+	gReq := validGateInput()
+	gReq.AcceptedInventory = oath.Inventory{
+		SchemaVersion: "oath.inventory/v1",
+		Profile:       "go",
+		Platform:      "linux/amd64",
+		Cases: []oath.InventoryCase{
+			{
+				ID:      "pkg/TestFoo",
+				Suite:   "pkg",
+				Leaf:    "TestFoo",
+				Purpose: "unit",
+				Profile: "go",
+				Commitment: oath.AssuranceDimensions{
+					MinIsolationTier:     oath.Tier2,
+					RequireVerifiedTier2: true,
+				},
+			},
+		},
+	}
+	gReq.ConfiguredRequiredSigners = []string{"maint@oath", "ver@oath"}
+	resReq := ev.Evaluate(gReq)
+	if resReq.Status != oath.StatusEligible || len(resReq.Receipt.RequiredSigners) != 2 || resReq.Receipt.RequiredSigners[0] != "maint@oath" {
+		t.Fatalf("P1-24: expected ConfiguredRequiredSigners on receipt, got status=%s reason=%s receipt=%+v findings=%+v", resReq.Status, resReq.ReasonCode, resReq.Receipt, resReq.Findings)
 	}
 }

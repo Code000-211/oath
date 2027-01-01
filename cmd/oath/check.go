@@ -10,6 +10,7 @@ import (
 	"os"
 	"path/filepath"
 	"sort"
+	"strings"
 	"time"
 
 	"github.com/Code000-211/oath/internal/adapter/gotest"
@@ -69,6 +70,12 @@ func cmdCheck(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 		return int(oath.ExitIncomplete)
 	}
 	packages := fs.Args()
+	// P2-04: reject flag-like positional arguments (e.g. "-count=0") that could override -count=1.
+	for _, pkg := range packages {
+		if strings.HasPrefix(pkg, "-") {
+			return emitCheckError(*jsonOut, *quiet, stdout, stderr, oath.StatusPolicyViolation, oath.ReasonInvalidSignatureOrSchema, "", "", nil, fmt.Sprintf("positional package argument must not start with '-': %q", pkg))
+		}
+	}
 
 	ctx := context.Background()
 	receiptSvc := receipt.NewService()
@@ -114,7 +121,8 @@ func cmdCheck(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 
 	manifest, err := gp.BuildSourceManifest(ctx, candOID, pol != nil && pol.AllowSubmodules, pol != nil && pol.AllowLFS)
 	if err != nil {
-		return emitCheckError(*jsonOut, *quiet, stdout, stderr, oath.StatusInconclusive, oath.ReasonInfraFault, baseOID, candOID, nil, fmt.Sprintf("build source manifest: %v", err))
+		st, rc, _ := gateErrDetails(err, oath.StatusInconclusive, oath.ReasonInfraFault)
+		return emitCheckError(*jsonOut, *quiet, stdout, stderr, st, rc, baseOID, candOID, nil, fmt.Sprintf("build source manifest: %v", err))
 	}
 
 	var diffEntries []oath.GitDiffEntry
@@ -167,9 +175,25 @@ func cmdCheck(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 	}
 
 	// Determine Go packages to execute (voluntary local advisory Tier 1).
+	runDir := gp.RepoRoot()
+	if *candRev != "" {
+		// P1-02: When --candidate is explicitly passed, materialize candOID into an
+		// isolated checkout so go test executes exact commit C rather than dirty working tree.
+		isoDir, tmpErr := os.MkdirTemp("", "oath-check-run-*")
+		if tmpErr != nil {
+			return emitCheckError(*jsonOut, *quiet, stdout, stderr, oath.StatusInconclusive, oath.ReasonInfraFault, baseOID, candOID, nil, fmt.Sprintf("create isolated checkout dir: %v", tmpErr))
+		}
+		defer os.RemoveAll(isoDir)
+		if matErr := gp.MaterializeIsolatedCheckout(ctx, candOID, isoDir); matErr != nil {
+			st, rc, _ := gateErrDetails(matErr, oath.StatusInconclusive, oath.ReasonInfraFault)
+			return emitCheckError(*jsonOut, *quiet, stdout, stderr, st, rc, baseOID, candOID, nil, fmt.Sprintf("materialize candidate %s: %v", candOID, matErr))
+		}
+		runDir = isoDir
+	}
+
 	runPkgs := packages
 	if len(runPkgs) == 0 {
-		if _, statErr := os.Stat(filepath.Join(gp.RepoRoot(), "go.mod")); statErr == nil {
+		if _, statErr := os.Stat(filepath.Join(runDir, "go.mod")); statErr == nil {
 			runPkgs = []string{"./..."}
 		}
 	}
@@ -180,7 +204,7 @@ func cmdCheck(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 			ProjectID:     projectIDOrDefault(pol, filepath.Base(gp.RepoRoot())),
 			RunID:         fmt.Sprintf("local-%d", time.Now().UTC().UnixNano()),
 			ShardID:       "local-0",
-			WorkDir:       gp.RepoRoot(),
+			WorkDir:       runDir,
 			Platform:      defaultPlatform(),
 			Profile:       defaultProfileOrFallback(pol),
 			Purpose:       "local_check",

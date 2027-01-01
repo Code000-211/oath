@@ -159,6 +159,20 @@ func newCLIFixture(t *testing.T) *cliFixture {
 
 	writeFile(t, filepath.Join(repoDir, ".oath", "policy.json"), polBytes)
 	writeFile(t, filepath.Join(repoDir, ".oath", "allowed_signers"), signersRaw)
+	oraclesRaw, err := json.MarshalIndent([]oath.OracleControl{
+		{
+			OracleID:             "orc-demo-1",
+			GoodWitnessPassed:    true,
+			BadVariantPassed:     false,
+			BadVariantFailReason: "assertion_failed",
+			ExpectedFailReason:   "assertion_failed",
+			PremisesSatisfiable:  true,
+		},
+	}, "", "  ")
+	if err != nil {
+		t.Fatalf("marshal oracles: %v", err)
+	}
+	writeFile(t, filepath.Join(repoDir, ".oath", "oracles.json"), oraclesRaw)
 	writeFile(t, filepath.Join(repoDir, "go.mod"), []byte("module example.com/demo\n\ngo 1.21\n"))
 	writeFile(t, filepath.Join(repoDir, "demo.go"), []byte("package demo\n\nfunc Add(a, b int) int { return a + b }\n"))
 	writeFile(t, filepath.Join(repoDir, "demo_test.go"), []byte("package demo\n\nimport \"testing\"\n\nfunc TestAdd(t *testing.T) {\n\tif Add(2, 3) != 5 { t.Fatal(\"bad\") }\n}\n"))
@@ -341,13 +355,12 @@ func (f *cliFixture) writeSignedOutcome(dir, filename, candOID string, verdict o
 	if err != nil {
 		f.t.Fatalf("canonicalize outcome: %v", err)
 	}
-	subjSum := sha256.Sum256(predCanon)
 	stmt := &oath.InTotoStatement{
 		Type: oath.InTotoStatementTypeV1,
 		Subject: []oath.InTotoSubject{
 			{
 				Name:   candOID,
-				Digest: map[string]string{"sha256": hex.EncodeToString(subjSum[:])},
+				Digest: map[string]string{"sha256": candManifest.Digest},
 			},
 		},
 		PredicateType: oath.PredicateTypeVerifierOutcome,
@@ -651,6 +664,13 @@ func TestGateExitCodesAndPurity(t *testing.T) {
 	writeFile(t, polFile, polRaw)
 	runGitCmd(t, f.repoDir, "checkout", "ctrl-br")
 
+	baseManifest, err := f.gp.BuildSourceManifest(ctx, f.baseOID, false, false)
+	if err != nil {
+		t.Fatalf("BuildSourceManifest baseOID: %v", err)
+	}
+	baseSpecDigest := computeSpecDigest(f.polEngine, f.pol, baseManifest)
+	ctrlSpecDigest := computeSpecDigest(f.polEngine, f.pol, ctrlManifest)
+
 	out.Reset()
 	errBuf.Reset()
 	code = run([]string{
@@ -668,8 +688,8 @@ func TestGateExitCodesAndPurity(t *testing.T) {
 		"--diff", diffClass.DiffDigest,
 		"--old-policy", f.pol.Digest,
 		"--new-policy", f.pol.Digest,
-		"--old-spec", "none",
-		"--new-spec", "none",
+		"--old-spec", baseSpecDigest,
+		"--new-spec", ctrlSpecDigest,
 		"--affected-control", "Makefile",
 		"--permitted-change", "add_build_target",
 		"--reason", "approved makefile target",
@@ -700,7 +720,8 @@ func TestGateExitCodesAndPurity(t *testing.T) {
 		t.Fatalf("waive --verify failed: code=%d out=%s err=%s", code, out.String(), errBuf.String())
 	}
 
-	// Re-run gate with waiver -> exit 0!
+	// Re-run gate with waiver + --binding-store + --consume-waivers -> exit 0!
+	bindingStorePath := filepath.Join(f.extDir, "bindings.json")
 	out.Reset()
 	errBuf.Reset()
 	code = run([]string{
@@ -712,9 +733,33 @@ func TestGateExitCodesAndPurity(t *testing.T) {
 		"--assignments", assignPath,
 		"--outcomes-dir", ctrlOutDir,
 		"--waivers-dir", waiversDir,
+		"--binding-store", bindingStorePath,
+		"--consume-waivers",
 	}, nil, &out, &errBuf)
 	if code != int(oath.ExitSuccess) {
 		t.Fatalf("gate with valid waiver expected exit 0, got %d out=%s err=%s", code, out.String(), errBuf.String())
+	}
+
+	// Replaying the consumed one-use waiver via --binding-store MUST be rejected (P0-12)!
+	out.Reset()
+	errBuf.Reset()
+	code = run([]string{
+		"gate", "--json",
+		"--repo", f.repoDir,
+		"--base", f.baseOID,
+		"--candidate", ctrlOID,
+		"--inventory", invPath,
+		"--assignments", assignPath,
+		"--outcomes-dir", ctrlOutDir,
+		"--waivers-dir", waiversDir,
+		"--binding-store", bindingStorePath,
+	}, nil, &out, &errBuf)
+	if code != int(oath.ExitReviewRequired) {
+		t.Fatalf("replayed consumed waiver expected exit 3, got %d out=%s err=%s", code, out.String(), errBuf.String())
+	}
+	mustDecodeSingleJSON(t, out.Bytes(), &sum)
+	if sum.Reason != oath.ReasonWaiverAlreadyConsumed {
+		t.Fatalf("expected waiver_already_consumed, got %+v", sum)
 	}
 
 	// 5. Stale (exit 4) when live head moved to a different commit.
@@ -852,5 +897,125 @@ func TestGitOathSubcommandDispatch(t *testing.T) {
 	mustDecodeSingleJSON(t, stdout.Bytes(), &psum)
 	if psum.Scope != "probe" || !psum.GitMeetsMinimum || psum.Mode != oath.ModeObserve {
 		t.Fatalf("unexpected git oath probe output: %+v", psum)
+	}
+}
+
+func TestCLISecurityHardeningRegressions(t *testing.T) {
+	f := newCLIFixture(t)
+	invPath := f.writeInventory("inv.json", "example.com/demo::TestAdd")
+	assignPath := f.writeAbsentAssignments("assignments.json")
+	passOutDir := filepath.Join(f.extDir, "outcomes-sec-pass")
+	f.writeSignedOutcome(passOutDir, "o1", f.candOID, oath.VerdictPass, oath.CasePass)
+
+	// P0-01: --allowed-signers override forbidden in Mode B2 (exit 5).
+	atkSigners := filepath.Join(f.extDir, "atk_signers")
+	writeFile(t, atkSigners, f.signersRaw)
+	var out, errBuf bytes.Buffer
+	code := run([]string{
+		"gate", "--json", "--mode", "B2",
+		"--repo", f.repoDir, "--base", f.baseOID, "--candidate", f.candOID,
+		"--allowed-signers", atkSigners,
+		"--inventory", invPath, "--assignments", assignPath, "--outcomes-dir", passOutDir,
+	}, nil, &out, &errBuf)
+	if code != int(oath.ExitPolicyViolation) {
+		t.Fatalf("P0-01: B2 --allowed-signers override expected exit 5, got %d out=%s", code, out.String())
+	}
+
+	// P0-01: .oath/revocations on protected base B revokes verifier key.
+	runGitCmd(t, f.repoDir, "checkout", "main")
+	writeFile(t, filepath.Join(f.repoDir, ".oath", "revocations"), []byte("verifier@example.com,role=verifier "+f.verPubLine+"\n"))
+	runGitCmd(t, f.repoDir, "add", ".oath/revocations")
+	runGitCmd(t, f.repoDir, "commit", "-m", "revoke verifier")
+	revBaseOID := runGitCmd(t, f.repoDir, "rev-parse", "HEAD")
+	runGitCmd(t, f.repoDir, "checkout", "cand")
+	out.Reset()
+	errBuf.Reset()
+	code = run([]string{
+		"gate", "--json", "--mode", "B2",
+		"--repo", f.repoDir, "--base", revBaseOID, "--candidate", f.candOID,
+		"--inventory", invPath, "--assignments", assignPath, "--outcomes-dir", passOutDir,
+	}, nil, &out, &errBuf)
+	if code != int(oath.ExitPolicyViolation) {
+		t.Fatalf("P0-01: revoked key via .oath/revocations expected exit 5, got %d out=%s", code, out.String())
+	}
+
+	// P2-04: positional arg starting with '-' rejected in check.
+	out.Reset()
+	errBuf.Reset()
+	code = run([]string{"check", "--json", "--repo", f.repoDir, "--", "-count=0", "./..."}, nil, &out, &errBuf)
+	if code != int(oath.ExitPolicyViolation) {
+		t.Fatalf("P2-04: flag-like positional arg expected exit 5, got %d out=%s", code, out.String())
+	}
+
+	// P1-02: check --candidate runs against isolated checkout of C, ignoring dirty working tree.
+	writeFile(t, filepath.Join(f.repoDir, "demo.go"), []byte("package demo\n\nfunc Add(a, b int) int { return 999999 }\n"))
+	out.Reset()
+	errBuf.Reset()
+	code = run([]string{"check", "--json", "--repo", f.repoDir, "--base", f.baseOID, "--candidate", f.candOID, "--", "./..."}, nil, &out, &errBuf)
+	if code != int(oath.ExitSuccess) {
+		t.Fatalf("P1-02: check --candidate must ignore dirty working tree and pass clean C, got %d out=%s err=%s", code, out.String(), errBuf.String())
+	}
+
+	// P1-17: live head == candOID != baseOID must report stale (head_advanced, exit 4).
+	runGitCmd(t, f.repoDir, "checkout", "--force", "main")
+	runGitCmd(t, f.repoDir, "reset", "--hard", f.candOID)
+	out.Reset()
+	errBuf.Reset()
+	code = run([]string{
+		"gate", "--json", "--mode", "B2",
+		"--repo", f.repoDir, "--ref", "refs/heads/main",
+		"--base", f.baseOID, "--candidate", f.candOID,
+		"--inventory", invPath, "--assignments", assignPath, "--outcomes-dir", passOutDir,
+	}, nil, &out, &errBuf)
+	if code != int(oath.ExitStale) {
+		t.Fatalf("P1-17: targetRef==candOID!=baseOID expected stale exit 4, got %d out=%s", code, out.String())
+	}
+
+	// P1-19: waive --verify rejects structural defects even without --policy.
+	badExp := time.Now().UTC().Add(time.Hour)
+	badWaiver := oath.Waiver{
+		SchemaVersion:       oath.SchemaVersionWaiver,
+		WaiverID:            "w-bad-generic",
+		ProjectID:           "demo-proj",
+		TargetRef:           "refs/heads/main",
+		BaseCommit:          f.baseOID,
+		CandidateCommit:     f.candOID,
+		TreeDigest:          strings.Repeat("1", 40),
+		DiffDigest:          strings.Repeat("2", 64),
+		OldPolicyDigest:     f.pol.Digest,
+		NewPolicyDigest:     f.pol.Digest,
+		OldSpecDigest:       "s1",
+		NewSpecDigest:       "s1",
+		AffectedControls:    []string{"Makefile"},
+		PermittedChange:     "*",
+		Reason:              "generic bypass attempt",
+		SignerID:            "maint@example.com",
+		SignerRole:          "maintainer",
+		ExpiresAt:           &badExp,
+		DistinctFromMeaning: true,
+	}
+	bwRaw, _ := json.Marshal(badWaiver)
+	bwCanon, _ := f.receiptSvc.CanonicalizeJSON(bwRaw)
+	bwSum := sha256.Sum256(bwCanon)
+	bwStmt := &oath.InTotoStatement{
+		Type:          oath.InTotoStatementTypeV1,
+		Subject:       []oath.InTotoSubject{{Name: badWaiver.WaiverID, Digest: map[string]string{"sha256": hex.EncodeToString(bwSum[:])}}},
+		PredicateType: oath.PredicateTypeWaiver,
+		Predicate:     bwCanon,
+	}
+	bwEnv, err := f.receiptSvc.SignStatement(bwStmt, oath.SSHSIGNamespaceWaiver, f.maintKeyID, f.maintPriv)
+	if err != nil {
+		t.Fatalf("sign bad waiver: %v", err)
+	}
+	bwEnvRaw, _ := json.Marshal(bwEnv)
+	bwPath := filepath.Join(f.extDir, "bad-waiver.json")
+	writeFile(t, bwPath, bwEnvRaw)
+	signersFile := filepath.Join(f.extDir, "sec-allowed_signers")
+	writeFile(t, signersFile, f.signersRaw)
+	out.Reset()
+	errBuf.Reset()
+	code = run([]string{"waive", "--verify", bwPath, "--json", "--allowed-signers", signersFile}, nil, &out, &errBuf)
+	if code != int(oath.ExitPolicyViolation) {
+		t.Fatalf("P1-19: waive --verify without --policy must reject generic PermittedChange '*', got %d out=%s", code, out.String())
 	}
 }

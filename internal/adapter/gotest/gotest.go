@@ -76,7 +76,6 @@ type pkgState struct {
 	started      bool
 	terminalSeen bool
 	terminalAct  string
-	sawPassLine  bool
 	sawNoTests   bool
 	sawBuildFail bool
 	failedBuild  string
@@ -97,6 +96,8 @@ func (a *Adapter) ParseStream(r io.Reader, opts oath.GoTestParseOptions) (*oath.
 	tests := make(map[testKey]*testState)
 	pkgs := make(map[string]*pkgState)
 	buildFailedSet := make(map[string]bool)
+	activeByPkg := make(map[string]map[string]bool)
+	isParent := make(map[testKey]bool)
 
 	getPkg := func(name string) *pkgState {
 		ps, ok := pkgs[name]
@@ -129,7 +130,7 @@ func (a *Adapter) ParseStream(r io.Reader, opts oath.GoTestParseOptions) (*oath.
 				if parseErr != nil {
 					res.StreamValid = false
 					res.StreamError = fmt.Sprintf("line %d: %v", lineNum, parseErr)
-					return finalizePartialError(res, tests, pkgs, buildFailedSet, opts, errors.New(res.StreamError))
+					return finalizePartialError(res, tests, pkgs, buildFailedSet, isParent, opts, errors.New(res.StreamError))
 				}
 
 				// Handle build-level events (Go 1.24+ emits ImportPath on build-output / build-fail).
@@ -149,10 +150,10 @@ func (a *Adapter) ParseStream(r io.Reader, opts oath.GoTestParseOptions) (*oath.
 
 				switch ev.Action {
 				case "build-output":
+					// Non-fatal compiler/linker warnings emit build-output even when build succeeds (P1-04).
+					// Only mark build failure on "build-fail" or non-empty ev.FailedBuild.
 					if pkgName != "" {
-						ps := getPkg(pkgName)
-						ps.sawBuildFail = true
-						buildFailedSet[pkgName] = true
+						getPkg(pkgName)
 					}
 				case "build-fail":
 					if pkgName != "" {
@@ -174,6 +175,25 @@ func (a *Adapter) ParseStream(r io.Reader, opts oath.GoTestParseOptions) (*oath.
 					if ev.Test != "" {
 						ts := getTest(pkgName, ev.Test)
 						ts.started = true
+						active := activeByPkg[pkgName]
+						if active == nil {
+							active = make(map[string]bool)
+							activeByPkg[pkgName] = active
+						}
+						// Mark ancestor A as parent of B ONLY if B's "run" occurs strictly while
+						// A is active (after A's "run" and before A's terminal event) and
+						// strings.HasPrefix(B, A+"/") (P1-05).
+						for i := 0; i < len(ev.Test); i++ {
+							if ev.Test[i] == '/' {
+								ancestor := ev.Test[:i]
+								if active[ancestor] {
+									isParent[testKey{pkg: pkgName, test: ancestor}] = true
+								}
+							}
+						}
+						if ts.terminalCount == 0 {
+							active[ev.Test] = true
+						}
 					}
 				case "output":
 					if ev.Test != "" {
@@ -181,9 +201,6 @@ func (a *Adapter) ParseStream(r io.Reader, opts oath.GoTestParseOptions) (*oath.
 						appendBounded(&ts.outputBuf, ev.Output, maxDiagnosticBytes)
 					} else if pkgName != "" {
 						ps := getPkg(pkgName)
-						if strings.Contains(ev.Output, "PASS\n") || strings.TrimSpace(ev.Output) == "PASS" {
-							ps.sawPassLine = true
-						}
 						if strings.Contains(ev.Output, "[no test files]") || strings.Contains(ev.Output, "testing: warning: no tests to run") {
 							ps.sawNoTests = true
 						}
@@ -199,6 +216,9 @@ func (a *Adapter) ParseStream(r io.Reader, opts oath.GoTestParseOptions) (*oath.
 						ts := getTest(pkgName, ev.Test)
 						if pkgName != "" {
 							getPkg(pkgName)
+						}
+						if active := activeByPkg[pkgName]; active != nil {
+							delete(active, ev.Test)
 						}
 						eventID := computeEventID(pkgName, ev.Test, ev.Action, trimmed)
 						status := actionToCaseStatus(ev.Action)
@@ -224,7 +244,7 @@ func (a *Adapter) ParseStream(r io.Reader, opts oath.GoTestParseOptions) (*oath.
 				default:
 					res.StreamValid = false
 					res.StreamError = fmt.Sprintf("line %d: unknown action %q", lineNum, ev.Action)
-					return finalizePartialError(res, tests, pkgs, buildFailedSet, opts, errors.New(res.StreamError))
+					return finalizePartialError(res, tests, pkgs, buildFailedSet, isParent, opts, errors.New(res.StreamError))
 				}
 			}
 		}
@@ -235,7 +255,7 @@ func (a *Adapter) ParseStream(r io.Reader, opts oath.GoTestParseOptions) (*oath.
 			}
 			res.StreamValid = false
 			res.StreamError = fmt.Sprintf("stream read error at line %d: %v", lineNum, err)
-			return finalizePartialError(res, tests, pkgs, buildFailedSet, opts, err)
+			return finalizePartialError(res, tests, pkgs, buildFailedSet, isParent, opts, err)
 		}
 	}
 
@@ -246,38 +266,16 @@ func (a *Adapter) ParseStream(r io.Reader, opts oath.GoTestParseOptions) (*oath.
 		return res, errors.New(res.StreamError)
 	}
 
-	finalizeResult(res, tests, pkgs, buildFailedSet, opts)
+	finalizeResult(res, tests, pkgs, buildFailedSet, isParent, opts)
 	return res, nil
 }
 
-func finalizePartialError(res *oath.GoTestParseResult, tests map[testKey]*testState, pkgs map[string]*pkgState, buildFailedSet map[string]bool, opts oath.GoTestParseOptions, err error) (*oath.GoTestParseResult, error) {
-	finalizeResult(res, tests, pkgs, buildFailedSet, opts)
+func finalizePartialError(res *oath.GoTestParseResult, tests map[testKey]*testState, pkgs map[string]*pkgState, buildFailedSet map[string]bool, isParent map[testKey]bool, opts oath.GoTestParseOptions, err error) (*oath.GoTestParseResult, error) {
+	finalizeResult(res, tests, pkgs, buildFailedSet, isParent, opts)
 	return res, err
 }
 
-func finalizeResult(res *oath.GoTestParseResult, tests map[testKey]*testState, pkgs map[string]*pkgState, buildFailedSet map[string]bool, opts oath.GoTestParseOptions) {
-	// Identify parent tests: any test that has at least one child with prefix test+"/".
-	testsByPkg := make(map[string][]string)
-	for k := range tests {
-		testsByPkg[k.pkg] = append(testsByPkg[k.pkg], k.test)
-	}
-	isParent := make(map[testKey]bool)
-	for pkg, names := range testsByPkg {
-		sort.Strings(names)
-		for i, parent := range names {
-			prefix := parent + "/"
-			for j := i + 1; j < len(names); j++ {
-				if strings.HasPrefix(names[j], prefix) {
-					isParent[testKey{pkg: pkg, test: parent}] = true
-					break
-				}
-				if !strings.HasPrefix(names[j], parent) {
-					break
-				}
-			}
-		}
-	}
-
+func finalizeResult(res *oath.GoTestParseResult, tests map[testKey]*testState, pkgs map[string]*pkgState, buildFailedSet map[string]bool, isParent map[testKey]bool, opts oath.GoTestParseOptions) {
 	// Build sorted BuildFailedPkgs and emit CaseBuildFail markers.
 	buildFailedPkgs := sortedKeys(buildFailedSet)
 	res.BuildFailedPkgs = buildFailedPkgs
@@ -378,9 +376,28 @@ func finalizeResult(res *oath.GoTestParseResult, tests map[testKey]*testState, p
 			earlyExitSet[pkg] = true
 			continue
 		}
-		// TestMain calling os.Exit(0) before m.Run() emits start + pass with 0 tests
-		// and NO "PASS\n" line, NO "[no test files]", and NO "testing: warning: no tests to run".
-		if ps.terminalSeen && ps.terminalAct == "pass" && pkgTerminalTests[pkg] == 0 && !ps.sawPassLine && !ps.sawNoTests {
+		// Package-level skip with zero terminal test cases must be flagged unless
+		// explicitly pre-declared platform-exempt (P1-03).
+		if ps.terminalSeen && ps.terminalAct == "skip" && pkgTerminalTests[pkg] == 0 {
+			if !IsCasePlatformExempt(pkg, opts.Platform, opts.PreDeclaredPlatforms) {
+				earlyExitSet[pkg] = true
+				obs := oath.ObservedCase{
+					ID:          pkg,
+					Package:     pkg,
+					Purpose:     opts.Purpose,
+					Status:      oath.CaseSkip,
+					Platform:    opts.Platform,
+					Independent: opts.IndependentObserver,
+					Diagnostic:  "package skipped with zero tests executed",
+				}
+				res.ObservedCases = append(res.ObservedCases, obs)
+				observedByID[pkg] = obs
+			}
+			continue
+		}
+		// TestMain calling os.Exit(0) (even after printing bare "PASS\n") emits start + pass
+		// with 0 tests and NO "[no test files]" or "testing: warning: no tests to run" (P1-03).
+		if ps.terminalSeen && ps.terminalAct == "pass" && pkgTerminalTests[pkg] == 0 && !ps.sawNoTests {
 			earlyExitSet[pkg] = true
 			continue
 		}

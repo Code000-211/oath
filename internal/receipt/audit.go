@@ -14,6 +14,21 @@ import (
 
 const schemaVersionAudit = "oath.audit/v1"
 
+// policyViolationReasonCodes always strip CaseID, Path, and Counterexample
+// regardless of the hidden boolean (P1-14, R52).
+var policyViolationReasonCodes = map[string]bool{
+	oath.ReasonPolicyViolation:            true,
+	oath.ReasonProhibitedControlMutation:  true,
+	oath.ReasonEscapingSymlinkOrCollision: true,
+	oath.ReasonZoneAmbiguous:              true,
+	oath.ReasonDuplicateJSONKey:           true,
+	oath.ReasonCacheIsolationViolation:    true,
+	oath.ReasonInvalidSignatureOrSchema:   true,
+	oath.ReasonMissingExecutionErrorField: true,
+	oath.ReasonSubjectKindMismatch:        true,
+	oath.ReasonSpecTrackedDetachedClash:   true,
+}
+
 var (
 	ansiOSCRegexp    = regexp.MustCompile(`\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)`)
 	ansiCSIRegexp    = regexp.MustCompile(`\x1b\[[0-9;?]*[ -/]*[@-~]`)
@@ -27,13 +42,13 @@ var (
 	shellSubRegexp   = regexp.MustCompile(`\$\([^)]*\)`)
 )
 
-// SanitizePeerFinding enforces allowlisted public reason codes (R52).
-// For policy_violation or hidden == true, it strips all case/path/counterexample
+// SanitizePeerFinding enforces allowlisted public reason codes (R52, P1-14, P2-02).
+// For any policy-violation reason code or hidden == true, it strips all case/path/counterexample
 // details. For permitted non-secret findings, it removes ANSI/control sequences,
-// markup, and executable patterns and truncates cleanly to <= 4096 bytes.
+// markup, backticks, and executable patterns iteratively to fixed-point and truncates cleanly to <= 4096 bytes.
 func SanitizePeerFinding(f oath.DiagnosticFinding, hidden bool) oath.DiagnosticFinding {
 	code := oath.SafeReasonCode(f.ReasonCode)
-	if hidden || code == oath.ReasonPolicyViolation {
+	if hidden || policyViolationReasonCodes[code] {
 		return oath.DiagnosticFinding{
 			ReasonCode: code,
 			Retryable:  f.Retryable,
@@ -83,13 +98,20 @@ func sanitizeCounterexample(s string) string {
 		return ""
 	}
 	s = stripControlsAndANSI(s, true)
-	s = scriptTagRegexp.ReplaceAllString(s, "")
-	s = mdImageRegexp.ReplaceAllString(s, "$1")
-	s = mdLinkRegexp.ReplaceAllString(s, "$1")
-	s = mdFenceRegexp.ReplaceAllString(s, "")
-	s = htmlTagRegexp.ReplaceAllString(s, "")
-	s = execSchemeRegexp.ReplaceAllString(s, "")
-	s = shellSubRegexp.ReplaceAllString(s, "")
+	for pass := 0; pass < 8; pass++ {
+		prev := s
+		s = scriptTagRegexp.ReplaceAllString(s, "")
+		s = mdImageRegexp.ReplaceAllString(s, "$1")
+		s = mdLinkRegexp.ReplaceAllString(s, "$1")
+		s = mdFenceRegexp.ReplaceAllString(s, "")
+		s = htmlTagRegexp.ReplaceAllString(s, "")
+		s = execSchemeRegexp.ReplaceAllString(s, "")
+		s = shellSubRegexp.ReplaceAllString(s, "")
+		s = strings.ReplaceAll(s, "`", "")
+		if s == prev {
+			break
+		}
+	}
 	return strings.TrimSpace(s)
 }
 

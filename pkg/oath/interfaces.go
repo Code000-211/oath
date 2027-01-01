@@ -125,11 +125,14 @@ type PolicyEngine interface {
 
 // SignerIdentity represents an authenticated SSHSIG signer loaded from allowed_signers.
 type SignerIdentity struct {
-	Principal  string
-	Role       string // e.g. "verifier", "maintainer", "publisher", "auditor"
-	PublicKey  string // OpenSSH public key line
-	KeyID      string
-	Revoked    bool
+	Principal   string
+	Role        string // e.g. "verifier", "maintainer", "publisher", "auditor"
+	PublicKey   string // OpenSSH public key line
+	KeyID       string
+	Revoked     bool
+	Namespaces  []string
+	ValidAfter  *time.Time
+	ValidBefore *time.Time
 }
 
 // ReceiptService handles strict JCS, SSHSIG/DSSE signing, verification, and quarantine (internal/receipt).
@@ -267,21 +270,26 @@ type GateInput struct {
 	BaseCommit             string
 	CandidateCommit        string
 	View                   AuthoritativeView
-	Policy                 *Policy
-	ParentSpecDigest       string
-	CandidateSpecDigest    string
-	DetachedSpecDigest     string // if both tracked and detached exist and differ -> halt!
-	Diff                   []GitDiffEntry
-	SourceManifest         *SourceManifest
-	AcceptedInventory      Inventory
-	SignedRequirements     Inventory
-	AuthorizedRenames      map[string]string
-	AuthorizedRetires      map[string]bool
-	ApprovedAdditions      []InventoryCase
-	AssignmentSnapshot     AssignmentSnapshot
-	VerifierOutcomes       []*VerifierOutcome
-	VerifiedSigners        map[string]SignerIdentity // outcome runID -> verified signer
-	Waivers                []*Waiver
+	Policy                    *Policy
+	ProposedPolicy            *Policy // optional candidate policy parsed when .oath/policy.json changed
+	ProposedPolicyDigest      string  // optional candidate policy digest when .oath/policy.json changed
+	ExpectedObservableDigest  string  // optional expected observable_inputs_digest for implementation outcomes
+	ConfiguredRequiredSigners []string // authorized signers from protected view V (never derived from observed signers)
+	ParentSpecDigest          string
+	CandidateSpecDigest       string
+	DetachedSpecDigest        string // if both tracked and detached exist and differ -> halt!
+	Diff                      []GitDiffEntry
+	SourceManifest            *SourceManifest
+	AcceptedInventory         Inventory
+	SignedRequirements        Inventory
+	AuthorizedRenames         map[string]string
+	AuthorizedRetires         map[string]bool
+	ApprovedAdditions         []InventoryCase
+	AssignmentSnapshot        AssignmentSnapshot
+	VerifierOutcomes          []*VerifierOutcome
+	VerifiedSigners           map[string]SignerIdentity   // outcome runID -> verified signer
+	VerifiedWaiverSigners     map[string][]SignerIdentity // waiverID -> cryptographically verified signers
+	Waivers                   []*Waiver
 	ConsumedWaiverIDs      map[string]bool
 	OracleControls         []OracleControl
 	Platform               string
