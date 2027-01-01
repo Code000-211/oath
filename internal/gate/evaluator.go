@@ -480,6 +480,61 @@ func (e *Evaluator) Evaluate(in oath.GateInput) *oath.GateOutput {
 				downgradeFindings,
 			)
 		}
+
+		// 8c. P2-7 / R32: Verify every ClaimID declared on expected inventory cases is
+		// covered by a satisfied CaseClaimLink in the producing verifier outcome.
+		var missingClaimObs []oath.OpenObligation
+		var missingClaimFindings []oath.DiagnosticFinding
+		for _, reqCase := range invRes.ExpectedInventory.Cases {
+			if len(reqCase.ClaimIDs) == 0 {
+				continue
+			}
+			if in.Platform != "" && !reqCase.PlatformRule.AppliesTo(in.Platform) {
+				continue
+			}
+			producingOut := val.caseOutcomes[reqCase.ID]
+			if producingOut == nil || producingOut.Implementation == nil {
+				continue
+			}
+			satisfiedClaims := make(map[string]bool, len(producingOut.Implementation.CaseClaimLinks))
+			for _, link := range producingOut.Implementation.CaseClaimLinks {
+				if link.CaseID == reqCase.ID && link.Satisfied && strings.TrimSpace(link.EventID) != "" {
+					satisfiedClaims[link.ClaimID] = true
+				}
+			}
+			for _, cid := range reqCase.ClaimIDs {
+				trimmed := strings.TrimSpace(cid)
+				if trimmed == "" || satisfiedClaims[trimmed] {
+					continue
+				}
+				missingClaimObs = append(missingClaimObs, oath.OpenObligation{
+					ID:         trimmed,
+					Kind:       "claim",
+					ReasonCode: oath.ReasonRequiredCaseMissing,
+					Detail:     "expected inventory claim_id not covered by satisfied case_claim_link on " + reqCase.ID,
+				})
+				missingClaimFindings = append(missingClaimFindings, oath.DiagnosticFinding{
+					ReasonCode: oath.ReasonRequiredCaseMissing,
+					CaseID:     trimmed,
+				})
+			}
+		}
+		if len(missingClaimFindings) > 0 {
+			return e.buildBlocked(
+				in,
+				oath.StatusFailed,
+				oath.ReasonRequiredCaseMissing,
+				false,
+				diffRes,
+				invRes,
+				expectedSpec,
+				actualSpec,
+				existingDigests,
+				missingClaimObs,
+				nil,
+				missingClaimFindings,
+			)
+		}
 	}
 
 	// 9. Mode A (ModeLocal) NEVER mints a publishable AdmissionReceipt (P0-16).

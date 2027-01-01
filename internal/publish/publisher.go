@@ -372,37 +372,59 @@ func (p *Publisher) PublishTransition(
 
 	// Conditional forward-only update B -> C (R49, R50).
 	if err := p.git.ConditionalUpdateRef(ctx, targetRef, receipt.CandidateCommit, receipt.BaseCommit); err != nil {
-		// Re-check live head to distinguish landed/lost-response vs concurrent advance vs infra fault.
+		// Re-check live head to distinguish landed/lost-response vs proven non-landed vs ambiguous state (P1-3, P2-3).
 		if postHead, revErr := p.git.RevParse(ctx, targetRef); revErr == nil {
 			if postHead == receipt.CandidateCommit {
-				// Lost response where C actually landed: commit waivers consumed!
-				_ = p.store.CommitWaiversConsumed(key, receiptDigest, receipt.WaiverRefs)
+				// Lost response where C actually landed: durably commit waivers consumed!
+				if cErr := p.store.CommitWaiversConsumed(key, receiptDigest, receipt.WaiverRefs); cErr != nil {
+					res.Status = oath.StatusInconclusive
+					res.ReasonCode = oath.ReasonInfraFault
+					res.Landed = true
+					res.Retryable = true
+					return res, oath.NewGateError(oath.StatusInconclusive, oath.ReasonInfraFault, "transition landed but failed to persist waiver consumption; run crash reconciliation", true, cErr)
+				}
 				res.Status = oath.StatusLanded
 				res.ReasonCode = oath.ReasonOK
 				res.Landed = true
 				return res, nil
 			}
-			if isAnc, ancErr := p.git.IsAncestor(ctx, receipt.CandidateCommit, postHead); ancErr == nil && isAnc {
-				_ = p.store.CommitWaiversConsumed(key, receiptDigest, receipt.WaiverRefs)
+			if postHead == receipt.BaseCommit {
+				// Proven NOT landed (ref is still at B): safe to release in-flight reservation.
+				_ = p.store.ReleaseWaiverReservations(key, receiptDigest, receipt.WaiverRefs)
+				res.Status = oath.StatusInconclusive
+				res.ReasonCode = oath.ReasonInfraFault
+				res.Retryable = true
+				return res, oath.NewGateError(oath.StatusInconclusive, oath.ReasonInfraFault, "conditional ref update failed while ref remained at base", true, err)
+			}
+			// Head moved to some other commit; check ancestry before deciding commit vs release!
+			isAnc, ancErr := p.git.IsAncestor(ctx, receipt.CandidateCommit, postHead)
+			if ancErr == nil && isAnc {
+				if cErr := p.store.CommitWaiversConsumed(key, receiptDigest, receipt.WaiverRefs); cErr != nil {
+					res.Status = oath.StatusInconclusive
+					res.ReasonCode = oath.ReasonInfraFault
+					res.Landed = true
+					res.Retryable = true
+					return res, oath.NewGateError(oath.StatusInconclusive, oath.ReasonInfraFault, "transition landed (ancestor of head) but failed to persist waiver consumption; run crash reconciliation", true, cErr)
+				}
 				res.Status = oath.StatusLanded
 				res.ReasonCode = oath.ReasonOK
 				res.Landed = true
 				return res, nil
 			}
-			// Proven NOT landed (either still at B or moved to an unrelated commit):
-			// release in-flight reservations cleanly without marking waivers consumed.
-			_ = p.store.ReleaseWaiverReservations(key, receiptDigest, receipt.WaiverRefs)
-			if postHead != receipt.BaseCommit {
+			if ancErr == nil && !isAnc {
+				// Proven NOT landed (moved to an unrelated commit): release in-flight reservations cleanly.
+				_ = p.store.ReleaseWaiverReservations(key, receiptDigest, receipt.WaiverRefs)
 				res.Status = oath.StatusStale
 				res.ReasonCode = oath.ReasonHeadAdvanced
 				res.Retryable = true
 				return res, oath.NewGateError(oath.StatusStale, oath.ReasonHeadAdvanced, "target ref moved during conditional update; run crash reconciliation", true, err)
 			}
+			// ancErr != nil: ambiguous state — keep reservation in-flight until crash reconciliation!
 		}
 		res.Status = oath.StatusInconclusive
 		res.ReasonCode = oath.ReasonInfraFault
 		res.Retryable = true
-		return res, oath.NewGateError(oath.StatusInconclusive, oath.ReasonInfraFault, "conditional ref update failed", true, err)
+		return res, oath.NewGateError(oath.StatusInconclusive, oath.ReasonInfraFault, "conditional ref update outcome ambiguous; run crash reconciliation", true, err)
 	}
 
 	// Phase 2a: Durably commit reserved waivers as consumed strictly upon confirmed publication (R47).
@@ -485,7 +507,11 @@ func (p *Publisher) ReconcileAfterCrash(
 	}
 
 	if head == key.CandidateCommit {
-		_ = p.store.CommitWaiversConsumed(key, binding.ReceiptDigest, binding.Receipt.WaiverRefs)
+		if cErr := p.store.CommitWaiversConsumed(key, binding.ReceiptDigest, binding.Receipt.WaiverRefs); cErr != nil {
+			out.ReasonCode = oath.ReasonInfraFault
+			out.Detail = fmt.Sprintf("candidate landed at head but failed to commit waiver consumption: %v", cErr)
+			return out, cErr
+		}
 		out.State = ReconcileLanded
 		out.Status = oath.StatusLanded
 		out.ReasonCode = oath.ReasonOK
@@ -500,7 +526,11 @@ func (p *Publisher) ReconcileAfterCrash(
 		return out, err
 	}
 	if isAnc {
-		_ = p.store.CommitWaiversConsumed(key, binding.ReceiptDigest, binding.Receipt.WaiverRefs)
+		if cErr := p.store.CommitWaiversConsumed(key, binding.ReceiptDigest, binding.Receipt.WaiverRefs); cErr != nil {
+			out.ReasonCode = oath.ReasonInfraFault
+			out.Detail = fmt.Sprintf("candidate landed as ancestor of head but failed to commit waiver consumption: %v", cErr)
+			return out, cErr
+		}
 		out.State = ReconcileLanded
 		out.Status = oath.StatusLanded
 		out.ReasonCode = oath.ReasonOK

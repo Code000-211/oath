@@ -331,15 +331,75 @@ func cmdGate(args []string, stdout, stderr io.Writer) int {
 		consumedWaiverIDs = bindingStore.ConsumedWaivers()
 	}
 
-	// Load accepted inventory strictly via duplicate-key-rejecting decoder.
-	// Auto-loads committed `.oath/inventory.json` from protected base B when --inventory is omitted.
+	if mode == oath.ModeEnforced && (*gotestJSONPath != "" || *runTests) {
+		return emitGateEarly(
+			*jsonOut, *quiet, stdout, stderr,
+			mode, oath.StatusPolicyViolation, oath.ReasonUnverifiedIsolation, false,
+			pol.ProjectID, targetRef, baseOID, candOID, candManifest.TreeOID, pol.Digest,
+			*outEval, nil,
+			"--gotest-json and --run-tests are not permitted as enforced B2 evidence; provide signed Tier 2+ DSSE envelopes via --outcomes-dir",
+		)
+	}
+
+	// Load accepted inventory strictly anchored to protected base B (P0-4):
+	// 1. Always reject any --inventory path inside the repository working tree.
+	// 2. Always check committed `.oath/inventory.json` on protected base B first;
+	//    in Mode B2, reject any --inventory override when protected base B commits an inventory.
+	if *inventoryPath != "" && isPathInsideDir(*inventoryPath, gp.RepoRoot()) {
+		return emitGateEarly(
+			*jsonOut, *quiet, stdout, stderr,
+			mode, oath.StatusPolicyViolation, oath.ReasonPolicyViolation, false,
+			pol.ProjectID, targetRef, baseOID, candOID, candManifest.TreeOID, pol.Digest,
+			*outEval, nil,
+			fmt.Sprintf("--inventory %q must not point inside repository working tree %q (P0-4)", *inventoryPath, gp.RepoRoot()),
+		)
+	}
+
 	acceptedInv := oath.Inventory{
 		SchemaVersion: "oath.inventory/v1",
 		Profile:       pol.DefaultProfile,
 		Platform:      *platformFlag,
 	}
+	hasBaseInventory := false
 	invLoaded := false
-	if *inventoryPath != "" {
+
+	baseInvRaw, baseInvErr := gp.ReadBlobAt(ctx, baseOID, ".oath/inventory.json")
+	if baseInvErr != nil && !errors.Is(baseInvErr, os.ErrNotExist) {
+		st, rc, retry := gateErrDetails(baseInvErr, oath.StatusPolicyViolation, oath.ReasonEscapingSymlinkOrCollision)
+		return emitGateEarly(
+			*jsonOut, *quiet, stdout, stderr,
+			mode, st, rc, retry,
+			pol.ProjectID, targetRef, baseOID, candOID, candManifest.TreeOID, pol.Digest,
+			*outEval, nil,
+			fmt.Sprintf("read protected .oath/inventory.json on base %s failed: %v", baseOID, baseInvErr),
+		)
+	}
+	if baseInvErr == nil && len(baseInvRaw) > 0 {
+		hasBaseInventory = true
+		if *inventoryPath != "" && mode == oath.ModeEnforced {
+			return emitGateEarly(
+				*jsonOut, *quiet, stdout, stderr,
+				mode, oath.StatusPolicyViolation, oath.ReasonPolicyViolation, false,
+				pol.ProjectID, targetRef, baseOID, candOID, candManifest.TreeOID, pol.Digest,
+				*outEval, nil,
+				fmt.Sprintf("--inventory override rejected in Mode B2 because protected base %s commits .oath/inventory.json (P0-4)", baseOID),
+			)
+		}
+		if *inventoryPath == "" || mode == oath.ModeEnforced {
+			if err := receiptSvc.DecodeStrictJSON(baseInvRaw, &acceptedInv); err != nil {
+				st, rc, retry := gateErrDetails(err, oath.StatusPolicyViolation, oath.ReasonInvalidSignatureOrSchema)
+				return emitGateEarly(
+					*jsonOut, *quiet, stdout, stderr,
+					mode, st, rc, retry,
+					pol.ProjectID, targetRef, baseOID, candOID, candManifest.TreeOID, pol.Digest,
+					*outEval, nil,
+					fmt.Sprintf("decode protected .oath/inventory.json on base %s: %v", baseOID, err),
+				)
+			}
+			invLoaded = len(acceptedInv.Cases) > 0
+		}
+	}
+	if *inventoryPath != "" && (!hasBaseInventory || mode != oath.ModeEnforced) {
 		rawInv, err := readFileBounded(*inventoryPath, maxInputFileBytes)
 		if err != nil {
 			return emitGateEarly(
@@ -361,35 +421,42 @@ func cmdGate(args []string, stdout, stderr io.Writer) int {
 			)
 		}
 		invLoaded = len(acceptedInv.Cases) > 0
-	} else {
-		baseInvRaw, baseInvErr := gp.ReadBlobAt(ctx, baseOID, ".oath/inventory.json")
-		if baseInvErr == nil && len(baseInvRaw) > 0 {
-			if err := receiptSvc.DecodeStrictJSON(baseInvRaw, &acceptedInv); err != nil {
-				st, rc, retry := gateErrDetails(err, oath.StatusPolicyViolation, oath.ReasonInvalidSignatureOrSchema)
-				return emitGateEarly(
-					*jsonOut, *quiet, stdout, stderr,
-					mode, st, rc, retry,
-					pol.ProjectID, targetRef, baseOID, candOID, candManifest.TreeOID, pol.Digest,
-					*outEval, nil,
-					fmt.Sprintf("decode protected .oath/inventory.json on base %s: %v", baseOID, err),
-				)
-			}
-			invLoaded = len(acceptedInv.Cases) > 0
-		} else if baseInvErr != nil && !errors.Is(baseInvErr, os.ErrNotExist) {
-			st, rc, retry := gateErrDetails(baseInvErr, oath.StatusPolicyViolation, oath.ReasonEscapingSymlinkOrCollision)
-			return emitGateEarly(
-				*jsonOut, *quiet, stdout, stderr,
-				mode, st, rc, retry,
-				pol.ProjectID, targetRef, baseOID, candOID, candManifest.TreeOID, pol.Digest,
-				*outEval, nil,
-				fmt.Sprintf("read protected .oath/inventory.json on base %s failed: %v", baseOID, baseInvErr),
-			)
-		}
 	}
 
-	// Wire 3-path profile enrollment validation (R13/R14) whenever explicit enrollment
-	// flags are supplied (first enrollment, lost baseline, timeout, or migration).
-	if *baselineRanOnB || *baselineLost || *baselineTimedOut || *newArea || *hasPredecessor || strings.TrimSpace(*impossibilityEvidence) != "" {
+	// Hardened 3-path profile enrollment validation (R13/R14, P1-8):
+	// Reject contradictory flag combinations, reject --new-area when B already has an inventory,
+	// reject --baseline-ran-on-b without an actual non-empty inventory, and enforce ValidateEnrollment
+	// in Mode B2 whenever neither base B nor an external starting inventory exists.
+	impEv := strings.TrimSpace(*impossibilityEvidence)
+	hasEnrollFlags := *baselineRanOnB || *baselineLost || *baselineTimedOut || *newArea || *hasPredecessor || impEv != ""
+	if *baselineRanOnB && (*newArea || *baselineLost || *baselineTimedOut || impEv != "") {
+		return emitGateEarly(
+			*jsonOut, *quiet, stdout, stderr,
+			mode, oath.StatusPolicyViolation, oath.ReasonPolicyViolation, false,
+			pol.ProjectID, targetRef, baseOID, candOID, candManifest.TreeOID, pol.Digest,
+			*outEval, nil,
+			"contradictory R13/R14 enrollment flags: --baseline-ran-on-b cannot be combined with --new-area, --baseline-lost, --baseline-timed-out, or --impossibility-evidence",
+		)
+	}
+	if hasBaseInventory && (*newArea || impEv != "") {
+		return emitGateEarly(
+			*jsonOut, *quiet, stdout, stderr,
+			mode, oath.StatusPolicyViolation, oath.ReasonPolicyViolation, false,
+			pol.ProjectID, targetRef, baseOID, candOID, candManifest.TreeOID, pol.Digest,
+			*outEval, nil,
+			"enrollment flag --new-area/--impossibility-evidence invalid: protected base B already commits .oath/inventory.json",
+		)
+	}
+	if *baselineRanOnB && !invLoaded {
+		return emitGateEarly(
+			*jsonOut, *quiet, stdout, stderr,
+			mode, oath.StatusInconclusive, oath.ReasonBaselineUnavailable, false,
+			pol.ProjectID, targetRef, baseOID, candOID, candManifest.TreeOID, pol.Digest,
+			*outEval, nil,
+			"--baseline-ran-on-b requires a non-empty baseline inventory on protected base B or external starting inventory",
+		)
+	}
+	if hasEnrollFlags {
 		var indepInv *oath.Inventory
 		if invLoaded {
 			cp := acceptedInv
@@ -397,13 +464,13 @@ func cmdGate(args []string, stdout, stderr io.Writer) int {
 		}
 		enrollReq := oath.EnrollmentRequest{
 			Profile:                 defaultProfileOrFallback(pol),
-			RootManifestAbsentOnB:   *newArea,
-			HasPredecessorOrHistory: *hasPredecessor,
-			HasInheritedObligations: *hasPredecessor,
+			RootManifestAbsentOnB:   *newArea && !hasBaseInventory,
+			HasPredecessorOrHistory: *hasPredecessor || hasBaseInventory,
+			HasInheritedObligations: *hasPredecessor || hasBaseInventory,
 			BaselineLost:            *baselineLost,
-			TechnicalImpossibility:  strings.TrimSpace(*impossibilityEvidence) != "",
-			ImpossibilityEvidence:   strings.TrimSpace(*impossibilityEvidence),
-			BaselineRanOnB:          *baselineRanOnB,
+			TechnicalImpossibility:  impEv != "",
+			ImpossibilityEvidence:   impEv,
+			BaselineRanOnB:          *baselineRanOnB && invLoaded,
 			BaselineTimedOut:        *baselineTimedOut,
 			IndependentInventory:    indepInv,
 		}
@@ -472,7 +539,7 @@ func cmdGate(args []string, stdout, stderr io.Writer) int {
 			Owner:   strings.TrimSpace(*ghOwner),
 			Repo:    strings.TrimSpace(*ghRepo),
 		}
-		ghSnap, ghErr := ghClient.FetchPullRequestAssignments(ctx, *ghPR, targetRef, allowedSigners)
+		ghSnap, ghErr := ghClient.FetchPullRequestAssignmentsForTransition(ctx, *ghPR, targetRef, baseOID, candOID, allowedSigners)
 		if ghErr != nil {
 			st, rc, retry := gateErrDetails(ghErr, oath.StatusInconclusive, oath.ReasonAssignmentMissing)
 			return emitGateEarly(
@@ -887,6 +954,25 @@ func cmdGate(args []string, stdout, stderr io.Writer) int {
 		Now:                       now,
 		LiveHeadCommit:            liveHead,
 	})
+
+	// P1-8 / R13-R14: Never allow Mode B2 to admit StatusEligible without either a
+	// protected base-B inventory, an independently supplied starting inventory, or
+	// an already-validated enrollment path (preserves higher-precedence stale/policy statuses).
+	if mode == oath.ModeEnforced && out.Status == oath.StatusEligible && !hasBaseInventory && !invLoaded && !hasEnrollFlags {
+		enrollReq := oath.EnrollmentRequest{
+			Profile: defaultProfileOrFallback(pol),
+		}
+		if _, enrErr := polEngine.ValidateEnrollment(enrollReq); enrErr != nil {
+			st, rc, retry := gateErrDetails(enrErr, oath.StatusInconclusive, oath.ReasonBaselineUnavailable)
+			return emitGateEarly(
+				*jsonOut, *quiet, stdout, stderr,
+				mode, st, rc, retry,
+				pol.ProjectID, targetRef, baseOID, candOID, candManifest.TreeOID, pol.Digest,
+				*outEval, nil,
+				fmt.Sprintf("profile enrollment blocked (R13/R14): %v", enrErr),
+			)
+		}
+	}
 
 	summary := out.CLISummary
 

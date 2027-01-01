@@ -484,6 +484,12 @@ func cmdPublish(args []string, stdout, stderr io.Writer) int {
 
 	// R42: Optional live review-assignment re-verification BEFORE binding or publishing.
 	// Detects assignment changes/withdrawals that occurred between gate evaluation and publish.
+	if strings.TrimSpace(*assignmentsPath) != "" && *ghPR > 0 {
+		logDiag(stderr, *quiet, "cannot combine --assignments and --github-pr (P2-2)")
+		sum.Status = oath.StatusPolicyViolation
+		sum.Reason = oath.ReasonPolicyViolation
+		return emitPublishResult(*jsonOut, *quiet, stdout, stderr, sum)
+	}
 	if strings.TrimSpace(*assignmentsPath) != "" || *ghPR > 0 {
 		var liveSnap oath.AssignmentSnapshot
 		if strings.TrimSpace(*assignmentsPath) != "" {
@@ -503,7 +509,7 @@ func cmdPublish(args []string, stdout, stderr io.Writer) int {
 				Owner:   strings.TrimSpace(*ghOwner),
 				Repo:    strings.TrimSpace(*ghRepo),
 			}
-			fetched, fetchErr := ghClient.FetchPullRequestAssignments(ctx, *ghPR, targetRef, allowedSigners)
+			fetched, fetchErr := ghClient.FetchPullRequestAssignmentsForTransition(ctx, *ghPR, targetRef, rec.BaseCommit, rec.CandidateCommit, allowedSigners)
 			if fetchErr != nil {
 				st, rc, retry := gateErrDetails(fetchErr, oath.StatusInconclusive, oath.ReasonAssignmentMissing)
 				logDiag(stderr, *quiet, "re-verify GitHub PR #%d assignments: %v", *ghPR, fetchErr)
@@ -512,8 +518,15 @@ func cmdPublish(args []string, stdout, stderr io.Writer) int {
 			}
 			liveSnap = fetched
 		}
-		liveDigest, _ := receipt.SHA256Canonical(liveSnap)
-		recSnapDigest, _ := receipt.SHA256Canonical(rec.AssignmentSnapshot)
+		liveDigest, lErr := receipt.SHA256Canonical(liveSnap)
+		recSnapDigest, rErr := receipt.SHA256Canonical(rec.AssignmentSnapshot)
+		if lErr != nil || rErr != nil {
+			logDiag(stderr, *quiet, "canonicalize assignment snapshot for R42 comparison failed: live=%v rec=%v", lErr, rErr)
+			sum.Status = oath.StatusInconclusive
+			sum.Reason = oath.ReasonInfraFault
+			sum.Retryable = true
+			return emitPublishResult(*jsonOut, *quiet, stdout, stderr, sum)
+		}
 		if !liveSnap.AuthoritativeLookup || liveDigest != recSnapDigest {
 			logDiag(stderr, *quiet, "live assignment snapshot changed since admission receipt (R42)")
 			sum.Status = oath.StatusStale
@@ -599,31 +612,55 @@ func cmdPublish(args []string, stdout, stderr io.Writer) int {
 		if err := gp.ConditionalUpdateRef(ctx, targetRef, rec.CandidateCommit, rec.BaseCommit); err != nil {
 			if postHead, revErr := gp.RevParse(ctx, targetRef); revErr == nil {
 				if postHead == rec.CandidateCommit {
-					_ = store.CommitWaiversConsumed(key, receiptDigest, rec.WaiverRefs)
+					if cErr := store.CommitWaiversConsumed(key, receiptDigest, rec.WaiverRefs); cErr != nil {
+						logDiag(stderr, *quiet, "transition landed but failed to persist waiver consumption: %v", cErr)
+						sum.Status = oath.StatusInconclusive
+						sum.Reason = oath.ReasonInfraFault
+						sum.Landed = true
+						sum.Retryable = true
+						return emitPublishResult(*jsonOut, *quiet, stdout, stderr, sum)
+					}
 					sum.Status = oath.StatusLanded
 					sum.Reason = oath.ReasonOK
 					sum.Landed = true
 					return emitPublishResult(*jsonOut, *quiet, stdout, stderr, sum)
 				}
-				if isAnc, ancErr := gp.IsAncestor(ctx, rec.CandidateCommit, postHead); ancErr == nil && isAnc {
-					_ = store.CommitWaiversConsumed(key, receiptDigest, rec.WaiverRefs)
+				if postHead == rec.BaseCommit {
+					// Proven NOT landed (ref remained at base B): safe to release in-flight reservation.
+					_ = store.ReleaseWaiverReservations(key, receiptDigest, rec.WaiverRefs)
+					st, rc, retry := gateErrDetails(err, oath.StatusInconclusive, oath.ReasonInfraFault)
+					logDiag(stderr, *quiet, "conditional ref update failed while ref remained at base: %v", err)
+					sum.Status, sum.Reason, sum.Retryable = st, rc, retry
+					return emitPublishResult(*jsonOut, *quiet, stdout, stderr, sum)
+				}
+				isAnc, ancErr := gp.IsAncestor(ctx, rec.CandidateCommit, postHead)
+				if ancErr == nil && isAnc {
+					if cErr := store.CommitWaiversConsumed(key, receiptDigest, rec.WaiverRefs); cErr != nil {
+						logDiag(stderr, *quiet, "transition landed (ancestor of head) but failed to persist waiver consumption: %v", cErr)
+						sum.Status = oath.StatusInconclusive
+						sum.Reason = oath.ReasonInfraFault
+						sum.Landed = true
+						sum.Retryable = true
+						return emitPublishResult(*jsonOut, *quiet, stdout, stderr, sum)
+					}
 					sum.Status = oath.StatusLanded
 					sum.Reason = oath.ReasonOK
 					sum.Landed = true
 					return emitPublishResult(*jsonOut, *quiet, stdout, stderr, sum)
 				}
-				// Proven NOT landed on local ref: release in-flight reservations cleanly.
-				_ = store.ReleaseWaiverReservations(key, receiptDigest, rec.WaiverRefs)
-				if postHead != rec.BaseCommit {
+				if ancErr == nil && !isAnc {
+					// Proven NOT landed on local ref (moved to unrelated commit): release reservation cleanly (P1-3).
+					_ = store.ReleaseWaiverReservations(key, receiptDigest, rec.WaiverRefs)
 					sum.Status = oath.StatusStale
 					sum.Reason = oath.ReasonHeadAdvanced
 					sum.Retryable = true
 					logDiag(stderr, *quiet, "target ref moved during conditional update; run crash reconciliation")
 					return emitPublishResult(*jsonOut, *quiet, stdout, stderr, sum)
 				}
+				// ancErr != nil: ambiguous — preserve in-flight waiver reservation until reconciliation!
 			}
 			st, rc, retry := gateErrDetails(err, oath.StatusInconclusive, oath.ReasonInfraFault)
-			logDiag(stderr, *quiet, "conditional ref update failed: %v", err)
+			logDiag(stderr, *quiet, "conditional ref update outcome ambiguous; run crash reconciliation: %v", err)
 			sum.Status, sum.Reason, sum.Retryable = st, rc, retry
 			return emitPublishResult(*jsonOut, *quiet, stdout, stderr, sum)
 		}

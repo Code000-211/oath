@@ -179,35 +179,63 @@ func GenerateRoundtripQueries(in RoundtripInput) (*RoundtripQueries, error) {
 		}
 	}
 
-	// Validate formula bytes as single, well-formed UTF-8 SMT-LIB terms free of commands.
-	origStr, err := validateSMTTerm("original_formula_bytes", in.OriginalFormulaBytes)
+	// Validate formula bytes as single, well-formed UTF-8 SMT-LIB terms free of commands and empty lists.
+	origStr, origExpr, err := validateSMTTermExpr("original_formula_bytes", in.OriginalFormulaBytes)
 	if err != nil {
 		return nil, err
 	}
-	reconStr, err := validateSMTTerm("reconstructed_formula_bytes", in.ReconstructedFormulaBytes)
+	reconStr, reconExpr, err := validateSMTTermExpr("reconstructed_formula_bytes", in.ReconstructedFormulaBytes)
 	if err != nil {
 		return nil, err
 	}
 	// R03/R06/R16: Never fall back silently to OriginalFormulaBytes for premise_sat,
-	// because an implication `(=> A B)` with an unsatisfiable precondition A is vacuously
-	// true (sat) and would falsely pass premise satisfiability! Require explicit
-	// premise_formula_bytes OR explicit premise_free_rule=true on a non-implication rule.
+	// because an implication `(=> A B)` (or any boolean rewrite thereof) with an unsatisfiable
+	// precondition A is vacuously true (sat) and would falsely pass premise satisfiability!
+	// Require explicit non-implication, non-tautological premise_formula_bytes OR explicit
+	// premise_free_rule=true on a genuinely unconditional non-implication rule with no
+	// declared "premise" statement mappings.
 	var premiseStr string
 	if len(in.PremiseFormulaBytes) > 0 {
-		premiseStr, err = validateSMTTerm("premise_formula_bytes", in.PremiseFormulaBytes)
+		var premExpr smtExpr
+		premiseStr, premExpr, err = validateSMTTermExpr("premise_formula_bytes", in.PremiseFormulaBytes)
 		if err != nil {
 			return nil, err
 		}
-	} else if in.PremiseFreeRule {
-		origExprs, parseErr := parseSMTLibExprs("original_formula_bytes", origStr)
-		if parseErr != nil || len(origExprs) != 1 {
-			return nil, oath.NewGateError(oath.StatusPolicyViolation, oath.ReasonInvalidSignatureOrSchema, "failed to inspect original_formula_bytes for premise_free_rule", false, parseErr)
-		}
-		if isImplicationFormula(origExprs[0]) {
+		if isTrivialTautology(premExpr) {
 			return nil, oath.NewGateError(
 				oath.StatusPolicyViolation,
 				oath.ReasonPolicyViolation,
-				"premise_free_rule=true is forbidden on an implication formula (=>); supply explicit premise_formula_bytes to test precondition satisfiability",
+				"premise_formula_bytes must not be a trivial tautology (e.g. true or (= x x))",
+				false,
+				nil,
+			)
+		}
+		if containsImplicationOrEquivalent(premExpr) {
+			return nil, oath.NewGateError(
+				oath.StatusPolicyViolation,
+				oath.ReasonPolicyViolation,
+				"premise_formula_bytes must state the concrete precondition itself, not an implication or boolean implication rewrite",
+				false,
+				nil,
+			)
+		}
+	} else if in.PremiseFreeRule {
+		for _, m := range in.StatementMappings {
+			if strings.EqualFold(strings.TrimSpace(m.Kind), "premise") {
+				return nil, oath.NewGateError(
+					oath.StatusPolicyViolation,
+					oath.ReasonPolicyViolation,
+					fmt.Sprintf("premise_free_rule=true is forbidden when statement_mappings declares premise %q; supply explicit premise_formula_bytes", m.StatementID),
+					false,
+					nil,
+				)
+			}
+		}
+		if containsImplicationOrEquivalent(origExpr) || containsImplicationOrEquivalent(reconExpr) {
+			return nil, oath.NewGateError(
+				oath.StatusPolicyViolation,
+				oath.ReasonPolicyViolation,
+				"premise_free_rule=true is forbidden on an implication formula or boolean implication rewrite; supply explicit premise_formula_bytes to test precondition satisfiability",
 				false,
 				nil,
 			)
@@ -366,24 +394,47 @@ func GenerateRoundtripQueries(in RoundtripInput) (*RoundtripQueries, error) {
 }
 
 func validateSMTTerm(field string, raw []byte) (string, error) {
+	s, _, err := validateSMTTermExpr(field, raw)
+	return s, err
+}
+
+func validateSMTTermExpr(field string, raw []byte) (string, smtExpr, error) {
 	if !utf8.Valid(raw) {
-		return "", oath.NewGateError(oath.StatusPolicyViolation, oath.ReasonInvalidSignatureOrSchema, fmt.Sprintf("%s must be valid UTF-8", field), false, nil)
+		return "", smtExpr{}, oath.NewGateError(oath.StatusPolicyViolation, oath.ReasonInvalidSignatureOrSchema, fmt.Sprintf("%s must be valid UTF-8", field), false, nil)
 	}
 	s := strings.TrimSpace(string(raw))
 	if s == "" || strings.IndexByte(s, 0) >= 0 {
-		return "", oath.NewGateError(oath.StatusPolicyViolation, oath.ReasonInvalidSignatureOrSchema, fmt.Sprintf("%s must not be empty or contain NUL bytes", field), false, nil)
+		return "", smtExpr{}, oath.NewGateError(oath.StatusPolicyViolation, oath.ReasonInvalidSignatureOrSchema, fmt.Sprintf("%s must not be empty or contain NUL bytes", field), false, nil)
 	}
 	exprs, err := parseSMTLibExprs(field, s)
 	if err != nil {
-		return "", err
+		return "", smtExpr{}, err
 	}
 	if len(exprs) != 1 {
-		return "", oath.NewGateError(oath.StatusPolicyViolation, oath.ReasonPolicyViolation, fmt.Sprintf("%s must be exactly one SMT-LIB S-expression term, got %d", field, len(exprs)), false, nil)
+		return "", smtExpr{}, oath.NewGateError(oath.StatusPolicyViolation, oath.ReasonPolicyViolation, fmt.Sprintf("%s must be exactly one SMT-LIB S-expression term, got %d", field, len(exprs)), false, nil)
+	}
+	if containsEmptySMTList(exprs[0]) {
+		return "", smtExpr{}, oath.NewGateError(oath.StatusPolicyViolation, oath.ReasonInvalidSignatureOrSchema, fmt.Sprintf("%s must not contain empty SMT-LIB S-expression ()", field), false, nil)
 	}
 	if err := rejectCommandHeads(field, exprs[0]); err != nil {
-		return "", err
+		return "", smtExpr{}, err
 	}
-	return s, nil
+	return s, exprs[0], nil
+}
+
+func containsEmptySMTList(e smtExpr) bool {
+	if !e.isList {
+		return false
+	}
+	if len(e.list) == 0 {
+		return true
+	}
+	for _, child := range e.list {
+		if containsEmptySMTList(child) {
+			return true
+		}
+	}
+	return false
 }
 
 func validateSharedSignature(raw string) (string, error) {
@@ -509,30 +560,107 @@ func isBoolConst(e smtExpr, val string) bool {
 	return !e.isList && !e.isStr && canonicalSMTSymbol(e.atom) == val
 }
 
-// isImplicationFormula reports whether e contains a top-level or quantifier/let/conjunction-wrapped
-// SMT-LIB implication `(=> ...)`. Such rules require explicit premise_formula_bytes so an
-// unsatisfiable precondition cannot pass premise_sat vacuously.
+// containsImplicationOrEquivalent recursively inspects the entire SMT-LIB AST
+// (including let bindings, quantifiers, annotations, negations, disjunctions,
+// and conditionals) for any implication `(=> ...)` or semantically equivalent
+// boolean rewrite: `(or ... (not ...) ...)`, `(ite A B true)`, `(ite A true B)`,
+// or `(not (and ... (not ...) ...))`.
+func containsImplicationOrEquivalent(e smtExpr) bool {
+	if !e.isList || len(e.list) == 0 {
+		return false
+	}
+	if !e.list[0].isList && !e.list[0].isStr {
+		head := canonicalSMTSymbol(e.list[0].atom)
+		switch head {
+		case "=>":
+			return true
+		case "or":
+			// (or (not A) B) or (or B (not A)) is semantically equivalent to (=> A B).
+			if len(e.list) >= 3 {
+				for _, arg := range e.list[1:] {
+					if isNegationExpr(arg) {
+						return true
+					}
+				}
+			}
+		case "ite":
+			// (ite A B true) == (=> A B) and (ite A true B) == (=> (not A) B).
+			if len(e.list) == 4 && (isBoolConst(e.list[2], "true") || isBoolConst(e.list[3], "true")) {
+				return true
+			}
+		case "not":
+			// (not (and A (not B))) == (=> A B).
+			if len(e.list) == 2 && isListWithHead(e.list[1], "and") && len(e.list[1].list) >= 3 {
+				for _, arg := range e.list[1].list[1:] {
+					if isNegationExpr(arg) {
+						return true
+					}
+				}
+			}
+		}
+	}
+	// Recurse into EVERY child (including let bindings e.list[1], body e.list[2], wrapper args, etc.).
+	for _, child := range e.list {
+		if containsImplicationOrEquivalent(child) {
+			return true
+		}
+	}
+	return false
+}
+
+// isImplicationFormula retains compatibility with internal callers and delegates
+// to the full recursive AST detector containsImplicationOrEquivalent.
 func isImplicationFormula(e smtExpr) bool {
+	return containsImplicationOrEquivalent(e)
+}
+
+func isListWithHead(e smtExpr, want string) bool {
+	return e.isList && len(e.list) > 0 && !e.list[0].isList && !e.list[0].isStr && canonicalSMTSymbol(e.list[0].atom) == want
+}
+
+func isNegationExpr(e smtExpr) bool {
+	return isListWithHead(e, "not") && len(e.list) == 2
+}
+
+func isTrivialTautology(e smtExpr) bool {
+	if isBoolConst(e, "true") {
+		return true
+	}
 	if !e.isList || len(e.list) == 0 || e.list[0].isList || e.list[0].isStr {
 		return false
 	}
 	head := canonicalSMTSymbol(e.list[0].atom)
 	switch head {
-	case "=>":
-		return true
-	case "forall", "exists", "let":
+	case "not":
+		return len(e.list) == 2 && isTrivialContradiction(e.list[1])
+	case "or":
+		for _, arg := range e.list[1:] {
+			if isTrivialTautology(arg) {
+				return true
+			}
+		}
+	case "and":
+		if len(e.list) > 1 {
+			allTaut := true
+			for _, arg := range e.list[1:] {
+				if !isTrivialTautology(arg) {
+					allTaut = false
+					break
+				}
+			}
+			return allTaut
+		}
+	case "=":
+		if len(e.list) == 3 && renderSMTExpr(e.list[1]) == renderSMTExpr(e.list[2]) {
+			return true
+		}
+	case "let":
 		if len(e.list) == 3 {
-			return isImplicationFormula(e.list[2])
+			return isTrivialTautology(e.list[2])
 		}
 	case "!":
 		if len(e.list) >= 2 {
-			return isImplicationFormula(e.list[1])
-		}
-	case "and":
-		for _, arg := range e.list[1:] {
-			if isImplicationFormula(arg) {
-				return true
-			}
+			return isTrivialTautology(e.list[1])
 		}
 	}
 	return false

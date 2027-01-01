@@ -694,7 +694,7 @@ func (c *Client) BuildSourceManifest(ctx context.Context, commitOID string, allo
 		TreeOID:       treeOID,
 		Entries:       entries,
 	}
-	digest, err := computeManifestDigest(manifest)
+	digest, err := ComputeSourceManifestDigest(manifest)
 	if err != nil {
 		return nil, err
 	}
@@ -702,10 +702,10 @@ func (c *Client) BuildSourceManifest(ctx context.Context, commitOID string, allo
 	return manifest, nil
 }
 
-// computeManifestDigest produces a deterministic SHA-256 over schema_version,
+// ComputeSourceManifestDigest produces a deterministic SHA-256 over schema_version,
 // commit_oid (R45: distinct commits with identical tree produce distinct digests),
 // tree_oid, and entries sorted by raw path bytes.
-func computeManifestDigest(m *oath.SourceManifest) (string, error) {
+func ComputeSourceManifestDigest(m *oath.SourceManifest) (string, error) {
 	type canonicalEntry struct {
 		PathBase64   string `json:"path_base64"`
 		GitMode      string `json:"git_mode"`

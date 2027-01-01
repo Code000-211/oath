@@ -99,6 +99,9 @@ func cmdCheck(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 	polEngine := policy.NewEngine()
 
 	if *specSrc != "" {
+		if *classifyOnly {
+			return emitCheckError(*jsonOut, *quiet, stdout, stderr, oath.StatusPolicyViolation, oath.ReasonPolicyViolation, "", "", nil, "--classify-only cannot be combined with --spec")
+		}
 		return runCheckSpec(ctx, *specSrc, *repoDir, *baseRev, *candRev, *noCache, *jsonOut, *quiet, packages, stdin, stdout, stderr, receiptSvc)
 	}
 
@@ -267,7 +270,11 @@ func cmdCheck(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 
 	if len(runPkgs) > 0 {
 		sup := runner.NewSupervisor(gotest.NewAdapter())
-		localCacheDir := resolveLocalBuildCacheDir(gp.RepoRoot(), *noCache)
+		localCacheDir, cacheErr := resolveLocalBuildCacheDir(gp.RepoRoot(), *noCache)
+		if cacheErr != nil {
+			st, rc, _ := gateErrDetails(cacheErr, oath.StatusPolicyViolation, oath.ReasonCacheIsolationViolation)
+			return emitCheckError(*jsonOut, *quiet, stdout, stderr, st, rc, baseOID, candOID, nil, fmt.Sprintf("local build cache rejected: %v", cacheErr))
+		}
 		spec := oath.RunSpec{
 			ProjectID:     projectIDOrDefault(pol, filepath.Base(gp.RepoRoot())),
 			RunID:         fmt.Sprintf("local-%d", time.Now().UTC().UnixNano()),
@@ -467,8 +474,10 @@ func runCheckSpec(
 	}
 	sort.Strings(affectedIDs)
 
+	var gp *gitplumb.Client
 	var baseOID, candOID string
-	if gp, gpErr := gitplumb.New(repoDir); gpErr == nil {
+	if opened, gpErr := gitplumb.New(repoDir); gpErr == nil {
+		gp = opened
 		if candRev == "" {
 			candRev = "HEAD"
 		}
@@ -489,8 +498,9 @@ func runCheckSpec(
 		runPkgs = prop.Packages
 	}
 	for _, p := range runPkgs {
-		if strings.HasPrefix(strings.TrimSpace(p), "-") {
-			return emitCheckError(jsonOut, quiet, stdout, stderr, oath.StatusPolicyViolation, oath.ReasonInvalidSignatureOrSchema, baseOID, candOID, nil, fmt.Sprintf("spec package argument must not start with '-': %q", p))
+		if err := isAllowedPackageArg(p); err != nil {
+			st, rc, _ := gateErrDetails(err, oath.StatusPolicyViolation, oath.ReasonPolicyViolation)
+			return emitCheckError(jsonOut, quiet, stdout, stderr, st, rc, baseOID, candOID, nil, fmt.Sprintf("invalid spec package argument %q: %v", p, err))
 		}
 	}
 	specFullScope := false
@@ -534,13 +544,34 @@ func runCheckSpec(
 	}
 
 	if len(runPkgs) > 0 {
+		workDir := repoDir
+		cacheRoot := repoDir
+		if gp != nil {
+			cacheRoot = gp.RepoRoot()
+			if candRev != "" && candOID != "" {
+				isoDir, tmpErr := os.MkdirTemp("", "oath-spec-check-*")
+				if tmpErr != nil {
+					return emitCheckError(jsonOut, quiet, stdout, stderr, oath.StatusInconclusive, oath.ReasonInfraFault, baseOID, candOID, nil, fmt.Sprintf("create isolated spec checkout: %v", tmpErr))
+				}
+				defer os.RemoveAll(isoDir)
+				if matErr := gp.MaterializeIsolatedCheckout(ctx, candOID, isoDir); matErr != nil {
+					st, rc, _ := gateErrDetails(matErr, oath.StatusInconclusive, oath.ReasonInfraFault)
+					return emitCheckError(jsonOut, quiet, stdout, stderr, st, rc, baseOID, candOID, nil, fmt.Sprintf("materialize candidate %s: %v", candOID, matErr))
+				}
+				workDir = isoDir
+			}
+		}
+		localCacheDir, cacheErr := resolveLocalBuildCacheDir(cacheRoot, noCache)
+		if cacheErr != nil {
+			st, rc, _ := gateErrDetails(cacheErr, oath.StatusPolicyViolation, oath.ReasonCacheIsolationViolation)
+			return emitCheckError(jsonOut, quiet, stdout, stderr, st, rc, baseOID, candOID, nil, fmt.Sprintf("local build cache rejected: %v", cacheErr))
+		}
 		sup := runner.NewSupervisor(gotest.NewAdapter())
-		localCacheDir := resolveLocalBuildCacheDir(repoDir, noCache)
 		spec := oath.RunSpec{
 			ProjectID:     prop.ProjectID,
 			RunID:         fmt.Sprintf("local-spec-%d", time.Now().UTC().UnixNano()),
 			ShardID:       "local-0",
-			WorkDir:       repoDir,
+			WorkDir:       workDir,
 			Platform:      defaultPlatform(),
 			Profile:       "local-advisory",
 			Purpose:       "spec_preview",
@@ -596,28 +627,71 @@ func runCheckSpec(
 	return int(oath.ExitCodeForStatus(out.Status))
 }
 
-func resolveLocalBuildCacheDir(repoRoot string, noCache bool) string {
+// resolveLocalBuildCacheDir safely creates and validates the private Mode-A
+// incremental Go compiler cache under `<repo>/.oath-local/cache/tier1/local-advisory/gocache`.
+// It inspects EVERY path component with os.Lstat BEFORE creating or touching anything,
+// failing closed on symlinks, non-directories, or pre-existing group/world-writable
+// directories (never silently chmodding over a poisoned cache or following a symlink, P0-5).
+func resolveLocalBuildCacheDir(repoRoot string, noCache bool) (string, error) {
 	if noCache || strings.TrimSpace(repoRoot) == "" {
-		return ""
+		return "", nil
 	}
 	absRoot, err := filepath.Abs(repoRoot)
 	if err != nil {
-		return ""
+		return "", oath.NewGateError(oath.StatusPolicyViolation, oath.ReasonCacheIsolationViolation, fmt.Sprintf("resolve repo root: %v", err), false, err)
 	}
-	// Private Mode-A incremental compiler cache strictly isolated under
-	// .oath-local/cache/tier1/local-advisory/gocache (0700, never shared with CI/Tier-2).
-	// Go test execution stays fresh via -count=1; --no-cache forces a cold temp cache.
-	cacheDir := filepath.Join(absRoot, ".oath-local", "cache", "tier1", "local-advisory", "gocache")
-	if err := os.MkdirAll(cacheDir, 0o700); err != nil {
-		return ""
+	realRoot, err := filepath.EvalSymlinks(absRoot)
+	if err != nil {
+		return "", oath.NewGateError(oath.StatusPolicyViolation, oath.ReasonCacheIsolationViolation, fmt.Sprintf("eval repo root symlinks: %v", err), false, err)
 	}
-	if err := os.Chmod(cacheDir, 0o700); err != nil {
-		return ""
+
+	components := []string{".oath-local", "cache", "tier1", "local-advisory", "gocache"}
+	cur := realRoot
+	for _, comp := range components {
+		cur = filepath.Join(cur, comp)
+		info, lErr := os.Lstat(cur)
+		if lErr == nil {
+			if info.Mode()&os.ModeSymlink != 0 {
+				return "", oath.NewGateError(oath.StatusPolicyViolation, oath.ReasonEscapingSymlinkOrCollision, fmt.Sprintf("refusing symlink in local cache path %q", cur), false, nil)
+			}
+			if !info.IsDir() {
+				return "", oath.NewGateError(oath.StatusPolicyViolation, oath.ReasonCacheIsolationViolation, fmt.Sprintf("local cache component %q is not a directory", cur), false, nil)
+			}
+			if info.Mode().Perm()&0o022 != 0 {
+				return "", oath.NewGateError(oath.StatusPolicyViolation, oath.ReasonCacheIsolationViolation, fmt.Sprintf("local cache directory %q is group/world-writable (mode %04o)", cur, info.Mode().Perm()), false, nil)
+			}
+			continue
+		}
+		if !os.IsNotExist(lErr) {
+			return "", oath.NewGateError(oath.StatusInconclusive, oath.ReasonInfraFault, fmt.Sprintf("lstat local cache path %q: %v", cur, lErr), false, lErr)
+		}
+		if mkErr := os.Mkdir(cur, 0o700); mkErr != nil {
+			// Handle benign concurrent creation race by re-checking with Lstat.
+			if !os.IsExist(mkErr) {
+				return "", oath.NewGateError(oath.StatusInconclusive, oath.ReasonInfraFault, fmt.Sprintf("mkdir local cache %q: %v", cur, mkErr), false, mkErr)
+			}
+		}
+		postInfo, postErr := os.Lstat(cur)
+		if postErr != nil {
+			return "", oath.NewGateError(oath.StatusInconclusive, oath.ReasonInfraFault, fmt.Sprintf("verify created local cache %q: %v", cur, postErr), false, postErr)
+		}
+		if postInfo.Mode()&os.ModeSymlink != 0 || !postInfo.IsDir() || postInfo.Mode().Perm()&0o022 != 0 {
+			return "", oath.NewGateError(oath.StatusPolicyViolation, oath.ReasonCacheIsolationViolation, fmt.Sprintf("local cache directory %q failed post-create safety check (mode %v)", cur, postInfo.Mode()), false, nil)
+		}
 	}
-	if err := runner.ValidateCacheConfig(oath.Tier1, "local-advisory", cacheDir, false, false); err != nil {
-		return ""
+
+	realCache, err := filepath.EvalSymlinks(cur)
+	if err != nil {
+		return "", oath.NewGateError(oath.StatusPolicyViolation, oath.ReasonEscapingSymlinkOrCollision, fmt.Sprintf("verify resolved local cache path: %v", err), false, err)
 	}
-	return cacheDir
+	rel, err := filepath.Rel(realRoot, realCache)
+	if err != nil || rel == ".." || strings.HasPrefix(rel, ".."+string(os.PathSeparator)) {
+		return "", oath.NewGateError(oath.StatusPolicyViolation, oath.ReasonEscapingSymlinkOrCollision, fmt.Sprintf("local cache path %q escapes repository root %q", realCache, realRoot), false, nil)
+	}
+	if err := runner.ValidateCacheConfig(oath.Tier1, "local-advisory", realCache, false, false); err != nil {
+		return "", err
+	}
+	return realCache, nil
 }
 
 func emitCheckError(jsonOut, quiet bool, stdout, stderr io.Writer, status oath.GateStatus, reason, baseOID, candOID string, findings []oath.DiagnosticFinding, msg string) int {

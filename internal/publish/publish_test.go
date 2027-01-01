@@ -18,6 +18,7 @@ type mockGit struct {
 	head        map[string]string
 	parents     map[string][]string
 	ancestors   map[string]map[string]bool
+	ancErr      error
 	probe       *oath.CapabilityProbe
 	probeErr    error
 	updateErr   error
@@ -94,6 +95,9 @@ func (m *mockGit) ConditionalUpdateRef(_ context.Context, refName, newOID, expec
 func (m *mockGit) IsAncestor(_ context.Context, anc, desc string) (bool, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	if m.ancErr != nil {
+		return false, m.ancErr
+	}
 	if anc == desc {
 		return true, nil
 	}
@@ -508,4 +512,77 @@ func TestTwoPhaseWaiverLifecycleAndProcessRestart(t *testing.T) {
 	if _, _, err := storePost.ReserveBindingAndWaivers(key3, rec3, dig3, rec3.WaiverRefs); err == nil {
 		t.Fatal("replayed waiver must remain permanently blocked after restart")
 	}
+
+	// Neon Audit P0-3 Regression: Idempotent retry on EXISTING bound (key, receiptDigest) MUST FAIL CLOSED
+	// when its one-use waiver is already in consumed_waivers (never double-spend!).
+	storePathP03 := filepath.Join(t.TempDir(), "bindings-p03.json")
+	storeP03, err := NewBindingStore(storePathP03)
+	if err != nil {
+		t.Fatalf("NewBindingStore P0-3: %v", err)
+	}
+	if _, created, err := storeP03.ReserveBindingAndWaivers(key1, rec1, dig1, rec1.WaiverRefs); err != nil || !created {
+		t.Fatalf("initial reserve P0-3 failed: created=%v err=%v", created, err)
+	}
+	if err := storeP03.ReleaseWaiverReservations(key1, dig1, rec1.WaiverRefs); err != nil {
+		t.Fatalf("release P0-3: %v", err)
+	}
+	if err := storeP03.MarkWaiverConsumed("w-2phase"); err != nil {
+		t.Fatalf("MarkWaiverConsumed P0-3: %v", err)
+	}
+	if _, _, err := storeP03.ReserveBindingAndWaivers(key1, rec1, dig1, rec1.WaiverRefs); err == nil {
+		t.Fatal("P0-3 REGRESSION: retrying ReserveBindingAndWaivers on already-consumed waiver MUST fail closed!")
+	}
+
+	// Neon Audit P1-3 Regression: Ambiguous IsAncestor error on failed ConditionalUpdateRef MUST NOT
+	// release the in-flight waiver reservation!
+	gitAmb := newMockGit(ref, "commitB")
+	gitAmb.parents["commitC1"] = []string{"commitB"}
+	gitAmb.updateErr = errors.New("lost response after write")
+	gitAmb.ancErr = errors.New("transient git rev-list error")
+	storeAmb, err := NewBindingStore(filepath.Join(t.TempDir(), "bindings-amb.json"))
+	if err != nil {
+		t.Fatalf("NewBindingStore amb: %v", err)
+	}
+	// Simulate ref moving ahead to commitC2 before RevParse check while IsAncestor fails.
+	gitAmb.head[ref] = "commitB"
+	recAmb := makeEligibleReceipt(ref, "commitB", "commitC1", "view-b", 1, &future)
+	recAmb.WaiverRefs = []string{"w-amb"}
+	digAmb := mustCanonicalDigest(t, recAmb)
+	gitAmb2 := &ambiguousHeadMockGit{mockGit: gitAmb, postHead: "commitC2"}
+	pubAmb2 := NewPublisher(gitAmb2, storeAmb, 1)
+	if _, err := pubAmb2.PublishTransition(ctx, ref, recAmb, digAmb, viewB, 1, now); err == nil {
+		t.Fatal("expected PublishTransition to fail on ambiguous IsAncestor")
+	}
+	if _, stillReserved := storeAmb.IsWaiverReserved("w-amb"); !stillReserved {
+		t.Fatal("P1-3 REGRESSION: ambiguous IsAncestor error prematurely released waiver reservation!")
+	}
+
+	// Neon Audit P2-3 Regression: Multi-process read methods observe cross-handle updates immediately.
+	sharedPath := filepath.Join(t.TempDir(), "bindings-shared.json")
+	hA, err := NewBindingStore(sharedPath)
+	if err != nil {
+		t.Fatalf("hA: %v", err)
+	}
+	hB, err := NewBindingStore(sharedPath)
+	if err != nil {
+		t.Fatalf("hB: %v", err)
+	}
+	if err := hA.MarkWaiverConsumed("w-cross-proc"); err != nil {
+		t.Fatalf("hA MarkWaiverConsumed: %v", err)
+	}
+	if !hB.IsWaiverConsumed("w-cross-proc") {
+		t.Fatal("P2-3 REGRESSION: second BindingStore handle failed to observe cross-process MarkWaiverConsumed")
+	}
+}
+
+type ambiguousHeadMockGit struct {
+	*mockGit
+	postHead string
+}
+
+func (a *ambiguousHeadMockGit) ConditionalUpdateRef(_ context.Context, refName, _, _ string) error {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	a.head[refName] = a.postHead
+	return errors.New("simulated lost network ack")
 }

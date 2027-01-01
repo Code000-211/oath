@@ -1783,7 +1783,7 @@ func TestExternalReviewRemediationsCLI(t *testing.T) {
 			}
 		}
 
-		// 3d. Without drift -> publish via GitHub GraphQL updateRefs succeeds and lands exact C!
+		// 3d. Without drift (AND with a real GitHub APPROVED review by maintainer!) -> gate B2 + publish --github-update-refs succeeds (P1-1)!
 		reviewDrifted.Store(false)
 		{
 			var out, errBuf bytes.Buffer
@@ -1803,6 +1803,213 @@ func TestExternalReviewRemediationsCLI(t *testing.T) {
 			mustDecodeSingleJSON(t, out.Bytes(), &sum)
 			if !sum.Landed || sum.Status != oath.StatusLanded || gqlCalled.Load() != 1 {
 				t.Fatalf("expected landed via GraphQL updateRefs: sum=%+v gql=%d", sum, gqlCalled.Load())
+			}
+		}
+
+		// 4. Neon Audit Regressions (P0-4, P0-5, P1-1, P1-5, P1-6, P1-8, P2-2, P2-4):
+		// P0-4: --inventory pointing inside repoDir OR overriding base-B .oath/inventory.json MUST return exit 5!
+		extWeakInv := filepath.Join(extDir, "weak_inv.json")
+		writeFile(t, extWeakInv, []byte(`{"schema_version":"oath.inventory/v1","profile":"go-core","cases":[]}`))
+		for _, invArg := range []string{filepath.Join(repoDir, ".oath", "inventory.json"), extWeakInv} {
+			var out, errBuf bytes.Buffer
+			code := run([]string{
+				"attest", "--json", "--repo", repoDir, "--base", baseOID, "--candidate", candOID,
+				"--key", verKeyPath, "--inventory", invArg, "--", "./...",
+			}, nil, &out, &errBuf)
+			if code != int(oath.ExitPolicyViolation) {
+				t.Fatalf("P0-4 attest --inventory %q expected exit 5, got %d out=%s", invArg, code, out.String())
+			}
+			out.Reset()
+			errBuf.Reset()
+			code = run([]string{
+				"gate", "--mode", "B2", "--json", "--repo", repoDir, "--base", baseOID, "--candidate", candOID,
+				"--outcomes-dir", outcomesDir, "--inventory", invArg,
+				"--github-owner", "acme", "--github-repo", "demo", "--github-pr", "42", "--github-api-url", ghSrv.URL,
+			}, nil, &out, &errBuf)
+			if code != int(oath.ExitPolicyViolation) {
+				t.Fatalf("P0-4 gate B2 --inventory %q expected exit 5, got %d out=%s", invArg, code, out.String())
+			}
+		}
+
+		// P1-8: Contradictory enrollment flags (--baseline-ran-on-b + --new-area + --has-predecessor) MUST return exit 5!
+		{
+			var out, errBuf bytes.Buffer
+			code := run([]string{
+				"gate", "--mode", "B2", "--json", "--repo", repoDir, "--base", baseOID, "--candidate", candOID,
+				"--outcomes-dir", outcomesDir,
+				"--github-owner", "acme", "--github-repo", "demo", "--github-pr", "42", "--github-api-url", ghSrv.URL,
+				"--baseline-ran-on-b", "--new-area", "--has-predecessor",
+			}, nil, &out, &errBuf)
+			if code != int(oath.ExitPolicyViolation) {
+				t.Fatalf("P1-8 contradictory enrollment flags expected exit 5, got %d out=%s", code, out.String())
+			}
+		}
+
+		// P1-1: Real GitHub APPROVED review by authorized maintainer passes gate --mode B2 --github-pr cleanly!
+		approvedSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			switch {
+			case r.Method == http.MethodGet && strings.HasSuffix(r.URL.Path, "/repos/acme/demo/pulls/42"):
+				_, _ = fmt.Fprintf(w, `{"number":42,"state":"open","merged":false,"user":{"login":"dev"},"head":{"sha":%q,"ref":"feat-c"},"base":{"sha":%q,"ref":"main"},"updated_at":"2027-01-01T12:00:00Z"}`, candOID, baseOID)
+			case r.Method == http.MethodGet && strings.HasSuffix(r.URL.Path, "/repos/acme/demo/pulls/42/reviews"):
+				_, _ = fmt.Fprintf(w, `[{"id":77,"state":"APPROVED","body":"LGTM","commit_id":%q,"submitted_at":"2027-01-01T12:01:00Z","user":{"login":"publisher@acme.dev"}}]`, candOID)
+			default:
+				w.WriteHeader(http.StatusNotFound)
+			}
+		}))
+		defer approvedSrv.Close()
+		{
+			var out, errBuf bytes.Buffer
+			code := run([]string{
+				"gate", "--mode", "B2", "--json", "--repo", repoDir, "--base", baseOID, "--candidate", candOID,
+				"--outcomes-dir", outcomesDir,
+				"--github-owner", "acme", "--github-repo", "demo", "--github-pr", "42", "--github-api-url", approvedSrv.URL,
+			}, nil, &out, &errBuf)
+			if code != int(oath.ExitSuccess) {
+				t.Fatalf("P1-1 GitHub APPROVED routine PR expected exit 0, got %d out=%s err=%s", code, out.String(), errBuf.String())
+			}
+		}
+
+		// P1-6: Symlinked --scheduler-state .lock file rejected fail-closed AND reordered --expected-package stays blocked!
+		{
+			symSched := filepath.Join(extDir, "sym-sched.json")
+			victim := filepath.Join(extDir, "victim-lock-target")
+			if err := os.Symlink(victim, symSched+".lock"); err != nil {
+				t.Fatal(err)
+			}
+			var out, errBuf bytes.Buffer
+			code := run([]string{
+				"attest", "--json", "--repo", repoDir, "--base", baseOID, "--candidate", candOID,
+				"--key", verKeyPath, "--scheduler-state", symSched, "--", "./...",
+			}, nil, &out, &errBuf)
+			if code != int(oath.ExitPolicyViolation) {
+				t.Fatalf("P1-6 symlinked scheduler lock expected exit 5, got %d out=%s", code, out.String())
+			}
+			if _, statErr := os.Stat(victim); !os.IsNotExist(statErr) {
+				t.Fatalf("P1-6 REGRESSION: symlinked scheduler lock created victim file %s!", victim)
+			}
+		}
+		{
+			// Reordered --expected-package flags MUST still hit R44 persistent failure!
+			var out, errBuf bytes.Buffer
+			code := run([]string{
+				"attest", "--json", "--repo", repoDir, "--base", baseOID, "--candidate", failOID,
+				"--key", verKeyPath, "--key-id", verKeyID,
+				"--expected-package", "example.com/rem",
+				"--scheduler-state", failSchedPath, "--out", filepath.Join(extDir, "fail3.json"), "--", "./...",
+			}, nil, &out, &errBuf)
+			if code != int(oath.ExitFailed) {
+				t.Fatalf("P1-6 R44 canonical order check expected exit 1, got %d out=%s", code, out.String())
+			}
+		}
+
+		// P2-2: publish combining --assignments and --github-pr MUST return exit 5!
+		{
+			var out, errBuf bytes.Buffer
+			code := run([]string{
+				"publish", "--json", "--repo", repoDir, "--receipt", receiptPath, "--binding-store", bindStorePath,
+				"--assignments", assignOutPath, "--github-owner", "acme", "--github-repo", "demo", "--github-pr", "42",
+			}, nil, &out, &errBuf)
+			if code != int(oath.ExitPolicyViolation) {
+				t.Fatalf("P2-2 publish combining --assignments and --github-pr expected exit 5, got %d out=%s", code, out.String())
+			}
+		}
+
+		// P2-4: probe --require-qualified combining GitHub + Forgejo MUST preserve exit 5!
+		{
+			var out, errBuf bytes.Buffer
+			code := run([]string{
+				"probe", "--json", "--repo", repoDir, "--github-owner", "a", "--github-repo", "b",
+				"--forgejo-url", "http://127.0.0.1:1", "--require-qualified",
+			}, nil, &out, &errBuf)
+			if code != int(oath.ExitPolicyViolation) {
+				t.Fatalf("P2-4 dual-provider probe --require-qualified expected exit 5, got %d out=%s", code, out.String())
+			}
+		}
+	})
+
+	t.Run("P0_5_And_P1_5_CheckCacheSymlinkWorldWritableAndSpecClassifyHardening", func(t *testing.T) {
+		repoDir := t.TempDir()
+		victimDir := t.TempDir()
+		if err := os.Chmod(victimDir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		runGitCmd(t, repoDir, "init", "-b", "main")
+		writeFile(t, filepath.Join(repoDir, "go.mod"), []byte("module example.com/cachesec\n\ngo 1.21\n"))
+		writeFile(t, filepath.Join(repoDir, "a_test.go"), []byte("package cachesec\nimport \"testing\"\nfunc TestOK(t *testing.T) {}\n"))
+		runGitCmd(t, repoDir, "add", ".")
+		runGitCmd(t, repoDir, "commit", "-m", "init")
+
+		// 1. P0-5a: .oath-local symlink escaping repo rejected fail-closed with exit 5!
+		oathLocal := filepath.Join(repoDir, ".oath-local")
+		if err := os.Symlink(victimDir, oathLocal); err != nil {
+			t.Fatal(err)
+		}
+		{
+			var out, errBuf bytes.Buffer
+			code := run([]string{"check", "--json", "--repo", repoDir, "--", "."}, nil, &out, &errBuf)
+			if code != int(oath.ExitPolicyViolation) {
+				t.Fatalf("P0-5a .oath-local symlink expected exit 5, got %d out=%s", code, out.String())
+			}
+			if _, err := os.Stat(filepath.Join(victimDir, "cache")); !os.IsNotExist(err) {
+				t.Fatalf("P0-5a REGRESSION: created cache directory outside repo via symlink!")
+			}
+		}
+		_ = os.Remove(oathLocal)
+
+		// 2. P0-5b: leaf gocache symlink MUST NOT chmod victimDir (stays 0755) and returns exit 5!
+		parentDir := filepath.Join(repoDir, ".oath-local", "cache", "tier1", "local-advisory")
+		if err := os.MkdirAll(parentDir, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		leafLink := filepath.Join(parentDir, "gocache")
+		if err := os.Symlink(victimDir, leafLink); err != nil {
+			t.Fatal(err)
+		}
+		{
+			var out, errBuf bytes.Buffer
+			code := run([]string{"check", "--json", "--repo", repoDir, "--", "."}, nil, &out, &errBuf)
+			if code != int(oath.ExitPolicyViolation) {
+				t.Fatalf("P0-5b leaf gocache symlink expected exit 5, got %d out=%s", code, out.String())
+			}
+			st, err := os.Stat(victimDir)
+			if err != nil || st.Mode().Perm() != 0o755 {
+				t.Fatalf("P0-5b REGRESSION: leaf symlink mutated victimDir permissions to %04o!", st.Mode().Perm())
+			}
+		}
+		_ = os.Remove(leafLink)
+
+		// 3. P0-5c: pre-existing 0777 gocache MUST fail closed with exit 5 (never silently chmodded to 0700)!
+		if err := os.Mkdir(leafLink, 0o777); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Chmod(leafLink, 0o777); err != nil {
+			t.Fatal(err)
+		}
+		{
+			var out, errBuf bytes.Buffer
+			code := run([]string{"check", "--json", "--repo", repoDir, "--", "."}, nil, &out, &errBuf)
+			if code != int(oath.ExitPolicyViolation) {
+				t.Fatalf("P0-5c world-writable 0777 gocache expected exit 5, got %d out=%s", code, out.String())
+			}
+		}
+		_ = os.RemoveAll(oathLocal)
+
+		// 4. P1-5a: --classify-only combined with --spec - MUST fail closed with exit 5 (never run tests)!
+		{
+			var out, errBuf bytes.Buffer
+			code := run([]string{"check", "--classify-only", "--spec", "-", "--json", "--repo", repoDir}, strings.NewReader(`{"packages":["./..."]}`), &out, &errBuf)
+			if code != int(oath.ExitPolicyViolation) {
+				t.Fatalf("P1-5a --classify-only --spec - expected exit 5, got %d out=%s", code, out.String())
+			}
+		}
+
+		// 5. P1-5b: --spec - stdin smuggling stdlib package "errors" MUST fail closed with exit 5!
+		{
+			var out, errBuf bytes.Buffer
+			code := run([]string{"check", "--spec", "-", "--json", "--repo", repoDir}, strings.NewReader(`{"project_id":"p","packages":["errors"]}`), &out, &errBuf)
+			if code != int(oath.ExitPolicyViolation) {
+				t.Fatalf("P1-5b --spec - stdlib package 'errors' expected exit 5, got %d out=%s", code, out.String())
 			}
 		}
 	})

@@ -316,3 +316,50 @@ func TestValidateWaiver(t *testing.T) {
 		assertReasonCode(t, svc.ValidateWaiver(&fw, pol, base, cand, tree, diff, now), oath.ReasonHardFloorViolation)
 	}
 }
+
+func TestValidateVerifierOutcome_P2_1_UnknownSolverCannotPass(t *testing.T) {
+	out := oath.VerifierOutcome{
+		SchemaVersion:            oath.SchemaVersionVerifierOutcome,
+		ProjectID:                "proj/oath",
+		SubjectKind:              oath.SubjectKindDesign,
+		ManifestDigest:           strings.Repeat("a", 64),
+		Purpose:                  "premise_sat",
+		Group:                    "formal",
+		ObligationRevision:       "rev-1",
+		DependencyManifestDigest: strings.Repeat("b", 64),
+		PolicyDigest:             strings.Repeat("c", 64),
+		SpecIdentity:             "spec-v1",
+		TrustEpoch:               1,
+		Salt:                     "salt-1",
+		ObservableInputsDigest:   strings.Repeat("d", 64),
+		RunID:                    "run-1",
+		ShardID:                  "0",
+		VerifierID:               "formal-verifier",
+		VerifierBinaryDigest:     strings.Repeat("e", 64),
+		CheckerID:                "z3",
+		CheckerDigest:            strings.Repeat("f", 64),
+		InvocationDigest:         strings.Repeat("1", 64),
+		EnvironmentDigest:        strings.Repeat("2", 64),
+		Platform:                 "linux/amd64",
+		Profile:                  "formal-design",
+		ActualIsolationTier:      oath.Tier2,
+		TrustDomain:              "verifier",
+		EvidenceKind:             "premise_sat",
+		OracleIndependence:       "protected_blackbox",
+		IndependentObserver:      true,
+		Complete:                 true,
+		Bounds:                   1,
+		ReplayStatus:             "replayed",
+		DomainVerdict:            oath.VerdictPass,
+		ExecutionError:           oath.NullExecutionError(),
+		Design: &oath.DesignOutcomePayload{
+			StatementID:           "stmt-1",
+			TargetDigest:          strings.Repeat("3", 64),
+			DomainDigest:          strings.Repeat("4", 64),
+			QualificationDigest:   strings.Repeat("5", 64),
+			ObservedSolverVerdict: "unknown",
+		},
+	}
+	_, err := ValidateVerifierOutcome(mustMarshal(t, out), "salt-1", "")
+	assertReasonCode(t, err, oath.ReasonInvalidSignatureOrSchema)
+}

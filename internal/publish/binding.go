@@ -44,12 +44,20 @@ type WaiverReservation struct {
 	ReservedAt    time.Time `json:"reserved_at"`
 }
 
+// ConsumedWaiverRecord records which bound transition durably consumed a one-use waiver.
+type ConsumedWaiverRecord struct {
+	BindingKey    string    `json:"binding_key,omitempty"`
+	ReceiptDigest string    `json:"receipt_digest,omitempty"`
+	ConsumedAt    time.Time `json:"consumed_at,omitempty"`
+}
+
 type persistedBindingStore struct {
-	SchemaVersion   string                           `json:"schema_version"`
-	Bindings        map[string]BindingRecord         `json:"bindings"`
-	Evaluations     map[string][]oath.GateEvaluation `json:"evaluations"`
-	ReservedWaivers map[string]WaiverReservation     `json:"reserved_waivers,omitempty"`
-	ConsumedWaivers map[string]bool                  `json:"consumed_waivers,omitempty"`
+	SchemaVersion      string                           `json:"schema_version"`
+	Bindings           map[string]BindingRecord         `json:"bindings"`
+	Evaluations        map[string][]oath.GateEvaluation `json:"evaluations"`
+	ReservedWaivers    map[string]WaiverReservation     `json:"reserved_waivers,omitempty"`
+	ConsumedWaivers    map[string]bool                  `json:"consumed_waivers,omitempty"`
+	ConsumedWaiverMeta map[string]ConsumedWaiverRecord  `json:"consumed_waiver_meta,omitempty"`
 }
 
 // BindingStore is a thread-safe, cross-process-locked, optionally durable JSON
@@ -60,21 +68,23 @@ type BindingStore struct {
 	path    string
 	writeMu sync.Mutex
 
-	mu              sync.RWMutex
-	bindings        map[string]BindingRecord
-	evaluations     map[string][]oath.GateEvaluation
-	reservedWaivers map[string]WaiverReservation
-	consumedWaivers map[string]bool
+	mu                 sync.RWMutex
+	bindings           map[string]BindingRecord
+	evaluations        map[string][]oath.GateEvaluation
+	reservedWaivers    map[string]WaiverReservation
+	consumedWaivers    map[string]bool
+	consumedWaiverMeta map[string]ConsumedWaiverRecord
 }
 
 // NewBindingStore opens or initializes a BindingStore. An empty path runs in memory.
 func NewBindingStore(path string) (*BindingStore, error) {
 	s := &BindingStore{
-		path:            path,
-		bindings:        make(map[string]BindingRecord),
-		evaluations:     make(map[string][]oath.GateEvaluation),
-		reservedWaivers: make(map[string]WaiverReservation),
-		consumedWaivers: make(map[string]bool),
+		path:               path,
+		bindings:           make(map[string]BindingRecord),
+		evaluations:        make(map[string][]oath.GateEvaluation),
+		reservedWaivers:    make(map[string]WaiverReservation),
+		consumedWaivers:    make(map[string]bool),
+		consumedWaiverMeta: make(map[string]ConsumedWaiverRecord),
 	}
 	if path == "" {
 		return s, nil
@@ -131,13 +141,38 @@ func (s *BindingStore) reloadLocked() error {
 			delete(reserved, wid)
 		}
 	}
+	consumedMeta := make(map[string]ConsumedWaiverRecord, len(ps.ConsumedWaiverMeta))
+	for wid, meta := range ps.ConsumedWaiverMeta {
+		if wid != "" {
+			consumedMeta[wid] = meta
+			consumed[wid] = true
+			delete(reserved, wid)
+		}
+	}
 	s.mu.Lock()
 	s.bindings = bindings
 	s.evaluations = evals
 	s.reservedWaivers = reserved
 	s.consumedWaivers = consumed
+	s.consumedWaiverMeta = consumedMeta
 	s.mu.Unlock()
 	return nil
+}
+
+// refreshForRead reloads durable state under a shared cross-process lock when
+// backed by a file so multi-process readers never observe stale in-memory state.
+func (s *BindingStore) refreshForRead() {
+	if s.path == "" {
+		return
+	}
+	s.writeMu.Lock()
+	defer s.writeMu.Unlock()
+	unlock, err := lockFileShared(s.path + ".lock")
+	if err != nil {
+		return
+	}
+	defer unlock()
+	_ = s.reloadLocked()
 }
 
 // validateEligibleReceipt verifies AdmissionReceipt schema/completeness AND
@@ -251,10 +286,11 @@ func (s *BindingStore) BindEligible(key oath.ReceiptBindingKey, recInput *oath.A
 	nextEvals := cloneEvaluationsMap(s.evaluations)
 	nextReserved := cloneReservationMap(s.reservedWaivers)
 	nextConsumed := cloneBoolMap(s.consumedWaivers)
+	nextMeta := cloneConsumedMetaMap(s.consumedWaiverMeta)
 	s.mu.RUnlock()
 
 	if s.path != "" {
-		if err := persistBindingStore(s.path, nextBindings, nextEvals, nextReserved, nextConsumed); err != nil {
+		if err := persistBindingStore(s.path, nextBindings, nextEvals, nextReserved, nextConsumed, nextMeta); err != nil {
 			return nil, false, oath.NewGateError(oath.StatusInconclusive, oath.ReasonInfraFault, "persist binding store", true, err)
 		}
 	}
@@ -329,13 +365,21 @@ func (s *BindingStore) ReserveBindingAndWaivers(key oath.ReceiptBindingKey, recI
 				nil,
 			)
 		}
-		// Idempotent retry for the exact same (key, receiptDigest): ensure no waiver was
-		// taken by another transition, and re-reserve any unconsumed waiver if released.
+		// Idempotent retry for the exact same (key, receiptDigest):
+		// NEVER allow re-reserving or re-publishing an already-consumed one-use waiver (P0-3)!
+		// If the transition already landed and consumed its waiver, recovery goes through ReconcileAfterCrash.
 		needPersist := false
 		nextReserved := cloneReservationMap(s.reservedWaivers)
 		for _, wid := range cleanedWaivers {
 			if s.consumedWaivers[wid] {
-				continue
+				s.mu.RUnlock()
+				return nil, false, oath.NewGateError(
+					oath.StatusPolicyViolation,
+					oath.ReasonWaiverAlreadyConsumed,
+					fmt.Sprintf("one-use waiver %q has already been consumed", wid),
+					false,
+					nil,
+				)
 			}
 			if resv, reserved := s.reservedWaivers[wid]; reserved {
 				if resv.BindingKey != kStr || resv.ReceiptDigest != receiptDigest {
@@ -360,12 +404,13 @@ func (s *BindingStore) ReserveBindingAndWaivers(key oath.ReceiptBindingKey, recI
 		nextBindings := cloneBindingsMap(s.bindings)
 		nextEvals := cloneEvaluationsMap(s.evaluations)
 		nextConsumed := cloneBoolMap(s.consumedWaivers)
+		nextMeta := cloneConsumedMetaMap(s.consumedWaiverMeta)
 		out := cloneBinding(existing)
 		s.mu.RUnlock()
 
 		if needPersist {
 			if s.path != "" {
-				if err := persistBindingStore(s.path, nextBindings, nextEvals, nextReserved, nextConsumed); err != nil {
+				if err := persistBindingStore(s.path, nextBindings, nextEvals, nextReserved, nextConsumed, nextMeta); err != nil {
 					return nil, false, oath.NewGateError(oath.StatusInconclusive, oath.ReasonInfraFault, "persist binding store reservation", true, err)
 				}
 			}
@@ -418,10 +463,11 @@ func (s *BindingStore) ReserveBindingAndWaivers(key oath.ReceiptBindingKey, recI
 		}
 	}
 	nextConsumed := cloneBoolMap(s.consumedWaivers)
+	nextMeta := cloneConsumedMetaMap(s.consumedWaiverMeta)
 	s.mu.RUnlock()
 
 	if s.path != "" {
-		if err := persistBindingStore(s.path, nextBindings, nextEvals, nextReserved, nextConsumed); err != nil {
+		if err := persistBindingStore(s.path, nextBindings, nextEvals, nextReserved, nextConsumed, nextMeta); err != nil {
 			return nil, false, oath.NewGateError(oath.StatusInconclusive, oath.ReasonInfraFault, "persist binding store", true, err)
 		}
 	}
@@ -438,7 +484,7 @@ func (s *BindingStore) ReserveBindingAndWaivers(key oath.ReceiptBindingKey, recI
 // CommitWaiversConsumed implements Phase 2a of the unified 2-phase one-use waiver
 // lifecycle (R47, R50): strictly after confirmed transition publication (or crash
 // reconciliation confirming C landed), atomically moves waiverIDs from reserved
-// to durably consumed under cross-process Flock.
+// to durably consumed under cross-process Flock with transition attribution.
 func (s *BindingStore) CommitWaiversConsumed(key oath.ReceiptBindingKey, receiptDigest string, waiverIDs []string) error {
 	cleanedWaivers, err := normalizeWaiverIDs(waiverIDs)
 	if err != nil {
@@ -463,21 +509,43 @@ func (s *BindingStore) CommitWaiversConsumed(key oath.ReceiptBindingKey, receipt
 		}
 	}
 
+	now := time.Now().UTC()
 	s.mu.RLock()
 	nextBindings := cloneBindingsMap(s.bindings)
 	nextEvals := cloneEvaluationsMap(s.evaluations)
 	nextReserved := cloneReservationMap(s.reservedWaivers)
 	nextConsumed := cloneBoolMap(s.consumedWaivers)
+	nextMeta := cloneConsumedMetaMap(s.consumedWaiverMeta)
 	changed := false
 	for _, wid := range cleanedWaivers {
 		if resv, ok := nextReserved[wid]; ok {
-			if resv.BindingKey == kStr && resv.ReceiptDigest == receiptDigest {
-				delete(nextReserved, wid)
-				changed = true
+			if resv.BindingKey != kStr || resv.ReceiptDigest != receiptDigest {
+				s.mu.RUnlock()
+				return oath.NewGateError(
+					oath.StatusPolicyViolation,
+					oath.ReasonWaiverAlreadyConsumed,
+					fmt.Sprintf("cannot commit waiver %q reserved by a different transition", wid),
+					false,
+					nil,
+				)
 			}
+			delete(nextReserved, wid)
+			changed = true
 		}
 		if !nextConsumed[wid] {
 			nextConsumed[wid] = true
+			nextMeta[wid] = ConsumedWaiverRecord{
+				BindingKey:    kStr,
+				ReceiptDigest: receiptDigest,
+				ConsumedAt:    now,
+			}
+			changed = true
+		} else if _, hasMeta := nextMeta[wid]; !hasMeta {
+			nextMeta[wid] = ConsumedWaiverRecord{
+				BindingKey:    kStr,
+				ReceiptDigest: receiptDigest,
+				ConsumedAt:    now,
+			}
 			changed = true
 		}
 	}
@@ -487,7 +555,7 @@ func (s *BindingStore) CommitWaiversConsumed(key oath.ReceiptBindingKey, receipt
 		return nil
 	}
 	if s.path != "" {
-		if err := persistBindingStore(s.path, nextBindings, nextEvals, nextReserved, nextConsumed); err != nil {
+		if err := persistBindingStore(s.path, nextBindings, nextEvals, nextReserved, nextConsumed, nextMeta); err != nil {
 			return oath.NewGateError(oath.StatusInconclusive, oath.ReasonInfraFault, "persist committed waivers", true, err)
 		}
 	}
@@ -495,6 +563,7 @@ func (s *BindingStore) CommitWaiversConsumed(key oath.ReceiptBindingKey, receipt
 	s.mu.Lock()
 	s.reservedWaivers = nextReserved
 	s.consumedWaivers = nextConsumed
+	s.consumedWaiverMeta = nextMeta
 	s.mu.Unlock()
 	return nil
 }
@@ -532,6 +601,7 @@ func (s *BindingStore) ReleaseWaiverReservations(key oath.ReceiptBindingKey, rec
 	nextEvals := cloneEvaluationsMap(s.evaluations)
 	nextReserved := cloneReservationMap(s.reservedWaivers)
 	nextConsumed := cloneBoolMap(s.consumedWaivers)
+	nextMeta := cloneConsumedMetaMap(s.consumedWaiverMeta)
 	changed := false
 	for _, wid := range cleanedWaivers {
 		if nextConsumed[wid] {
@@ -548,7 +618,7 @@ func (s *BindingStore) ReleaseWaiverReservations(key oath.ReceiptBindingKey, rec
 		return nil
 	}
 	if s.path != "" {
-		if err := persistBindingStore(s.path, nextBindings, nextEvals, nextReserved, nextConsumed); err != nil {
+		if err := persistBindingStore(s.path, nextBindings, nextEvals, nextReserved, nextConsumed, nextMeta); err != nil {
 			return oath.NewGateError(oath.StatusInconclusive, oath.ReasonInfraFault, "persist released waiver reservations", true, err)
 		}
 	}
@@ -592,6 +662,7 @@ func normalizeWaiverIDs(waiverIDs []string) ([]string, error) {
 
 // LookupBinding returns the write-once eligible binding for key, if present.
 func (s *BindingStore) LookupBinding(key oath.ReceiptBindingKey) (*BindingRecord, bool) {
+	s.refreshForRead()
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 	rec, ok := s.bindings[BindingKeyString(key)]
@@ -642,10 +713,11 @@ func (s *BindingStore) RecordEvaluation(eval *oath.GateEvaluation) error {
 	nextEvals[kStr] = append(nextEvals[kStr], cloneEvaluation(*eval))
 	nextReserved := cloneReservationMap(s.reservedWaivers)
 	nextConsumed := cloneBoolMap(s.consumedWaivers)
+	nextMeta := cloneConsumedMetaMap(s.consumedWaiverMeta)
 	s.mu.RUnlock()
 
 	if s.path != "" {
-		if err := persistBindingStore(s.path, nextBindings, nextEvals, nextReserved, nextConsumed); err != nil {
+		if err := persistBindingStore(s.path, nextBindings, nextEvals, nextReserved, nextConsumed, nextMeta); err != nil {
 			return oath.NewGateError(oath.StatusInconclusive, oath.ReasonInfraFault, "persist evaluation history", true, err)
 		}
 	}
@@ -691,10 +763,12 @@ func (s *BindingStore) MarkWaiverConsumed(waiverID string) error {
 	delete(nextReserved, wid)
 	nextConsumed := cloneBoolMap(s.consumedWaivers)
 	nextConsumed[wid] = true
+	nextMeta := cloneConsumedMetaMap(s.consumedWaiverMeta)
+	nextMeta[wid] = ConsumedWaiverRecord{ConsumedAt: time.Now().UTC()}
 	s.mu.RUnlock()
 
 	if s.path != "" {
-		if err := persistBindingStore(s.path, nextBindings, nextEvals, nextReserved, nextConsumed); err != nil {
+		if err := persistBindingStore(s.path, nextBindings, nextEvals, nextReserved, nextConsumed, nextMeta); err != nil {
 			return oath.NewGateError(oath.StatusInconclusive, oath.ReasonInfraFault, "persist consumed waivers", true, err)
 		}
 	}
@@ -702,12 +776,14 @@ func (s *BindingStore) MarkWaiverConsumed(waiverID string) error {
 	s.mu.Lock()
 	s.reservedWaivers = nextReserved
 	s.consumedWaivers = nextConsumed
+	s.consumedWaiverMeta = nextMeta
 	s.mu.Unlock()
 	return nil
 }
 
 // IsWaiverConsumed reports whether waiverID has been durably consumed.
 func (s *BindingStore) IsWaiverConsumed(waiverID string) bool {
+	s.refreshForRead()
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 	return s.consumedWaivers[strings.TrimSpace(waiverID)]
@@ -716,6 +792,7 @@ func (s *BindingStore) IsWaiverConsumed(waiverID string) bool {
 // IsWaiverReserved reports whether waiverID is currently exclusively reserved
 // by an in-flight bound transition awaiting publication confirmation.
 func (s *BindingStore) IsWaiverReserved(waiverID string) (WaiverReservation, bool) {
+	s.refreshForRead()
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 	resv, ok := s.reservedWaivers[strings.TrimSpace(waiverID)]
@@ -724,6 +801,7 @@ func (s *BindingStore) IsWaiverReserved(waiverID string) (WaiverReservation, boo
 
 // ConsumedWaivers returns a cloned map of all durably consumed waiver IDs.
 func (s *BindingStore) ConsumedWaivers() map[string]bool {
+	s.refreshForRead()
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 	return cloneBoolMap(s.consumedWaivers)
@@ -731,6 +809,7 @@ func (s *BindingStore) ConsumedWaivers() map[string]bool {
 
 // EvaluationsFor returns a cloned history of intermediate evaluations for key.
 func (s *BindingStore) EvaluationsFor(key oath.ReceiptBindingKey) []oath.GateEvaluation {
+	s.refreshForRead()
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 	evs := s.evaluations[BindingKeyString(key)]
@@ -812,7 +891,15 @@ func cloneBoolMap(m map[string]bool) map[string]bool {
 	return out
 }
 
-func persistBindingStore(path string, bindings map[string]BindingRecord, evaluations map[string][]oath.GateEvaluation, reservedWaivers map[string]WaiverReservation, consumedWaivers map[string]bool) error {
+func cloneConsumedMetaMap(m map[string]ConsumedWaiverRecord) map[string]ConsumedWaiverRecord {
+	out := make(map[string]ConsumedWaiverRecord, len(m)+1)
+	for k, v := range m {
+		out[k] = v
+	}
+	return out
+}
+
+func persistBindingStore(path string, bindings map[string]BindingRecord, evaluations map[string][]oath.GateEvaluation, reservedWaivers map[string]WaiverReservation, consumedWaivers map[string]bool, consumedWaiverMeta map[string]ConsumedWaiverRecord) error {
 	// Ensure deterministic map ordering isn't required by JSON consumers; sort is cosmetic here.
 	keys := make([]string, 0, len(bindings))
 	for k := range bindings {
@@ -820,17 +907,39 @@ func persistBindingStore(path string, bindings map[string]BindingRecord, evaluat
 	}
 	sort.Strings(keys)
 	ps := persistedBindingStore{
-		SchemaVersion:   bindingStoreSchemaVersion,
-		Bindings:        bindings,
-		Evaluations:     evaluations,
-		ReservedWaivers: reservedWaivers,
-		ConsumedWaivers: consumedWaivers,
+		SchemaVersion:      bindingStoreSchemaVersion,
+		Bindings:           bindings,
+		Evaluations:        evaluations,
+		ReservedWaivers:    reservedWaivers,
+		ConsumedWaivers:    consumedWaivers,
+		ConsumedWaiverMeta: consumedWaiverMeta,
 	}
 	data, err := json.MarshalIndent(ps, "", "  ")
 	if err != nil {
 		return err
 	}
 	return writeFileAtomic(path, data, 0o600)
+}
+
+func lockFileShared(lockPath string) (func(), error) {
+	if err := os.MkdirAll(filepath.Dir(lockPath), 0o700); err != nil {
+		return nil, err
+	}
+	if fi, err := os.Lstat(lockPath); err == nil && fi.Mode()&os.ModeSymlink != 0 {
+		return nil, fmt.Errorf("refusing symlink lock path %q", lockPath)
+	}
+	f, err := os.OpenFile(lockPath, os.O_CREATE|os.O_RDWR|syscall.O_NOFOLLOW, 0o600)
+	if err != nil {
+		return nil, err
+	}
+	if err := syscall.Flock(int(f.Fd()), syscall.LOCK_SH); err != nil {
+		_ = f.Close()
+		return nil, err
+	}
+	return func() {
+		_ = syscall.Flock(int(f.Fd()), syscall.LOCK_UN)
+		_ = f.Close()
+	}, nil
 }
 
 func lockFileExclusive(lockPath string) (func(), error) {

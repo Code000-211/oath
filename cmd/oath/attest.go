@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"sort"
 	"strings"
 	"time"
 
@@ -378,10 +379,72 @@ func cmdAttest(args []string, stdout, stderr io.Writer) int {
 		}
 	}
 
-	// Load accepted inventory from --inventory OR committed .oath/inventory.json on protected base B.
+	// Load accepted inventory strictly anchored to protected base B (P0-4):
+	// 1. Always reject any --inventory or --claim-map path inside the repository working tree.
+	// 2. Always check committed .oath/inventory.json on protected base B first; when present
+	//    on B, reject any --inventory override so callers cannot weaken B's accepted inventory.
+	if strings.TrimSpace(*inventoryPath) != "" && isPathInsideDir(*inventoryPath, gp.RepoRoot()) {
+		logDiag(stderr, *quiet, "--inventory %q must not point inside repository working tree %q (P0-4)", *inventoryPath, gp.RepoRoot())
+		return emitAttestResult(*jsonOut, *quiet, stdout, stderr, attestSummary{
+			Scope:      "attest",
+			Mode:       oath.ModeEnforced,
+			Status:     oath.StatusPolicyViolation,
+			Reason:     oath.ReasonPolicyViolation,
+			ProjectID:  pol.ProjectID,
+			BaseCommit: baseOID,
+			Candidate:  candOID,
+			NoCache:    *noCache,
+		})
+	}
+	if strings.TrimSpace(*claimMapPath) != "" && isPathInsideDir(*claimMapPath, gp.RepoRoot()) {
+		logDiag(stderr, *quiet, "--claim-map %q must not point inside repository working tree %q", *claimMapPath, gp.RepoRoot())
+		return emitAttestResult(*jsonOut, *quiet, stdout, stderr, attestSummary{
+			Scope:      "attest",
+			Mode:       oath.ModeEnforced,
+			Status:     oath.StatusPolicyViolation,
+			Reason:     oath.ReasonPolicyViolation,
+			ProjectID:  pol.ProjectID,
+			BaseCommit: baseOID,
+			Candidate:  candOID,
+			NoCache:    *noCache,
+		})
+	}
+
 	var invRawBytes []byte
 	var invSource string
-	if strings.TrimSpace(*inventoryPath) != "" {
+	baseInvRaw, baseInvErr := gp.ReadBlobAt(ctx, baseOID, ".oath/inventory.json")
+	if baseInvErr != nil && !errors.Is(baseInvErr, os.ErrNotExist) {
+		st, rc, retry := gateErrDetails(baseInvErr, oath.StatusPolicyViolation, oath.ReasonEscapingSymlinkOrCollision)
+		logDiag(stderr, *quiet, "read protected .oath/inventory.json on base %s failed: %v", baseOID, baseInvErr)
+		return emitAttestResult(*jsonOut, *quiet, stdout, stderr, attestSummary{
+			Scope:      "attest",
+			Mode:       oath.ModeEnforced,
+			Status:     st,
+			Reason:     rc,
+			Retryable:  retry,
+			ProjectID:  pol.ProjectID,
+			BaseCommit: baseOID,
+			Candidate:  candOID,
+			NoCache:    *noCache,
+		})
+	}
+	if baseInvErr == nil && len(baseInvRaw) > 0 {
+		if strings.TrimSpace(*inventoryPath) != "" {
+			logDiag(stderr, *quiet, "--inventory override rejected because protected base %s commits .oath/inventory.json (P0-4)", baseOID)
+			return emitAttestResult(*jsonOut, *quiet, stdout, stderr, attestSummary{
+				Scope:      "attest",
+				Mode:       oath.ModeEnforced,
+				Status:     oath.StatusPolicyViolation,
+				Reason:     oath.ReasonPolicyViolation,
+				ProjectID:  pol.ProjectID,
+				BaseCommit: baseOID,
+				Candidate:  candOID,
+				NoCache:    *noCache,
+			})
+		}
+		invRawBytes = baseInvRaw
+		invSource = ".oath/inventory.json@" + baseOID
+	} else if strings.TrimSpace(*inventoryPath) != "" {
 		rawInv, invErr := readFileBounded(*inventoryPath, maxInputFileBytes)
 		if invErr != nil {
 			logDiag(stderr, *quiet, "read --inventory %q: %v", *inventoryPath, invErr)
@@ -398,23 +461,6 @@ func cmdAttest(args []string, stdout, stderr io.Writer) int {
 		}
 		invRawBytes = rawInv
 		invSource = *inventoryPath
-	} else if baseInvRaw, readErr := gp.ReadBlobAt(ctx, baseOID, ".oath/inventory.json"); readErr == nil && len(baseInvRaw) > 0 {
-		invRawBytes = baseInvRaw
-		invSource = ".oath/inventory.json@" + baseOID
-	} else if readErr != nil && !errors.Is(readErr, os.ErrNotExist) {
-		st, rc, retry := gateErrDetails(readErr, oath.StatusPolicyViolation, oath.ReasonEscapingSymlinkOrCollision)
-		logDiag(stderr, *quiet, "read protected .oath/inventory.json on base %s failed: %v", baseOID, readErr)
-		return emitAttestResult(*jsonOut, *quiet, stdout, stderr, attestSummary{
-			Scope:      "attest",
-			Mode:       oath.ModeEnforced,
-			Status:     st,
-			Reason:     rc,
-			Retryable:  retry,
-			ProjectID:  pol.ProjectID,
-			BaseCommit: baseOID,
-			Candidate:  candOID,
-			NoCache:    *noCache,
-		})
 	}
 
 	if len(invRawBytes) > 0 {
@@ -531,37 +577,59 @@ func cmdAttest(args []string, stdout, stderr io.Writer) int {
 		var sErr error
 		sched, sErr = runner.NewPersistentGroupScheduler(*schedulerStatePath, maxRetries, budget)
 		if sErr != nil {
+			st, rc, retry := gateErrDetails(sErr, oath.StatusInconclusive, oath.ReasonInfraFault)
 			logDiag(stderr, *quiet, "open --scheduler-state %q: %v", *schedulerStatePath, sErr)
 			return emitAttestResult(*jsonOut, *quiet, stdout, stderr, attestSummary{
 				Scope:      "attest",
 				Mode:       oath.ModeEnforced,
-				Status:     oath.StatusInconclusive,
-				Reason:     oath.ReasonInfraFault,
-				Retryable:  true,
+				Status:     st,
+				Reason:     rc,
+				Retryable:  retry,
 				ProjectID:  pol.ProjectID,
 				BaseCommit: baseOID,
 				Candidate:  candOID,
 				NoCache:    *noCache,
 			})
 		}
+		// Canonicalize all input slices & maps so flag ordering cannot bypass R44 persistent failures (P1-6).
+		sortedPkgs := append([]string(nil), packages...)
+		sort.Strings(sortedPkgs)
+		sortedExpPkgs := append([]string(nil), expectedPackages...)
+		sort.Strings(sortedExpPkgs)
+		sortedExpScope := append([]string(nil), expectedScope...)
+		sort.Strings(sortedExpScope)
+		canonClaims := make(map[string][]string, len(claimMappings))
+		for k, vals := range claimMappings {
+			cp := append([]string(nil), vals...)
+			sort.Strings(cp)
+			canonClaims[k] = cp
+		}
 		effDigest, _ := receipt.SHA256Canonical(struct {
-			CommitOID        string   `json:"commit_oid"`
-			PolicyDigest     string   `json:"policy_digest"`
-			SpecIdentity     string   `json:"spec_identity"`
-			ManifestDigest   string   `json:"manifest_digest"`
-			Platform         string   `json:"platform"`
-			Packages         []string `json:"packages,omitempty"`
-			ExpectedPackages []string `json:"expected_packages,omitempty"`
-			ExpectedScope    []string `json:"expected_scope,omitempty"`
+			CommitOID        string              `json:"commit_oid"`
+			PolicyDigest     string              `json:"policy_digest"`
+			SpecIdentity     string              `json:"spec_identity"`
+			ManifestDigest   string              `json:"manifest_digest"`
+			Platform         string              `json:"platform"`
+			Profile          string              `json:"profile"`
+			Purpose          string              `json:"purpose"`
+			VerifierID       string              `json:"verifier_id"`
+			Packages         []string            `json:"packages,omitempty"`
+			ExpectedPackages []string            `json:"expected_packages,omitempty"`
+			ExpectedScope    []string            `json:"expected_scope,omitempty"`
+			ClaimMappings    map[string][]string `json:"claim_mappings,omitempty"`
 		}{
 			CommitOID:        candOID,
 			PolicyDigest:     pol.Digest,
 			SpecIdentity:     specIdentity,
 			ManifestDigest:   candManifest.Digest,
 			Platform:         defaultPlatform(),
-			Packages:         packages,
-			ExpectedPackages: expectedPackages,
-			ExpectedScope:    expectedScope,
+			Profile:          prof,
+			Purpose:          purp,
+			VerifierID:       vid,
+			Packages:         sortedPkgs,
+			ExpectedPackages: sortedExpPkgs,
+			ExpectedScope:    sortedExpScope,
+			ClaimMappings:    canonClaims,
 		})
 		schedKey = runner.GroupKey{
 			ProjectID:            pol.ProjectID,
@@ -593,44 +661,13 @@ func cmdAttest(args []string, stdout, stderr io.Writer) int {
 				NoCache:        *noCache,
 			})
 		}
-		plannedRunID, dup, pErr := sched.Plan(schedKey, runID, vid)
-		if pErr != nil {
-			st, rc, retry := gateErrDetails(pErr, oath.StatusInconclusive, oath.ReasonAuthoritativeConflict)
-			logDiag(stderr, *quiet, "scheduler plan rejected: %v", pErr)
-			return emitAttestResult(*jsonOut, *quiet, stdout, stderr, attestSummary{
-				Scope:      "attest",
-				Mode:       oath.ModeEnforced,
-				Status:     st,
-				Reason:     rc,
-				Retryable:  retry,
-				ProjectID:  pol.ProjectID,
-				BaseCommit: baseOID,
-				Candidate:  candOID,
-				RunID:      runID,
-				NoCache:    *noCache,
-			})
-		}
-		if dup {
-			if recSnap, ok := sched.Snapshot(schedKey); ok && recSnap.PersistentDomainFail {
-				logDiag(stderr, *quiet, "duplicate request hit persistent domain failure (run=%s); blocking (R44)", plannedRunID)
-				return emitAttestResult(*jsonOut, *quiet, stdout, stderr, attestSummary{
-					Scope:         "attest",
-					Mode:          oath.ModeEnforced,
-					Status:        oath.StatusFailed,
-					Reason:        oath.ReasonRequiredCaseFailed,
-					ProjectID:     pol.ProjectID,
-					BaseCommit:    baseOID,
-					Candidate:     candOID,
-					RunID:         plannedRunID,
-					DomainVerdict: oath.VerdictFail,
-					NoCache:       *noCache,
-				})
-			}
-			// If previous attempt was a proven infra fault and retries remain, register explicit retry attempt.
-			if recSnap, ok := sched.Snapshot(schedKey); ok && len(recSnap.Attempts) > 0 {
-				last := recSnap.Attempts[len(recSnap.Attempts)-1]
-				if last.State == runner.AttemptInfraFailed {
-					if rErr := sched.RetryInfraFault(schedKey, last.RunID, runID, vid); rErr != nil {
+		// Check BEFORE Plan whether the previous active attempt failed due to a proven
+		// transient infra fault so bounded RetryInfraFault is actually reachable (P1-6).
+		retriedInfra := false
+		if recSnap, ok := sched.Snapshot(schedKey); ok && !recSnap.Frozen && !recSnap.PersistentDomainFail && recSnap.ActiveRunID != "" {
+			for _, att := range recSnap.Attempts {
+				if att.RunID == recSnap.ActiveRunID && att.State == runner.AttemptInfraFailed {
+					if rErr := sched.RetryInfraFault(schedKey, att.RunID, runID, vid); rErr != nil {
 						st, rc, retry := gateErrDetails(rErr, oath.StatusInconclusive, oath.ReasonInfraFault)
 						logDiag(stderr, *quiet, "scheduler infra retry denied: %v", rErr)
 						return emitAttestResult(*jsonOut, *quiet, stdout, stderr, attestSummary{
@@ -647,10 +684,47 @@ func cmdAttest(args []string, stdout, stderr io.Writer) int {
 						})
 					}
 					attestCfg.Run.RunID = runID
-				} else {
-					runID = plannedRunID
-					attestCfg.Run.RunID = plannedRunID
+					retriedInfra = true
+					break
 				}
+			}
+		}
+		if !retriedInfra {
+			plannedRunID, dup, pErr := sched.Plan(schedKey, runID, vid)
+			if pErr != nil {
+				st, rc, retry := gateErrDetails(pErr, oath.StatusInconclusive, oath.ReasonAuthoritativeConflict)
+				logDiag(stderr, *quiet, "scheduler plan rejected: %v", pErr)
+				return emitAttestResult(*jsonOut, *quiet, stdout, stderr, attestSummary{
+					Scope:      "attest",
+					Mode:       oath.ModeEnforced,
+					Status:     st,
+					Reason:     rc,
+					Retryable:  retry,
+					ProjectID:  pol.ProjectID,
+					BaseCommit: baseOID,
+					Candidate:  candOID,
+					RunID:      runID,
+					NoCache:    *noCache,
+				})
+			}
+			if dup {
+				if recSnap, ok := sched.Snapshot(schedKey); ok && recSnap.PersistentDomainFail {
+					logDiag(stderr, *quiet, "duplicate request hit persistent domain failure (run=%s); blocking (R44)", plannedRunID)
+					return emitAttestResult(*jsonOut, *quiet, stdout, stderr, attestSummary{
+						Scope:         "attest",
+						Mode:          oath.ModeEnforced,
+						Status:        oath.StatusFailed,
+						Reason:        oath.ReasonRequiredCaseFailed,
+						ProjectID:     pol.ProjectID,
+						BaseCommit:    baseOID,
+						Candidate:     candOID,
+						RunID:         plannedRunID,
+						DomainVerdict: oath.VerdictFail,
+						NoCache:       *noCache,
+					})
+				}
+				runID = plannedRunID
+				attestCfg.Run.RunID = plannedRunID
 			}
 		}
 	}

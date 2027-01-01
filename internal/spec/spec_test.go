@@ -647,6 +647,51 @@ func TestSpecAuditRegressions_P0_26_P1_13(t *testing.T) {
 	if !strings.Contains(rqImp.PremiseSATQuery, "(and (> x 0) (< x 0))") || strings.Contains(rqImp.PremiseSATQuery, "=>") {
 		t.Fatalf("premise_sat query must assert only the explicit precondition, got:\n%s", rqImp.PremiseSATQuery)
 	}
+
+	// Neon Audit P0-2 Regressions: let-binding implications, double-negated implications,
+	// boolean rewrites (or (not A) B), (ite A B true), (not (and A (not B))), implications/tautologies
+	// inside premise_formula_bytes, premise_free_rule with kind=="premise", and empty () S-expressions.
+	bypassFormulas := map[string]string{
+		"let_binding": "(let ((p (=> (and (> x 0) (< x 0)) (>= y 0)))) p)",
+		"double_neg":  "(not (not (=> (and (> x 0) (< x 0)) (>= y 0))))",
+		"or_not":      "(or (not (and (> x 0) (< x 0))) (>= y 0))",
+		"ite_true":    "(ite (and (> x 0) (< x 0)) (>= y 0) true)",
+		"not_and_not": "(not (and (and (> x 0) (< x 0)) (not (>= y 0))))",
+	}
+	for name, formula := range bypassFormulas {
+		in := implicationInput
+		in.OriginalFormulaBytes = []byte(formula)
+		in.ReconstructedFormulaBytes = []byte(formula)
+		in.PremiseFreeRule = true
+		assertGateErr(t, errOf(GenerateRoundtripQueries(in)), oath.StatusPolicyViolation, oath.ReasonPolicyViolation)
+		_ = name
+	}
+	for _, badPrem := range []string{
+		"(=> (and (> x 0) (< x 0)) (>= y 0))",
+		"(or (not (> x 0)) (>= y 0))",
+		"true",
+		"(not false)",
+		"(= x x)",
+	} {
+		in := implicationInput
+		in.PremiseFormulaBytes = []byte(badPrem)
+		assertGateErr(t, errOf(GenerateRoundtripQueries(in)), oath.StatusPolicyViolation, oath.ReasonPolicyViolation)
+	}
+	// premise_free_rule=true forbidden when statement_mappings declares kind=="premise".
+	inWithPremKind := implicationInput
+	inWithPremKind.OriginalFormulaBytes = []byte("(> x 0)")
+	inWithPremKind.ReconstructedFormulaBytes = []byte("(> x 0)")
+	inWithPremKind.PremiseFreeRule = true
+	inWithPremKind.StatementMappings = []StatementMapping{
+		{StatementID: "stmt-imp", NodeID: "leaf-imp", FormulaTerm: "(> x 0)", Kind: "premise"},
+	}
+	assertGateErr(t, errOf(GenerateRoundtripQueries(inWithPremKind)), oath.StatusPolicyViolation, oath.ReasonPolicyViolation)
+	// Empty S-expression () rejected.
+	inEmptyList := implicationInput
+	inEmptyList.OriginalFormulaBytes = []byte("()")
+	inEmptyList.ReconstructedFormulaBytes = []byte("()")
+	inEmptyList.PremiseFormulaBytes = []byte("(> x 0)")
+	assertGateErr(t, errOf(GenerateRoundtripQueries(inEmptyList)), oath.StatusPolicyViolation, oath.ReasonInvalidSignatureOrSchema)
 }
 
 func errOf(_ any, err error) error { return err }

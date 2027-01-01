@@ -3,7 +3,9 @@ package micropi
 import (
 	"crypto/sha256"
 	"encoding/hex"
+	"errors"
 	"fmt"
+	"io"
 	"io/fs"
 	"os"
 	"path/filepath"
@@ -14,6 +16,8 @@ import (
 	"github.com/Code000-211/oath/internal/receipt"
 	"github.com/Code000-211/oath/pkg/oath"
 )
+
+const maxStaticSpecTestFileBytes = 16 << 20 // 16 MiB per scanned *_test.go file
 
 // Documented `µPi` spec-oracle comparison scope (docs/SPEC.md §4, R59):
 // 35 total fixtures split accurately across three distinct evidence classes:
@@ -111,9 +115,20 @@ func (s *StaticIndexScanner) ScanDir(
 		if !strings.HasSuffix(d.Name(), "_test.go") {
 			return nil
 		}
-		raw, rErr := os.ReadFile(path)
+		if !d.Type().IsRegular() {
+			return oath.NewGateError(oath.StatusPolicyViolation, oath.ReasonPolicyViolation, fmt.Sprintf("non-regular file %q rejected during static spec scan", path), false, nil)
+		}
+		f, oErr := os.Open(path)
+		if oErr != nil {
+			return oErr
+		}
+		raw, rErr := io.ReadAll(io.LimitReader(f, maxStaticSpecTestFileBytes+1))
+		_ = f.Close()
 		if rErr != nil {
 			return rErr
+		}
+		if len(raw) > maxStaticSpecTestFileBytes {
+			return oath.NewGateError(oath.StatusPolicyViolation, oath.ReasonPolicyViolation, fmt.Sprintf("test file %q exceeds %d-byte static scan cap", path, maxStaticSpecTestFileBytes), false, nil)
 		}
 		s.filesRead.Add(1)
 		rel, relErr := filepath.Rel(rootDir, path)
@@ -129,7 +144,7 @@ func (s *StaticIndexScanner) ScanDir(
 	})
 	if err != nil {
 		var ge *oath.GateError
-		if errAsGate(err, &ge) {
+		if errors.As(err, &ge) {
 			return nil, ge
 		}
 		return nil, oath.NewGateError(oath.StatusInconclusive, oath.ReasonInfraFault, fmt.Sprintf("walk static spec dir %q: %v", rootDir, err), false, err)
@@ -150,14 +165,6 @@ func (s *StaticIndexScanner) ScanDir(
 		return nil, err
 	}
 	return idx, nil
-}
-
-func errAsGate(err error, out **oath.GateError) bool {
-	if ge, ok := err.(*oath.GateError); ok {
-		*out = ge
-		return true
-	}
-	return false
 }
 
 // DynamicCatalog is rebuilt freshly on every run with actual observed outcomes (R58, R59).

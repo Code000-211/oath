@@ -272,7 +272,10 @@ func (s *GroupScheduler) withFileLock(exclusive bool, fn func() error) error {
 		return fmt.Errorf("ensure scheduler directory: %w", err)
 	}
 	lockPath := s.persistPath + ".lock"
-	lf, err := os.OpenFile(lockPath, os.O_CREATE|os.O_RDWR, 0o600)
+	if fi, err := os.Lstat(lockPath); err == nil && fi.Mode()&os.ModeSymlink != 0 {
+		return oath.NewGateError(oath.StatusPolicyViolation, oath.ReasonEscapingSymlinkOrCollision, fmt.Sprintf("refusing symlink scheduler lock path %q", lockPath), false, nil)
+	}
+	lf, err := os.OpenFile(lockPath, os.O_CREATE|os.O_RDWR|syscall.O_NOFOLLOW, 0o600)
 	if err != nil {
 		return fmt.Errorf("open scheduler lock file: %w", err)
 	}
@@ -294,6 +297,9 @@ func (s *GroupScheduler) withFileLock(exclusive bool, fn func() error) error {
 func (s *GroupScheduler) loadLocked() error {
 	if s.persistPath == "" {
 		return nil
+	}
+	if fi, err := os.Lstat(s.persistPath); err == nil && fi.Mode()&os.ModeSymlink != 0 {
+		return oath.NewGateError(oath.StatusPolicyViolation, oath.ReasonEscapingSymlinkOrCollision, fmt.Sprintf("refusing symlink scheduler state path %q", s.persistPath), false, nil)
 	}
 	raw, err := os.ReadFile(s.persistPath)
 	if err != nil {
@@ -451,6 +457,9 @@ func (s *GroupScheduler) saveLocked() error {
 	}
 
 	dir := filepath.Dir(s.persistPath)
+	if fi, err := os.Lstat(s.persistPath); err == nil && fi.Mode()&os.ModeSymlink != 0 {
+		return oath.NewGateError(oath.StatusPolicyViolation, oath.ReasonEscapingSymlinkOrCollision, fmt.Sprintf("refusing symlink scheduler state path %q", s.persistPath), false, nil)
+	}
 	tmp, err := os.CreateTemp(dir, ".oath-sched-*.tmp")
 	if err != nil {
 		return fmt.Errorf("create temp scheduler file: %w", err)

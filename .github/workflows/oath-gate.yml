@@ -3,60 +3,134 @@ name: oath-gate
 # Phase 2 B2 Enforcement Workflow (docs/SPEC.md §2, §6, R27, R31, R33, R37-R43, R49-R52).
 # Security invariants enforced:
 #   - Every third-party action is pinned by full 40-hex commit SHA.
+#   - Triggers ONLY from trusted default-branch YAML (`pull_request_target` and
+#     `workflow_dispatch` on `main` for maintainer/App-triggered R43 review resumption).
+#     `pull_request_review` is intentionally EXCLUDED from this privileged workflow because
+#     GitHub Actions executes `pull_request_review` YAML from the PR merge commit (P0-1).
 #   - bin/oath is ALWAYS built strictly from the protected base commit using a
 #     pinned Go toolchain version (never from untrusted candidate code or go.mod).
+#   - Local refs/heads/<base_ref> is explicitly refreshed via ephemeral auth header
+#     without persisting credentials to .git/config (works on both public and private repos,
+#     and prevents detached-HEAD missing refs/heads/main failures, P1-2, P2-5).
 #   - Untrusted candidate code is NEVER executed on the host runner and NEVER
 #     checked out into the trusted build tree; it runs ONLY inside bwrap Tier-2
 #     via `oath attest`, emitting a signed DSSE VerifierOutcome in the same
-#     protected job (zero unsigned cross-job candidate stream artifacts).
+#     protected job.
 #   - Pre-flight diff classification is non-cancellable (cancel-in-progress: false)
 #     and uses --classify-only (zero candidate code execution).
-#   - pull_request_review (submitted/dismissed) resumes gate evaluation on the
-#     same candidate C without requiring a new push (R43).
-#   - Gate evaluation fetches authoritative PR assignments directly from GitHub,
-#     loads protected inventory/package scope from base B, signs AdmissionReceipt
-#     as DSSE when OATH_ADMISSION_ED25519_KEY_B64 is provisioned, and publishes
-#     via `oath publish --github-update-refs` ONLY when explicitly enabled after
-#     provider qualification (`oath probe --require-qualified`).
+#   - Authorized `--expected-package` scope is derived strictly from base-B packages
+#     containing actual `*_test.go` files (P1-7).
+#   - Opt-in B2 publication (`vars.OATH_ENABLE_B2_PUBLISH == 'true'`) fails closed unless
+#     both `oath probe --require-qualified` passes AND a durable external state directory
+#     (`vars.OATH_DURABLE_STATE_DIR`) is configured (P1-9).
 
 on:
   pull_request_target:
     branches: [main]
-    types: [opened, synchronize, reopened]
-  pull_request_review:
-    types: [submitted, dismissed]
+    types: [opened, synchronize, reopened, ready_for_review]
+  workflow_dispatch:
+    inputs:
+      pr_number:
+        description: "Pull request number to re-evaluate/resume on exact same candidate C after review approval (R43)"
+        required: true
+        type: string
 
 permissions:
   contents: read
   pull-requests: read
 
 jobs:
-  # Non-cancellable fast pre-flight capability probe and diff classification (R52).
+  # Non-cancellable fast pre-flight PR resolution, capability probe, and diff classification (R52).
   preflight:
     name: oath-preflight (non-cancellable)
-    if: ${{ github.event.pull_request.base.ref == 'main' }}
+    if: ${{ github.ref == 'refs/heads/main' }}
     runs-on: ubuntu-latest
     concurrency:
-      group: oath-gate-preflight-${{ github.event.pull_request.base.ref }}-${{ github.event.pull_request.head.sha }}
+      group: oath-gate-preflight-${{ github.event.pull_request.number || inputs.pr_number }}
       cancel-in-progress: false
     permissions:
       contents: read
       pull-requests: read
+    outputs:
+      pr_number: ${{ steps.resolve.outputs.pr_number }}
+      base_ref: ${{ steps.resolve.outputs.base_ref }}
+      base_sha: ${{ steps.resolve.outputs.base_sha }}
+      cand_sha: ${{ steps.resolve.outputs.cand_sha }}
     steps:
+      - name: Resolve authoritative PR transition metadata (base B and candidate C)
+        id: resolve
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          EV_PR_NUM: ${{ github.event.pull_request.number }}
+          EV_BASE_REF: ${{ github.event.pull_request.base.ref }}
+          EV_BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          EV_CAND_SHA: ${{ github.event.pull_request.head.sha }}
+          INPUT_PR_NUM: ${{ inputs.pr_number }}
+          GH_OWNER: ${{ github.repository_owner }}
+          GH_REPO: ${{ github.event.repository.name }}
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          if [ "$EVENT_NAME" = "pull_request_target" ]; then
+            PR_NUM="$EV_PR_NUM"
+            BASE_REF="$EV_BASE_REF"
+            BASE_SHA="$EV_BASE_SHA"
+            CAND_SHA="$EV_CAND_SHA"
+          else
+            if ! printf '%s' "$INPUT_PR_NUM" | grep -Eq '^[1-9][0-9]*$'; then
+              echo "error: workflow_dispatch pr_number must be a positive integer" >&2
+              exit 5
+            fi
+            PR_JSON="$(curl -fsSL \
+              -H "Accept: application/vnd.github+json" \
+              -H "Authorization: Bearer ${GITHUB_TOKEN}" \
+              -H "X-GitHub-Api-Version: 2022-11-28" \
+              "https://api.github.com/repos/${GH_OWNER}/${GH_REPO}/pulls/${INPUT_PR_NUM}")"
+            PR_NUM="$INPUT_PR_NUM"
+            PR_STATE="$(printf '%s' "$PR_JSON" | python3 -c 'import json,sys; print(json.load(sys.stdin)["state"])')"
+            BASE_REF="$(printf '%s' "$PR_JSON" | python3 -c 'import json,sys; print(json.load(sys.stdin)["base"]["ref"])')"
+            BASE_SHA="$(printf '%s' "$PR_JSON" | python3 -c 'import json,sys; print(json.load(sys.stdin)["base"]["sha"])')"
+            CAND_SHA="$(printf '%s' "$PR_JSON" | python3 -c 'import json,sys; print(json.load(sys.stdin)["head"]["sha"])')"
+            if [ "$PR_STATE" != "open" ]; then
+              echo "error: PR #${PR_NUM} state is ${PR_STATE}, must be open" >&2
+              exit 5
+            fi
+          fi
+          if [ "$BASE_REF" != "main" ]; then
+            echo "error: PR #${PR_NUM} targets ${BASE_REF}, only main is enforced" >&2
+            exit 5
+          fi
+          {
+            echo "pr_number=${PR_NUM}"
+            echo "base_ref=${BASE_REF}"
+            echo "base_sha=${BASE_SHA}"
+            echo "cand_sha=${CAND_SHA}"
+          } >> "$GITHUB_OUTPUT"
+
       - name: Checkout protected base
         uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
         with:
-          ref: ${{ github.event.pull_request.base.sha }}
+          ref: ${{ steps.resolve.outputs.base_sha }}
           fetch-depth: 0
           persist-credentials: false
 
-      - name: Fetch candidate commit object (full history for ancestry, never checked out)
+      - name: Refresh protected base branch ref and fetch candidate commit object (never checked out)
         env:
-          PR_NUM: ${{ github.event.pull_request.number }}
-          CAND_SHA: ${{ github.event.pull_request.head.sha }}
+          BASE_REF: ${{ steps.resolve.outputs.base_ref }}
+          PR_NUM: ${{ steps.resolve.outputs.pr_number }}
+          CAND_SHA: ${{ steps.resolve.outputs.cand_sha }}
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           set -euo pipefail
-          git fetch --no-tags origin "refs/pull/${PR_NUM}/head"
+          AUTH_HDR="$(printf 'x-access-token:%s' "$GITHUB_TOKEN" | base64 | tr -d '\n')"
+          GIT_CONFIG_COUNT=1 \
+          GIT_CONFIG_KEY_0="http.${GITHUB_SERVER_URL}/.extraheader" \
+          GIT_CONFIG_VALUE_0="AUTHORIZATION: basic ${AUTH_HDR}" \
+            git fetch --no-tags origin "+refs/heads/${BASE_REF}:refs/heads/${BASE_REF}"
+          GIT_CONFIG_COUNT=1 \
+          GIT_CONFIG_KEY_0="http.${GITHUB_SERVER_URL}/.extraheader" \
+          GIT_CONFIG_VALUE_0="AUTHORIZATION: basic ${AUTH_HDR}" \
+            git fetch --no-tags origin "refs/pull/${PR_NUM}/head"
           test "$(git rev-parse FETCH_HEAD)" = "$CAND_SHA"
 
       - name: Setup pinned Go toolchain (cache disabled per R62)
@@ -70,7 +144,7 @@ jobs:
 
       - name: Probe target branch capabilities against GitHub
         env:
-          BASE_REF: ${{ github.event.pull_request.base.ref }}
+          BASE_REF: ${{ steps.resolve.outputs.base_ref }}
           GH_OWNER: ${{ github.repository_owner }}
           GH_REPO: ${{ github.event.repository.name }}
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
@@ -86,8 +160,8 @@ jobs:
 
       - name: Classify transition diff (B -> C, non-cancellable classify-only per R52)
         env:
-          BASE_SHA: ${{ github.event.pull_request.base.sha }}
-          CAND_SHA: ${{ github.event.pull_request.head.sha }}
+          BASE_SHA: ${{ steps.resolve.outputs.base_sha }}
+          CAND_SHA: ${{ steps.resolve.outputs.cand_sha }}
         run: |
           set -euo pipefail
           set +e
@@ -107,11 +181,11 @@ jobs:
   verify-and-publish:
     name: oath-verify-and-publish (protected B2)
     needs: [preflight]
-    if: ${{ success() && github.event.pull_request.base.ref == 'main' }}
+    if: ${{ success() && github.ref == 'refs/heads/main' && needs.preflight.outputs.base_ref == 'main' }}
     runs-on: ubuntu-latest
     environment: oath-b2-publisher
     concurrency:
-      group: oath-gate-publish-${{ github.event.pull_request.base.ref }}
+      group: oath-gate-publish-${{ needs.preflight.outputs.base_ref }}
       cancel-in-progress: false
     permissions:
       contents: write
@@ -120,17 +194,27 @@ jobs:
       - name: Checkout protected base
         uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
         with:
-          ref: ${{ github.event.pull_request.base.sha }}
+          ref: ${{ needs.preflight.outputs.base_sha }}
           fetch-depth: 0
           persist-credentials: false
 
-      - name: Fetch candidate commit object (full history for ancestry, never checked out)
+      - name: Refresh protected base branch ref and fetch candidate commit object (never checked out)
         env:
-          PR_NUM: ${{ github.event.pull_request.number }}
-          CAND_SHA: ${{ github.event.pull_request.head.sha }}
+          BASE_REF: ${{ needs.preflight.outputs.base_ref }}
+          PR_NUM: ${{ needs.preflight.outputs.pr_number }}
+          CAND_SHA: ${{ needs.preflight.outputs.cand_sha }}
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           set -euo pipefail
-          git fetch --no-tags origin "refs/pull/${PR_NUM}/head"
+          AUTH_HDR="$(printf 'x-access-token:%s' "$GITHUB_TOKEN" | base64 | tr -d '\n')"
+          GIT_CONFIG_COUNT=1 \
+          GIT_CONFIG_KEY_0="http.${GITHUB_SERVER_URL}/.extraheader" \
+          GIT_CONFIG_VALUE_0="AUTHORIZATION: basic ${AUTH_HDR}" \
+            git fetch --no-tags origin "+refs/heads/${BASE_REF}:refs/heads/${BASE_REF}"
+          GIT_CONFIG_COUNT=1 \
+          GIT_CONFIG_KEY_0="http.${GITHUB_SERVER_URL}/.extraheader" \
+          GIT_CONFIG_VALUE_0="AUTHORIZATION: basic ${AUTH_HDR}" \
+            git fetch --no-tags origin "refs/pull/${PR_NUM}/head"
           test "$(git rev-parse FETCH_HEAD)" = "$CAND_SHA"
 
       - name: Setup pinned Go toolchain (cache disabled per R62)
@@ -149,12 +233,13 @@ jobs:
       - name: Build protected oath binary from base
         run: CGO_ENABLED=0 GOTOOLCHAIN=local go build -trimpath -o bin/oath ./cmd/oath
 
-      - name: Run sandboxed Tier-2 attestation with protected package scope & DSSE signing
+      - name: Run sandboxed Tier-2 attestation with protected test-package scope & DSSE signing
         env:
-          BASE_SHA: ${{ github.event.pull_request.base.sha }}
-          CAND_SHA: ${{ github.event.pull_request.head.sha }}
+          BASE_SHA: ${{ needs.preflight.outputs.base_sha }}
+          CAND_SHA: ${{ needs.preflight.outputs.cand_sha }}
           OATH_VERIFIER_KEY_B64: ${{ secrets.OATH_VERIFIER_ED25519_KEY_B64 }}
           OATH_VERIFIER_KEY_ID: ${{ vars.OATH_VERIFIER_KEY_ID }}
+          OATH_DURABLE_STATE_DIR: ${{ vars.OATH_DURABLE_STATE_DIR }}
         run: |
           set -euo pipefail
           if [ -z "${OATH_VERIFIER_KEY_B64}" ]; then
@@ -162,18 +247,20 @@ jobs:
             exit 2
           fi
           umask 077
-          mkdir -p .oath-run/outcomes .oath-run/keys
+          STATE_DIR="${OATH_DURABLE_STATE_DIR:-.oath-run}"
+          mkdir -p .oath-run/outcomes .oath-run/keys "$STATE_DIR"
           trap 'rm -rf .oath-run/keys' EXIT
           printf '%s' "$OATH_VERIFIER_KEY_B64" | base64 -d > .oath-run/keys/verifier.pem
           chmod 0600 .oath-run/keys/verifier.pem
 
-          # Derive authorized Go package search scope strictly from protected base B (R33).
+          # Derive authorized Go package search scope strictly from protected base B packages
+          # that actually contain Go test files (excludes testless packages, P1-7, R33).
           PKG_ARGS=()
           while IFS= read -r pkg; do
             if [ -n "$pkg" ]; then
               PKG_ARGS+=(--expected-package "$pkg")
             fi
-          done < <(CGO_ENABLED=0 GOTOOLCHAIN=local go list ./...)
+          done < <(CGO_ENABLED=0 GOTOOLCHAIN=local go list -f '{{if or .TestGoFiles .XTestGoFiles}}{{.ImportPath}}{{end}}' ./...)
 
           ./bin/oath attest \
             --repo . \
@@ -181,7 +268,7 @@ jobs:
             --candidate "$CAND_SHA" \
             --key .oath-run/keys/verifier.pem \
             --key-id "${OATH_VERIFIER_KEY_ID:-ci-verifier}" \
-            --scheduler-state .oath-run/scheduler.json \
+            --scheduler-state "${STATE_DIR}/scheduler.json" \
             "${PKG_ARGS[@]}" \
             --no-cache \
             --out .oath-run/outcomes/gotest.dsse.json \
@@ -190,25 +277,28 @@ jobs:
 
       - name: Evaluate B2 gate with live GitHub assignments & signed DSSE AdmissionReceipt
         env:
-          BASE_SHA: ${{ github.event.pull_request.base.sha }}
-          CAND_SHA: ${{ github.event.pull_request.head.sha }}
-          TARGET_REF: refs/heads/${{ github.event.pull_request.base.ref }}
+          BASE_SHA: ${{ needs.preflight.outputs.base_sha }}
+          CAND_SHA: ${{ needs.preflight.outputs.cand_sha }}
+          TARGET_REF: refs/heads/${{ needs.preflight.outputs.base_ref }}
           GH_OWNER: ${{ github.repository_owner }}
           GH_REPO: ${{ github.event.repository.name }}
-          PR_NUM: ${{ github.event.pull_request.number }}
+          PR_NUM: ${{ needs.preflight.outputs.pr_number }}
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           OATH_ADMISSION_KEY_B64: ${{ secrets.OATH_ADMISSION_ED25519_KEY_B64 }}
           OATH_ADMISSION_KEY_ID: ${{ vars.OATH_ADMISSION_KEY_ID }}
+          OATH_DURABLE_STATE_DIR: ${{ vars.OATH_DURABLE_STATE_DIR }}
         run: |
           set -euo pipefail
           umask 077
-          mkdir -p .oath-run/keys
+          STATE_DIR="${OATH_DURABLE_STATE_DIR:-.oath-run}"
+          mkdir -p .oath-run/keys "$STATE_DIR"
           trap 'rm -rf .oath-run/keys' EXIT
-          RECEIPT_ARGS=(--out-receipt .oath-run/admission-receipt.dsse.json)
           if [ -n "${OATH_ADMISSION_KEY_B64}" ]; then
             printf '%s' "$OATH_ADMISSION_KEY_B64" | base64 -d > .oath-run/keys/admission.pem
             chmod 0600 .oath-run/keys/admission.pem
-            RECEIPT_ARGS+=(--receipt-key .oath-run/keys/admission.pem --receipt-key-id "${OATH_ADMISSION_KEY_ID:-ci-gate}")
+            RECEIPT_ARGS=(--out-receipt .oath-run/admission-receipt.dsse.json --receipt-key .oath-run/keys/admission.pem --receipt-key-id "${OATH_ADMISSION_KEY_ID:-ci-gate}")
+          else
+            RECEIPT_ARGS=(--out-receipt .oath-run/admission-receipt.unsigned.json)
           fi
           ./bin/oath gate \
             --mode B2 \
@@ -221,23 +311,34 @@ jobs:
             --github-pr "$PR_NUM" \
             --out-assignments .oath-run/assignments.json \
             --outcomes-dir .oath-run/outcomes \
-            --binding-store .oath-run/binding-store.json \
+            --binding-store "${STATE_DIR}/binding-store.json" \
             --no-cache \
             "${RECEIPT_ARGS[@]}" \
             --out-eval .oath-run/gate-eval.json \
             --json
 
-      - name: Publish exact C via GitHub updateRefs (strictly opt-in after provider qualification)
+      - name: Publish exact C via GitHub updateRefs (strictly opt-in after provider qualification + durable state)
         if: ${{ success() && vars.OATH_ENABLE_B2_PUBLISH == 'true' }}
         env:
-          TARGET_REF: refs/heads/${{ github.event.pull_request.base.ref }}
+          TARGET_REF: refs/heads/${{ needs.preflight.outputs.base_ref }}
           GH_OWNER: ${{ github.repository_owner }}
           GH_REPO: ${{ github.event.repository.name }}
-          PR_NUM: ${{ github.event.pull_request.number }}
+          PR_NUM: ${{ needs.preflight.outputs.pr_number }}
           GITHUB_TOKEN: ${{ secrets.OATH_PUBLISHER_TOKEN || secrets.GITHUB_TOKEN }}
           PUBLISHER_ACTOR: ${{ vars.OATH_PUBLISHER_ACTOR }}
+          OATH_DURABLE_STATE_DIR: ${{ vars.OATH_DURABLE_STATE_DIR }}
         run: |
           set -euo pipefail
+          # Fail closed if no durable state directory is configured (ephemeral runner VM cannot
+          # persist cross-run R47 one-use waiver history or R50 write-once bindings, P1-9).
+          if [ -z "${OATH_DURABLE_STATE_DIR}" ]; then
+            echo "error: OATH_DURABLE_STATE_DIR must be configured on a persistent store before enabling B2 publish" >&2
+            exit 2
+          fi
+          if [ ! -f .oath-run/admission-receipt.dsse.json ]; then
+            echo "error: signed DSSE admission receipt missing (OATH_ADMISSION_ED25519_KEY_B64 required for B2 publish)" >&2
+            exit 5
+          fi
           # Gate publication strictly on live target qualification (R49).
           ./bin/oath probe \
             --repo . \
@@ -253,7 +354,7 @@ jobs:
             --repo . \
             --ref "$TARGET_REF" \
             --receipt .oath-run/admission-receipt.dsse.json \
-            --binding-store .oath-run/binding-store.json \
+            --binding-store "${OATH_DURABLE_STATE_DIR}/binding-store.json" \
             --github-update-refs \
             --github-owner "$GH_OWNER" \
             --github-repo "$GH_REPO" \
@@ -264,12 +365,11 @@ jobs:
         if: always()
         uses: actions/upload-artifact@65c4c4a1ddee5b72f698fdd19549f0f0fb45cf08 # v4.6.0
         with:
-          name: oath-gate-evidence-${{ github.event.pull_request.head.sha }}
+          name: oath-gate-evidence-${{ needs.preflight.outputs.cand_sha }}
           path: |
             .oath-run/outcomes/*.json
             .oath-run/assignments.json
             .oath-run/gate-eval.json
-            .oath-run/admission-receipt.dsse.json
-            .oath-run/scheduler.json
+            .oath-run/admission-receipt.*.json
           if-no-files-found: warn
           retention-days: 30

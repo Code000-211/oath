@@ -454,11 +454,45 @@ type ghPRResp struct {
 type ghReviewResp struct {
 	ID          int64     `json:"id"`
 	State       string    `json:"state"` // "APPROVED", "CHANGES_REQUESTED", "COMMENTED", "DISMISSED"
+	Body        string    `json:"body"`
 	CommitID    string    `json:"commit_id"`
 	SubmittedAt time.Time `json:"submitted_at"`
 	User        struct {
 		Login string `json:"login"`
 	} `json:"user"`
+}
+
+type ghSpecAssignmentBlock struct {
+	Scope                string `json:"scope"`
+	ParentSpecDigest     string `json:"parent_spec_digest"`
+	ProposalDigest       string `json:"proposal_digest"`
+	EffectiveSpecDigest  string `json:"effective_spec_digest"`
+	CanonicalDeltaDigest string `json:"canonical_delta_digest"`
+	RenderedRevisionHash string `json:"rendered_revision_hash"`
+	AuthorizationProof   string `json:"authorization_proof"`
+}
+
+const (
+	specAssignmentStartMarker = "<!-- oath-spec-assignment"
+	specAssignmentEndMarker   = "-->"
+)
+
+func parseSpecAssignmentBlock(body string) (*ghSpecAssignmentBlock, bool, error) {
+	start := strings.Index(body, specAssignmentStartMarker)
+	if start < 0 {
+		return nil, false, nil
+	}
+	rest := body[start+len(specAssignmentStartMarker):]
+	end := strings.Index(rest, specAssignmentEndMarker)
+	if end < 0 {
+		return nil, true, oath.NewGateError(oath.StatusPolicyViolation, oath.ReasonAssignmentInvalid, "unterminated oath-spec-assignment block in GitHub PR review", false, nil)
+	}
+	payload := strings.TrimSpace(rest[:end])
+	var blk ghSpecAssignmentBlock
+	if err := rejectDuplicateJSONAndDecode([]byte(payload), &blk); err != nil {
+		return nil, true, oath.NewGateError(oath.StatusPolicyViolation, oath.ReasonAssignmentInvalid, fmt.Sprintf("invalid oath-spec-assignment JSON block: %v", err), false, err)
+	}
+	return &blk, true, nil
 }
 
 // FetchPullRequestAssignments fetches PR metadata and reviews from GitHub REST API
@@ -672,6 +706,301 @@ func (c *GitHubClient) FetchPullRequestAssignments(
 	}, nil
 }
 
+// FetchPullRequestAssignmentsForTransition fetches PR metadata and paginated reviews
+// from GitHub REST API for a concrete (baseOID -> candOID) gate/publish transition (P1-1, R37-R42):
+//   - Verifies PR is open, targets targetRef, and binds pr.Base.SHA == expectedBaseOID and pr.Head.SHA == expectedCandOID.
+//   - Distinguishes ordinary GitHub code reviews (AuthoritativeAbsent: true with deterministic
+//     review-state SnapshotID so routine approved PRs follow the ordinary path R38 while ANY
+//     review change between gate and publish still triggers R42 drift fencing) from active
+//     CHANGES_REQUESTED blocks and explicit signed `<!-- oath-spec-assignment ... -->` reviews.
+func (c *GitHubClient) FetchPullRequestAssignmentsForTransition(
+	ctx context.Context,
+	prNumber int,
+	targetRef string,
+	expectedBaseOID string,
+	expectedCandOID string,
+	allowedSigners []oath.SignerIdentity,
+) (oath.AssignmentSnapshot, error) {
+	failClosed := oath.AssignmentSnapshot{
+		AuthoritativeLookup: false,
+		AuthoritativeAbsent: false,
+	}
+	if err := validateOwnerRepo(c.Owner, c.Repo); err != nil {
+		return failClosed, err
+	}
+	if prNumber <= 0 {
+		return failClosed, fmt.Errorf("forge/github: invalid prNumber %d", prNumber)
+	}
+	if err := validateProtectedRefName(targetRef); err != nil {
+		return failClosed, err
+	}
+	if !isValidHexOID(expectedBaseOID) || !isValidHexOID(expectedCandOID) {
+		return failClosed, oath.NewGateError(oath.StatusPolicyViolation, oath.ReasonObservableInputsMismatch, "forge/github: expectedBaseOID and expectedCandOID must be valid 40-hex commit OIDs", false, nil)
+	}
+
+	prURL := fmt.Sprintf("%s/repos/%s/%s/pulls/%d",
+		c.baseURL(), url.PathEscape(c.Owner), url.PathEscape(c.Repo), prNumber)
+	prCode, prData, err := c.doJSON(ctx, http.MethodGet, prURL, nil)
+	if err != nil {
+		return failClosed, fmt.Errorf("forge/github: fetch PR #%d: %w", prNumber, err)
+	}
+	if prCode != http.StatusOK {
+		return failClosed, fmt.Errorf("forge/github: fetch PR #%d returned HTTP %d", prNumber, prCode)
+	}
+	var pr ghPRResp
+	if err := rejectDuplicateJSONAndDecode(prData, &pr); err != nil {
+		return failClosed, fmt.Errorf("forge/github: decode PR #%d: %w", prNumber, err)
+	}
+	if pr.State != "open" {
+		return failClosed, oath.NewGateError(
+			oath.StatusPolicyViolation,
+			oath.ReasonPolicyViolation,
+			fmt.Sprintf("forge/github: PR #%d state is %q, must be open", prNumber, pr.State),
+			false,
+			nil,
+		)
+	}
+	wantBranch := branchNameFromRef(targetRef)
+	if pr.Base.Ref != wantBranch {
+		return failClosed, oath.NewGateError(
+			oath.StatusPolicyViolation,
+			oath.ReasonPolicyViolation,
+			fmt.Sprintf("forge/github: PR #%d targets base branch %q, want %q", prNumber, pr.Base.Ref, wantBranch),
+			false,
+			nil,
+		)
+	}
+	if !strings.EqualFold(pr.Base.SHA, expectedBaseOID) {
+		return failClosed, oath.NewGateError(
+			oath.StatusStale,
+			oath.ReasonHeadAdvanced,
+			fmt.Sprintf("forge/github: PR #%d base SHA %q does not match expected base %q", prNumber, pr.Base.SHA, expectedBaseOID),
+			true,
+			nil,
+		)
+	}
+	if !strings.EqualFold(pr.Head.SHA, expectedCandOID) {
+		return failClosed, oath.NewGateError(
+			oath.StatusStale,
+			oath.ReasonObservableInputsMismatch,
+			fmt.Sprintf("forge/github: PR #%d head SHA %q does not match expected candidate %q", prNumber, pr.Head.SHA, expectedCandOID),
+			true,
+			nil,
+		)
+	}
+
+	// Paginate through all review pages via Link: rel="next" with hard cap (P0-09).
+	var reviews []ghReviewResp
+	revURL := fmt.Sprintf("%s/repos/%s/%s/pulls/%d/reviews?per_page=100",
+		c.baseURL(), url.PathEscape(c.Owner), url.PathEscape(c.Repo), prNumber)
+	for page := 1; ; page++ {
+		if page > maxReviewPages {
+			return failClosed, oath.NewGateError(
+				oath.StatusInconclusive,
+				oath.ReasonInfraFault,
+				fmt.Sprintf("forge/github: PR #%d reviews exceeded hard pagination cap (%d pages)", prNumber, maxReviewPages),
+				false,
+				nil,
+			)
+		}
+		revCode, revHeaders, revData, err := c.doJSONWithHeaders(ctx, http.MethodGet, revURL, nil)
+		if err != nil {
+			return failClosed, fmt.Errorf("forge/github: fetch PR #%d reviews page %d: %w", prNumber, page, err)
+		}
+		if revCode != http.StatusOK {
+			return failClosed, fmt.Errorf("forge/github: fetch PR #%d reviews page %d returned HTTP %d", prNumber, page, revCode)
+		}
+		var pageReviews []ghReviewResp
+		if err := rejectDuplicateJSONAndDecode(revData, &pageReviews); err != nil {
+			return failClosed, fmt.Errorf("forge/github: decode PR #%d reviews page %d: %w", prNumber, page, err)
+		}
+		reviews = append(reviews, pageReviews...)
+
+		nextURL, hasNext, err := parseNextLinkURL(revHeaders.Get("Link"), c.baseURL())
+		if err != nil {
+			return failClosed, fmt.Errorf("forge/github: PR #%d reviews pagination: %w", prNumber, err)
+		}
+		if !hasNext {
+			break
+		}
+		revURL = nextURL
+	}
+
+	now := c.nowUTC()
+	signerByPrincipal := make(map[string]oath.SignerIdentity, len(allowedSigners))
+	for _, s := range allowedSigners {
+		if s.Revoked {
+			continue
+		}
+		if s.ValidAfter != nil && now.Before(*s.ValidAfter) {
+			continue
+		}
+		if s.ValidBefore != nil && !now.Before(*s.ValidBefore) {
+			continue
+		}
+		signerByPrincipal[strings.ToLower(strings.TrimSpace(s.Principal))] = s
+	}
+
+	latest := make(map[string]ghReviewResp)
+	revCounts := make(map[string]oath.Counter)
+	type reviewFingerprint struct {
+		ID       int64  `json:"id"`
+		Actor    string `json:"actor"`
+		State    string `json:"state"`
+		CommitID string `json:"commit_id"`
+		BodyHash string `json:"body_hash"`
+	}
+	var fingerprints []reviewFingerprint
+	for _, r := range reviews {
+		if r.State == "COMMENTED" {
+			continue
+		}
+		login := strings.ToLower(strings.TrimSpace(r.User.Login))
+		if login == "" {
+			continue
+		}
+		bh := sha256.Sum256([]byte(r.Body))
+		fingerprints = append(fingerprints, reviewFingerprint{
+			ID:       r.ID,
+			Actor:    login,
+			State:    r.State,
+			CommitID: strings.ToLower(r.CommitID),
+			BodyHash: hex.EncodeToString(bh[:]),
+		})
+		revCounts[login]++
+		prev, exists := latest[login]
+		if !exists || r.SubmittedAt.After(prev.SubmittedAt) || (r.SubmittedAt.Equal(prev.SubmittedAt) && r.ID > prev.ID) {
+			latest[login] = r
+		}
+	}
+	sort.Slice(fingerprints, func(i, j int) bool {
+		if fingerprints[i].ID != fingerprints[j].ID {
+			return fingerprints[i].ID < fingerprints[j].ID
+		}
+		return fingerprints[i].Actor < fingerprints[j].Actor
+	})
+
+	var logins []string
+	for login := range latest {
+		logins = append(logins, login)
+	}
+	sort.Strings(logins)
+
+	projectID := fmt.Sprintf("github.com/%s/%s", c.Owner, c.Repo)
+	prAuthor := strings.ToLower(strings.TrimSpace(pr.User.Login))
+	var records []oath.AssignmentRecord
+
+	for _, login := range logins {
+		r := latest[login]
+		signer, authorized := signerByPrincipal[login]
+		role := "unknown"
+		if authorized {
+			role = signer.Role
+		}
+
+		blk, hasSpecBlk, blkErr := parseSpecAssignmentBlock(r.Body)
+		if blkErr != nil {
+			return failClosed, blkErr
+		}
+		if hasSpecBlk {
+			state := oath.AssignmentPending
+			switch r.State {
+			case "APPROVED":
+				commitMatchesHead := r.CommitID != "" && strings.EqualFold(r.CommitID, pr.Head.SHA)
+				if commitMatchesHead && authorized && login != prAuthor && (role == "maintainer" || role == "owner" || role == "publisher" || role == "security") {
+					state = oath.AssignmentApproved
+				}
+			case "CHANGES_REQUESTED", "DISMISSED":
+				state = oath.AssignmentWithdrawn
+			}
+			revNum := revCounts[login]
+			var pred *oath.Counter
+			if revNum > 1 {
+				p := revNum - 1
+				pred = &p
+			}
+			scope := strings.TrimSpace(blk.Scope)
+			if scope == "" {
+				scope = targetRef
+			}
+			records = append(records, oath.AssignmentRecord{
+				Key: oath.AssignmentKey{
+					Provider:  "github",
+					ProjectID: projectID,
+					TargetRef: targetRef,
+					ChangeID:  fmt.Sprintf("pr-%d/spec/%s", prNumber, login),
+				},
+				Scope:                scope,
+				Revision:             revNum,
+				PredecessorRevision:  pred,
+				State:                state,
+				Actor:                r.User.Login,
+				ActorRole:            role,
+				EventID:              fmt.Sprintf("gh-review-%d-%d", prNumber, r.ID),
+				ParentSpecDigest:     strings.TrimSpace(blk.ParentSpecDigest),
+				ProposalDigest:       strings.TrimSpace(blk.ProposalDigest),
+				EffectiveSpecDigest:  strings.TrimSpace(blk.EffectiveSpecDigest),
+				CanonicalDeltaDigest: strings.TrimSpace(blk.CanonicalDeltaDigest),
+				RenderedRevisionHash: strings.TrimSpace(blk.RenderedRevisionHash),
+				AuthorizationProof:   strings.TrimSpace(blk.AuthorizationProof),
+				RecordedAt:           r.SubmittedAt,
+			})
+			continue
+		}
+
+		if r.State == "CHANGES_REQUESTED" {
+			revNum := revCounts[login]
+			var pred *oath.Counter
+			if revNum > 1 {
+				p := revNum - 1
+				pred = &p
+			}
+			records = append(records, oath.AssignmentRecord{
+				Key: oath.AssignmentKey{
+					Provider:  "github",
+					ProjectID: projectID,
+					TargetRef: targetRef,
+					ChangeID:  fmt.Sprintf("pr-%d/review/%s", prNumber, login),
+				},
+				Scope:               targetRef,
+				Revision:            revNum,
+				PredecessorRevision: pred,
+				State:               oath.AssignmentPending,
+				Actor:               r.User.Login,
+				ActorRole:           role,
+				EventID:             fmt.Sprintf("gh-review-%d-%d", prNumber, r.ID),
+				ParentSpecDigest:    pr.Base.SHA,
+				ProposalDigest:      pr.Head.SHA,
+				RecordedAt:          r.SubmittedAt,
+			})
+		}
+	}
+
+	snapSum, err := receipt.SHA256Canonical(struct {
+		PRNumber     int                     `json:"pr_number"`
+		HeadSHA      string                  `json:"head_sha"`
+		BaseSHA      string                  `json:"base_sha"`
+		Fingerprints []reviewFingerprint     `json:"fingerprints"`
+		Records      []oath.AssignmentRecord `json:"records"`
+	}{
+		PRNumber:     prNumber,
+		HeadSHA:      strings.ToLower(pr.Head.SHA),
+		BaseSHA:      strings.ToLower(pr.Base.SHA),
+		Fingerprints: fingerprints,
+		Records:      records,
+	})
+	if err != nil {
+		return failClosed, fmt.Errorf("forge/github: hash transition snapshot: %w", err)
+	}
+
+	return oath.AssignmentSnapshot{
+		SnapshotID:          "gh-pr-" + snapSum[:16],
+		AuthoritativeLookup: true,
+		AuthoritativeAbsent: len(records) == 0,
+		Assignments:         records,
+	}, nil
+}
+
 type ghGraphQLRequest struct {
 	Query     string         `json:"query"`
 	Variables map[string]any `json:"variables,omitempty"`
@@ -860,14 +1189,42 @@ func (c *GitHubClient) PublishUpdateRefs(ctx context.Context, req UpdateRefsRequ
 	}
 	if len(resp.Errors) > 0 {
 		msgs := make([]string, 0, len(resp.Errors))
+		isStaleCAS := false
+		isAuthOrPerm := false
 		for _, e := range resp.Errors {
 			msgs = append(msgs, e.Message)
+			low := strings.ToLower(e.Message)
+			switch {
+			case strings.Contains(low, "forbidden"), strings.Contains(low, "unauthorized"), strings.Contains(low, "permission"), strings.Contains(low, "protected branch"), strings.Contains(low, "not authorized"), strings.Contains(low, "bad credentials"):
+				isAuthOrPerm = true
+			case strings.Contains(low, "expected"), strings.Contains(low, "beforeoid"), strings.Contains(low, "stale"), strings.Contains(low, "fast-forward"), strings.Contains(low, "non-fast-forward"), strings.Contains(low, "conflict"), strings.Contains(low, "already exists"), strings.Contains(low, "out of date"):
+				isStaleCAS = true
+			}
+		}
+		joined := strings.Join(msgs, "; ")
+		if isAuthOrPerm {
+			return nil, oath.NewGateError(
+				oath.StatusPolicyViolation,
+				oath.ReasonWriterNotQualified,
+				fmt.Sprintf("github updateRefs authorization/policy error: %s", joined),
+				false,
+				nil,
+			)
+		}
+		if isStaleCAS {
+			return nil, oath.NewGateError(
+				oath.StatusStale,
+				oath.ReasonHeadAdvanced,
+				fmt.Sprintf("github updateRefs CAS/stale error: %s", joined),
+				true,
+				nil,
+			)
 		}
 		return nil, oath.NewGateError(
-			oath.StatusStale,
-			oath.ReasonHeadAdvanced,
-			fmt.Sprintf("github updateRefs GraphQL error: %s", strings.Join(msgs, "; ")),
-			true,
+			oath.StatusInconclusive,
+			oath.ReasonInfraFault,
+			fmt.Sprintf("github updateRefs GraphQL error: %s", joined),
+			false,
 			nil,
 		)
 	}

@@ -209,7 +209,7 @@ func cmdProbe(args []string, stdout, stderr io.Writer) int {
 		sum.Qualified = false
 		sum.Mode = oath.ModeObserve
 	}
-	if *requireQualified && !sum.Qualified {
+	if *requireQualified && !sum.Qualified && sum.Status != oath.StatusPolicyViolation {
 		sum.Status = oath.StatusInconclusive
 		if len(sum.CompetingWritePaths) > 0 {
 			sum.Reason = oath.ReasonCompetingWritePath

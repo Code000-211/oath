@@ -5,6 +5,8 @@ name: oath-observe
 #   - Every third-party action is pinned by full 40-hex commit SHA.
 #   - bin/oath is built ONCE strictly from the protected base commit using a
 #     pinned Go toolchain version (avoiding redundant multi-job rebuilds/checkouts).
+#   - Local refs/heads/<base_ref> is refreshed via ephemeral auth header without
+#     persisting credentials to .git/config (supports private repos and avoids detached-HEAD errors).
 #   - Candidate commit objects are fetched without checking them out into the
 #     trusted build tree; preflight uses --classify-only (zero candidate code execution).
 #   - Zero write permissions, zero signing keys, zero publish authority.
@@ -37,18 +39,31 @@ jobs:
           fetch-depth: 0
           persist-credentials: false
 
-      - name: Fetch candidate commit object (full history for ancestry, never checked out)
+      - name: Refresh base branch ref and fetch candidate commit object (never checked out)
         env:
           EVENT_NAME: ${{ github.event_name }}
+          BASE_REF: ${{ github.event.pull_request.base.ref || github.ref_name }}
           PR_NUM: ${{ github.event.pull_request.number }}
           CAND_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           set -euo pipefail
+          AUTH_HDR="$(printf 'x-access-token:%s' "$GITHUB_TOKEN" | base64 | tr -d '\n')"
+          GIT_CONFIG_COUNT=1 \
+          GIT_CONFIG_KEY_0="http.${GITHUB_SERVER_URL}/.extraheader" \
+          GIT_CONFIG_VALUE_0="AUTHORIZATION: basic ${AUTH_HDR}" \
+            git fetch --no-tags origin "+refs/heads/${BASE_REF}:refs/heads/${BASE_REF}"
           if [ "$EVENT_NAME" = "pull_request" ]; then
-            git fetch --no-tags origin "refs/pull/${PR_NUM}/head"
+            GIT_CONFIG_COUNT=1 \
+            GIT_CONFIG_KEY_0="http.${GITHUB_SERVER_URL}/.extraheader" \
+            GIT_CONFIG_VALUE_0="AUTHORIZATION: basic ${AUTH_HDR}" \
+              git fetch --no-tags origin "refs/pull/${PR_NUM}/head"
             test "$(git rev-parse FETCH_HEAD)" = "$CAND_SHA"
           else
-            git fetch --no-tags origin "$CAND_SHA"
+            GIT_CONFIG_COUNT=1 \
+            GIT_CONFIG_KEY_0="http.${GITHUB_SERVER_URL}/.extraheader" \
+            GIT_CONFIG_VALUE_0="AUTHORIZATION: basic ${AUTH_HDR}" \
+              git fetch --no-tags origin "$CAND_SHA"
           fi
 
       - name: Setup pinned Go toolchain (cache disabled per R62)
