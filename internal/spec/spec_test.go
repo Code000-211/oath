@@ -567,6 +567,51 @@ func TestSpecAuditRegressions_P0_26_P1_13(t *testing.T) {
 	if _, err := parseSMTLibExprs("sat_query", rq.PremiseSATQuery); err != nil {
 		t.Fatalf("PremiseSATQuery is not valid SMT-LIB 2.7: %v\n%s", err, rq.PremiseSATQuery)
 	}
+	// P1-R3-01: (set-logic ...) MUST appear strictly BEFORE (declare-const ...) per SMT-LIB 2.7.
+	if idxLogic, idxDecl := strings.Index(rq.EquivalenceQuery, "(set-logic QF_LIA)"), strings.Index(rq.EquivalenceQuery, "(declare-const x Int)"); idxLogic < 0 || idxDecl < 0 || idxLogic >= idxDecl {
+		t.Fatalf("P1-R3-01: (set-logic) must precede (declare-const) in EquivalenceQuery:\n%s", rq.EquivalenceQuery)
+	}
+	if idxLogic, idxDecl := strings.Index(rq.PremiseSATQuery, "(set-logic QF_LIA)"), strings.Index(rq.PremiseSATQuery, "(declare-const x Int)"); idxLogic < 0 || idxDecl < 0 || idxLogic >= idxDecl {
+		t.Fatalf("P1-R3-01: (set-logic) must precede (declare-const) in PremiseSATQuery:\n%s", rq.PremiseSATQuery)
+	}
+	// Combined (set-logic ...) + (assert ...) domain splits cleanly around sigStr.
+	rqCombo, err := GenerateRoundtripQueries(RoundtripInput{
+		LeafID:                             "leaf-a",
+		SharedSignature:                    "(declare-const x Int)",
+		Domain:                             "(set-logic QF_LIA)\n(assert (>= x 0))",
+		OriginalFormulaBytes:               []byte("(> x 0)"),
+		BlindBacktranslation:               "x is strictly positive",
+		OriginalExcludedFromReconstruction: true,
+		ReconstructedFormulaBytes:          []byte("(> x 0)"),
+		RequiredStatementIDs:               []string{"stmt-1"},
+		StatementMappings: []StatementMapping{
+			{StatementID: "stmt-1", NodeID: "leaf-a", FormulaTerm: "(> x 0)", Kind: "guarantee"},
+		},
+	})
+	if err != nil {
+		t.Fatalf("combined set-logic + assert domain failed: %v", err)
+	}
+	iLogic := strings.Index(rqCombo.EquivalenceQuery, "(set-logic QF_LIA)")
+	iDecl := strings.Index(rqCombo.EquivalenceQuery, "(declare-const x Int)")
+	iDomAssert := strings.Index(rqCombo.EquivalenceQuery, "(assert (>= x 0))")
+	if !(iLogic >= 0 && iLogic < iDecl && iDecl < iDomAssert) {
+		t.Fatalf("expected set-logic < declare-const < domain-assert, got:\n%s", rqCombo.EquivalenceQuery)
+	}
+	// Duplicate (set-logic ...) rejected fail-closed.
+	_, dupLogicErr := GenerateRoundtripQueries(RoundtripInput{
+		LeafID:                             "leaf-a",
+		SharedSignature:                    "(declare-const x Int)",
+		Domain:                             "(set-logic QF_LIA)\n(set-logic QF_NIA)",
+		OriginalFormulaBytes:               []byte("(> x 0)"),
+		BlindBacktranslation:               "x is positive",
+		OriginalExcludedFromReconstruction: true,
+		ReconstructedFormulaBytes:          []byte("(> x 0)"),
+		RequiredStatementIDs:               []string{"stmt-1"},
+		StatementMappings: []StatementMapping{
+			{StatementID: "stmt-1", NodeID: "leaf-a", FormulaTerm: "(> x 0)", Kind: "guarantee"},
+		},
+	})
+	assertGateErr(t, dupLogicErr, oath.StatusPolicyViolation, oath.ReasonInvalidSignatureOrSchema)
 }
 
 func errOf(_ any, err error) error { return err }

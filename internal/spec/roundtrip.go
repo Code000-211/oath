@@ -198,7 +198,7 @@ func GenerateRoundtripQueries(in RoundtripInput) (*RoundtripQueries, error) {
 	if err != nil {
 		return nil, err
 	}
-	domStr, err := validateDomain(in.Domain)
+	logicStmt, domBody, err := validateDomain(in.Domain)
 	if err != nil {
 		return nil, err
 	}
@@ -231,6 +231,8 @@ func GenerateRoundtripQueries(in RoundtripInput) (*RoundtripQueries, error) {
 	}
 
 	// Synthesize deterministic equivalence query: (not (= orig recon)) -> UNSAT.
+	// Per SMT-LIB 2.7 §4.1.2/§4.2.1, (set-logic ...) MUST appear at most once and
+	// strictly BEFORE all declare-*/define-*/assert commands (P1-R3-01).
 	var eqBuf strings.Builder
 	eqBuf.WriteString("; ")
 	eqBuf.WriteString(RoundtripGeneratorVersion)
@@ -238,10 +240,16 @@ func GenerateRoundtripQueries(in RoundtripInput) (*RoundtripQueries, error) {
 	eqBuf.WriteString("; leaf: ")
 	eqBuf.WriteString(sanitizeComment(in.LeafID))
 	eqBuf.WriteString("\n")
+	if logicStmt != "" {
+		eqBuf.WriteString(logicStmt)
+		eqBuf.WriteString("\n")
+	}
 	eqBuf.WriteString(sigStr)
 	eqBuf.WriteString("\n")
-	eqBuf.WriteString(domStr)
-	eqBuf.WriteString("\n")
+	if domBody != "" {
+		eqBuf.WriteString(domBody)
+		eqBuf.WriteString("\n")
+	}
 	eqBuf.WriteString("(define-fun _oath_orig () Bool\n  ")
 	eqBuf.WriteString(origStr)
 	eqBuf.WriteString("\n)\n")
@@ -260,10 +268,16 @@ func GenerateRoundtripQueries(in RoundtripInput) (*RoundtripQueries, error) {
 	satBuf.WriteString("; leaf: ")
 	satBuf.WriteString(sanitizeComment(in.LeafID))
 	satBuf.WriteString("\n")
+	if logicStmt != "" {
+		satBuf.WriteString(logicStmt)
+		satBuf.WriteString("\n")
+	}
 	satBuf.WriteString(sigStr)
 	satBuf.WriteString("\n")
-	satBuf.WriteString(domStr)
-	satBuf.WriteString("\n")
+	if domBody != "" {
+		satBuf.WriteString(domBody)
+		satBuf.WriteString("\n")
+	}
 	satBuf.WriteString("(assert\n  ")
 	satBuf.WriteString(premiseStr)
 	satBuf.WriteString("\n)\n")
@@ -275,6 +289,13 @@ func GenerateRoundtripQueries(in RoundtripInput) (*RoundtripQueries, error) {
 	sort.Slice(mappingsCopy, func(i, j int) bool {
 		return mappingsCopy[i].StatementID < mappingsCopy[j].StatementID
 	})
+	domCanon := logicStmt
+	if domBody != "" {
+		if domCanon != "" {
+			domCanon += "\n"
+		}
+		domCanon += domBody
+	}
 	inputDigest, err := receipt.SHA256Canonical(struct {
 		Generator string             `json:"generator"`
 		LeafID    string             `json:"leaf_id"`
@@ -288,7 +309,7 @@ func GenerateRoundtripQueries(in RoundtripInput) (*RoundtripQueries, error) {
 		Generator: RoundtripGeneratorVersion,
 		LeafID:    in.LeafID,
 		Signature: sigStr,
-		Domain:    domStr,
+		Domain:    domCanon,
 		OrigSHA:   sha256Hex(in.OriginalFormulaBytes),
 		ReconSHA:  sha256Hex(in.ReconstructedFormulaBytes),
 		PremSHA:   sha256Hex([]byte(premiseStr)),
@@ -369,55 +390,73 @@ func validateSharedSignature(raw string) (string, error) {
 	return s, nil
 }
 
-func validateDomain(raw string) (string, error) {
+func validateDomain(raw string) (string, string, error) {
 	if !utf8.ValidString(raw) {
-		return "", oath.NewGateError(oath.StatusPolicyViolation, oath.ReasonInvalidSignatureOrSchema, "domain must be valid UTF-8", false, nil)
+		return "", "", oath.NewGateError(oath.StatusPolicyViolation, oath.ReasonInvalidSignatureOrSchema, "domain must be valid UTF-8", false, nil)
 	}
 	s := strings.TrimSpace(raw)
 	if s == "" || strings.IndexByte(s, 0) >= 0 {
-		return "", oath.NewGateError(oath.StatusPolicyViolation, oath.ReasonInvalidSignatureOrSchema, "domain must not be empty or contain NUL bytes", false, nil)
+		return "", "", oath.NewGateError(oath.StatusPolicyViolation, oath.ReasonInvalidSignatureOrSchema, "domain must not be empty or contain NUL bytes", false, nil)
 	}
 	exprs, err := parseSMTLibExprs("domain", s)
 	if err != nil {
-		return "", err
+		return "", "", err
 	}
 	if len(exprs) == 0 {
-		return "", oath.NewGateError(oath.StatusPolicyViolation, oath.ReasonInvalidSignatureOrSchema, "domain must contain at least one declaration, assertion, or logic identifier", false, nil)
+		return "", "", oath.NewGateError(oath.StatusPolicyViolation, oath.ReasonInvalidSignatureOrSchema, "domain must contain at least one declaration, assertion, or logic identifier", false, nil)
 	}
 	// Permit a single bare SMT-LIB logic identifier symbol (e.g., "QF_LIA") and
-	// normalize it to valid SMT-LIB 2.7 `(set-logic <ident>)` syntax (P1-R2-02).
+	// normalize it to valid SMT-LIB 2.7 `(set-logic <ident>)` syntax (P1-R2-02, P1-R3-01).
 	if len(exprs) == 1 && !exprs[0].isList && !exprs[0].isStr && isBareLogicIdent(exprs[0].atom) {
-		return "(set-logic " + exprs[0].atom + ")", nil
+		return "(set-logic " + exprs[0].atom + ")", "", nil
 	}
+	var logicStmt string
+	var bodyParts []string
 	for _, expr := range exprs {
 		if !expr.isList || len(expr.list) < 2 || expr.list[0].isList || expr.list[0].isStr {
-			return "", oath.NewGateError(oath.StatusPolicyViolation, oath.ReasonPolicyViolation, "domain entries must be safe SMT-LIB declaration, set-logic, or assert commands", false, nil)
+			return "", "", oath.NewGateError(oath.StatusPolicyViolation, oath.ReasonPolicyViolation, "domain entries must be safe SMT-LIB declaration, set-logic, or assert commands", false, nil)
 		}
 		head := canonicalSMTSymbol(expr.list[0].atom)
 		if head == "set-logic" {
-			if len(expr.list) != 2 || expr.list[1].isList || expr.list[1].isStr || !isBareLogicIdent(expr.list[1].atom) {
-				return "", oath.NewGateError(oath.StatusPolicyViolation, oath.ReasonInvalidSignatureOrSchema, "domain (set-logic ...) must take a single valid SMT-LIB logic identifier", false, nil)
+			if logicStmt != "" {
+				return "", "", oath.NewGateError(oath.StatusPolicyViolation, oath.ReasonInvalidSignatureOrSchema, "domain must contain at most one (set-logic ...) command", false, nil)
 			}
+			if len(expr.list) != 2 || expr.list[1].isList || expr.list[1].isStr || !isBareLogicIdent(expr.list[1].atom) {
+				return "", "", oath.NewGateError(oath.StatusPolicyViolation, oath.ReasonInvalidSignatureOrSchema, "domain (set-logic ...) must take a single valid SMT-LIB logic identifier", false, nil)
+			}
+			logicStmt = "(set-logic " + expr.list[1].atom + ")"
 			continue
 		}
 		if !allowedDomainHeads[head] {
-			return "", oath.NewGateError(oath.StatusPolicyViolation, oath.ReasonPolicyViolation, fmt.Sprintf("domain contains disallowed command %q", head), false, nil)
+			return "", "", oath.NewGateError(oath.StatusPolicyViolation, oath.ReasonPolicyViolation, fmt.Sprintf("domain contains disallowed command %q", head), false, nil)
 		}
 		if head == "assert" {
 			if len(expr.list) != 2 {
-				return "", oath.NewGateError(oath.StatusPolicyViolation, oath.ReasonInvalidSignatureOrSchema, "domain (assert ...) must have exactly one body term", false, nil)
+				return "", "", oath.NewGateError(oath.StatusPolicyViolation, oath.ReasonInvalidSignatureOrSchema, "domain (assert ...) must have exactly one body term", false, nil)
 			}
 			if isTrivialContradiction(expr.list[1]) {
-				return "", oath.NewGateError(oath.StatusPolicyViolation, oath.ReasonPolicyViolation, "domain must not assert a trivial contradiction", false, nil)
+				return "", "", oath.NewGateError(oath.StatusPolicyViolation, oath.ReasonPolicyViolation, "domain must not assert a trivial contradiction", false, nil)
 			}
 		}
 		for _, arg := range expr.list[1:] {
 			if err := rejectCommandHeads("domain", arg); err != nil {
-				return "", err
+				return "", "", err
 			}
 		}
+		bodyParts = append(bodyParts, renderSMTExpr(expr))
 	}
-	return s, nil
+	return logicStmt, strings.Join(bodyParts, "\n"), nil
+}
+
+func renderSMTExpr(e smtExpr) string {
+	if !e.isList {
+		return e.atom
+	}
+	parts := make([]string, len(e.list))
+	for i, child := range e.list {
+		parts[i] = renderSMTExpr(child)
+	}
+	return "(" + strings.Join(parts, " ") + ")"
 }
 
 func isBareLogicIdent(s string) bool {
