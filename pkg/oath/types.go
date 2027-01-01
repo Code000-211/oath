@@ -689,6 +689,8 @@ type AuditRecord struct {
 	AuditID         string    `json:"audit_id"`
 	IntegrityDigest string    `json:"integrity_digest"`
 	ByteSize        Counter   `json:"byte_size"`
+	StoredDigest    string    `json:"stored_digest,omitempty"`
+	StoredByteSize  Counter   `json:"stored_byte_size,omitempty"`
 	Truncated       bool      `json:"truncated"`
 	RetentionPolicy string    `json:"retention_policy"`
 	ReasonCode      string    `json:"reason_code"`

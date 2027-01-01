@@ -264,6 +264,14 @@ jobs:
             fi
           done < <(CGO_ENABLED=0 GOTOOLCHAIN=local go list -f '{{if or .TestGoFiles .XTestGoFiles}}{{.ImportPath}}{{end}}' ./...)
 
+          # R52: Quarantine raw failure diagnostics strictly on the external durable store
+          # (never inside the repository checkout or uploaded workflow artifacts).
+          AUDIT_ARGS=()
+          if [ -n "${OATH_DURABLE_STATE_DIR}" ]; then
+            mkdir -p -m 0700 "${OATH_DURABLE_STATE_DIR}/audit"
+            AUDIT_ARGS=(--audit-dir "${OATH_DURABLE_STATE_DIR}/audit")
+          fi
+
           ./bin/oath attest \
             --repo . \
             --base "$BASE_SHA" \
@@ -271,6 +279,7 @@ jobs:
             --key .oath-run/keys/verifier.pem \
             --key-id "${OATH_VERIFIER_KEY_ID:-ci-verifier}" \
             --scheduler-state "${STATE_DIR}/scheduler.json" \
+            "${AUDIT_ARGS[@]}" \
             "${PKG_ARGS[@]}" \
             --no-cache \
             --out .oath-run/outcomes/gotest.dsse.json \
@@ -302,6 +311,11 @@ jobs:
           else
             RECEIPT_ARGS=(--out-receipt .oath-run/admission-receipt.unsigned.json)
           fi
+          AUDIT_ARGS=()
+          if [ -n "${OATH_DURABLE_STATE_DIR}" ]; then
+            mkdir -p -m 0700 "${OATH_DURABLE_STATE_DIR}/audit"
+            AUDIT_ARGS=(--audit-dir "${OATH_DURABLE_STATE_DIR}/audit")
+          fi
           ./bin/oath gate \
             --mode B2 \
             --repo . \
@@ -314,6 +328,7 @@ jobs:
             --out-assignments .oath-run/assignments.json \
             --outcomes-dir .oath-run/outcomes \
             --binding-store "${STATE_DIR}/binding-store.json" \
+            "${AUDIT_ARGS[@]}" \
             --no-cache \
             "${RECEIPT_ARGS[@]}" \
             --out-eval .oath-run/gate-eval.json \

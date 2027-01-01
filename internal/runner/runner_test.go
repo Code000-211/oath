@@ -851,4 +851,89 @@ func TestGroupScheduler_RogueWorkerPostSealAndPersistence(t *testing.T) {
 	if ps2.WorkersUsed() != 1 {
 		t.Fatalf("expected WorkersUsed=1 after reopen, got %d", ps2.WorkersUsed())
 	}
+
+	// 4. Strictly read-only LoadSchedulerSnapshot works on a 0500 read-only dir with zero .lock creation
+	//    and preserves colon-containing ProjectIDs without delimiter ambiguity.
+	roDir := t.TempDir()
+	roState := filepath.Join(roDir, "scheduler.json")
+	ps3, err := NewPersistentGroupScheduler(roState, 1, 4)
+	if err != nil {
+		t.Fatalf("NewPersistentGroupScheduler 3: %v", err)
+	}
+	colonKey := GroupKey{
+		ProjectID:            "org:team:repo",
+		EffectiveInputDigest: "sha256:colon-test",
+		Profile:              "go",
+		Purpose:              "ci",
+		Group:                "g-colon",
+	}
+	if _, _, err := ps3.Plan(colonKey, "run-colon-1", "w1"); err != nil {
+		t.Fatal(err)
+	}
+	if err := ps3.CompleteAttempt(colonKey, "run-colon-1", &oath.RunResult{
+		RunID:            "run-colon-1",
+		DomainVerdict:    oath.VerdictFail,
+		RawStdout:        []byte("SECRET_RAW_STDOUT_999"),
+		RawStderr:        []byte("SECRET_RAW_STDERR_999"),
+		InfraFaultReason: "SECRET_INFRA_REASON_999",
+		ObservedCases: []oath.ObservedCase{{
+			ID:         "pkg/TestFail",
+			Status:     oath.CaseFail,
+			Diagnostic: "SECRET_DIAG_999",
+		}},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	// P2-P1-3: scheduler.json on disk MUST NOT contain raw stdout/stderr/infra/case diagnostics!
+	rawSchedDisk, err := os.ReadFile(roState)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, secret := range []string{"SECRET_RAW_STDOUT_999", "SECRET_RAW_STDERR_999", "SECRET_INFRA_REASON_999", "SECRET_DIAG_999"} {
+		if strings.Contains(string(rawSchedDisk), secret) {
+			t.Fatalf("P2-P1-3 REGRESSION: scheduler.json on disk leaked %q!", secret)
+		}
+	}
+	_ = os.Remove(roState + ".lock")
+	if err := os.Chmod(roDir, 0o500); err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = os.Chmod(roDir, 0o700) }()
+
+	recs, pfs, err := LoadSchedulerSnapshot(roState)
+	if err != nil {
+		t.Fatalf("LoadSchedulerSnapshot on read-only dir failed: %v", err)
+	}
+	if _, statErr := os.Lstat(roState + ".lock"); !os.IsNotExist(statErr) {
+		t.Fatal("LoadSchedulerSnapshot unexpectedly created a .lock file")
+	}
+	if len(recs) != 1 || len(pfs) != 1 {
+		t.Fatalf("expected 1 group and 1 persistent failure, got recs=%d pfs=%d", len(recs), len(pfs))
+	}
+	if pfs[0].ProjectID != "org:team:repo" || pfs[0].EffectiveInputDigest != "sha256:colon-test" || pfs[0].OriginatingRunID != "run-colon-1" {
+		t.Fatalf("unexpected typed PersistentFailureRecord: %+v", pfs[0])
+	}
+	if res := recs[0].Attempts[0].Result; res == nil || len(res.RawStdout) != 0 || len(res.RawStderr) != 0 || res.ObservedCases[0].Diagnostic != "" || strings.Contains(res.InfraFaultReason, "SECRET") {
+		t.Fatalf("P2-P1-3 REGRESSION: LoadSchedulerSnapshot exposed raw diagnostics: %+v", res)
+	}
+
+	// Symlink scheduler state AND symlinked ancestor rejected fail-closed (P2-P0-1).
+	symDir := t.TempDir()
+	symState := filepath.Join(symDir, "sym-sched.json")
+	if err := os.Symlink(roState, symState); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := LoadSchedulerSnapshot(symState); err == nil {
+		t.Fatal("expected LoadSchedulerSnapshot to reject symlink scheduler state")
+	}
+	symParent := filepath.Join(symDir, "sym-parent")
+	if err := os.Symlink(roDir, symParent); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := LoadSchedulerSnapshot(filepath.Join(symParent, "scheduler.json")); err == nil {
+		t.Fatal("P2-P0-1 REGRESSION: LoadSchedulerSnapshot allowed symlinked ancestor")
+	}
+	if _, err := NewPersistentGroupScheduler(filepath.Join(symParent, "new-sched.json"), 1, 2); err == nil {
+		t.Fatal("P2-P0-1 REGRESSION: NewPersistentGroupScheduler allowed symlinked ancestor")
+	}
 }

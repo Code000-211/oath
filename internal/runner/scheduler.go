@@ -1,19 +1,25 @@
 package runner
 
 import (
+	"bytes"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"sort"
+	"strings"
 	"sync"
 	"syscall"
 
 	"github.com/Code000-211/oath/internal/receipt"
 	"github.com/Code000-211/oath/pkg/oath"
 )
+
+const maxSchedulerStateFileBytes = 64 << 20
 
 // AttemptState represents the lifecycle state of a single execution attempt.
 type AttemptState string
@@ -110,6 +116,9 @@ func NewPersistentGroupScheduler(path string, maxInfraRetries, globalWorkerBudge
 	if err != nil {
 		return nil, fmt.Errorf("resolve scheduler path: %w", err)
 	}
+	if err := checkNoSymlinkSchedulerAncestors(absPath); err != nil {
+		return nil, err
+	}
 	if err := os.MkdirAll(filepath.Dir(absPath), 0o700); err != nil {
 		return nil, fmt.Errorf("create scheduler state directory: %w", err)
 	}
@@ -200,15 +209,36 @@ type persistedRunResult struct {
 	DomainVerdict         oath.DomainVerdict   `json:"domain_verdict"`
 }
 
+func sanitizePersistedCases(in []oath.ObservedCase) []oath.ObservedCase {
+	if len(in) == 0 {
+		return nil
+	}
+	out := make([]oath.ObservedCase, len(in))
+	for i, oc := range in {
+		oc.Diagnostic = "" // R52: raw diagnostics belong strictly in private --audit-dir, never scheduler.json.
+		out[i] = oc
+	}
+	return out
+}
+
+func safeOptionalReason(s string) string {
+	if strings.TrimSpace(s) == "" {
+		return ""
+	}
+	return oath.SafeReasonCode(s)
+}
+
 func toPersistedResult(r *oath.RunResult) *persistedRunResult {
 	if r == nil {
 		return nil
 	}
 	var errVal *string
 	if r.ExecutionError.Value != nil {
-		v := *r.ExecutionError.Value
+		v := oath.SafeReasonCode(*r.ExecutionError.Value)
 		errVal = &v
 	}
+	// R52 (P2-P1-3): NEVER persist RawStdout, RawStderr, raw InfraFaultReason, or
+	// ObservedCases[*].Diagnostic into scheduler.json; raw logs belong strictly in --audit-dir.
 	return &persistedRunResult{
 		RunID:                 r.RunID,
 		ExitCode:              r.ExitCode,
@@ -216,13 +246,13 @@ func toPersistedResult(r *oath.RunResult) *persistedRunResult {
 		StreamTruncated:       r.StreamTruncated,
 		StreamClosedCleanly:   r.StreamClosedCleanly,
 		InfraFault:            r.InfraFault,
-		InfraFaultReason:      r.InfraFaultReason,
+		InfraFaultReason:      safeOptionalReason(r.InfraFaultReason),
 		EnvironmentDigest:     r.EnvironmentDigest,
 		InvocationDigest:      r.InvocationDigest,
 		CommandDigest:         r.CommandDigest,
-		RawStdout:             append([]byte(nil), r.RawStdout...),
-		RawStderr:             append([]byte(nil), r.RawStderr...),
-		ObservedCases:         append([]oath.ObservedCase(nil), r.ObservedCases...),
+		RawStdout:             nil,
+		RawStderr:             nil,
+		ObservedCases:         sanitizePersistedCases(r.ObservedCases),
 		CaseClaimLinks:        append([]oath.CaseClaimLink(nil), r.CaseClaimLinks...),
 		UnmappedClaims:        append([]string(nil), r.UnmappedClaims...),
 		ExecutionErrorPresent: r.ExecutionError.Present,
@@ -237,9 +267,11 @@ func fromPersistedResult(p *persistedRunResult) *oath.RunResult {
 	}
 	var errVal *string
 	if p.ExecutionErrorValue != nil {
-		v := *p.ExecutionErrorValue
+		v := oath.SafeReasonCode(*p.ExecutionErrorValue)
 		errVal = &v
 	}
+	// R52 (P2-P1-3): Scrub raw logs/diagnostics on load as well so even legacy
+	// scheduler.json files cannot expose raw logs through LoadSchedulerSnapshot.
 	return &oath.RunResult{
 		RunID:               p.RunID,
 		ExitCode:            p.ExitCode,
@@ -247,13 +279,13 @@ func fromPersistedResult(p *persistedRunResult) *oath.RunResult {
 		StreamTruncated:     p.StreamTruncated,
 		StreamClosedCleanly: p.StreamClosedCleanly,
 		InfraFault:          p.InfraFault,
-		InfraFaultReason:    p.InfraFaultReason,
+		InfraFaultReason:    safeOptionalReason(p.InfraFaultReason),
 		EnvironmentDigest:   p.EnvironmentDigest,
 		InvocationDigest:    p.InvocationDigest,
 		CommandDigest:       p.CommandDigest,
-		RawStdout:           append([]byte(nil), p.RawStdout...),
-		RawStderr:           append([]byte(nil), p.RawStderr...),
-		ObservedCases:       append([]oath.ObservedCase(nil), p.ObservedCases...),
+		RawStdout:           nil,
+		RawStderr:           nil,
+		ObservedCases:       sanitizePersistedCases(p.ObservedCases),
 		CaseClaimLinks:      append([]oath.CaseClaimLink(nil), p.CaseClaimLinks...),
 		UnmappedClaims:      append([]string(nil), p.UnmappedClaims...),
 		ExecutionError: oath.NullableError{
@@ -264,19 +296,75 @@ func fromPersistedResult(p *persistedRunResult) *oath.RunResult {
 	}
 }
 
+// checkNoSymlinkSchedulerAncestors walks every path component from root down to
+// the deepest existing component of path via os.Lstat, failing closed on any
+// symlink (P2-P0-1).
+func checkNoSymlinkSchedulerAncestors(path string) error {
+	absPath, err := filepath.Abs(path)
+	if err != nil {
+		return oath.NewGateError(oath.StatusPolicyViolation, oath.ReasonPolicyViolation, fmt.Sprintf("resolve scheduler path %q: %v", path, err), false, err)
+	}
+	cleaned := filepath.Clean(absPath)
+	vol := filepath.VolumeName(cleaned)
+	rest := strings.TrimPrefix(cleaned, vol)
+	sep := string(filepath.Separator)
+	var cur string
+	if strings.HasPrefix(rest, sep) {
+		cur = vol + sep
+		rest = strings.TrimPrefix(rest, sep)
+	} else {
+		cur = vol
+	}
+	if rest == "" {
+		return nil
+	}
+	parts := strings.Split(rest, sep)
+	for i, part := range parts {
+		if part == "" || part == "." {
+			continue
+		}
+		if cur == "" || cur == sep {
+			cur = cur + part
+		} else {
+			cur = filepath.Join(cur, part)
+		}
+		info, lErr := os.Lstat(cur)
+		if lErr != nil {
+			if errors.Is(lErr, os.ErrNotExist) {
+				return nil
+			}
+			return oath.NewGateError(oath.StatusInconclusive, oath.ReasonInfraFault, fmt.Sprintf("stat scheduler path component %q: %v", cur, lErr), false, lErr)
+		}
+		if info.Mode()&os.ModeSymlink != 0 {
+			return oath.NewGateError(oath.StatusPolicyViolation, oath.ReasonEscapingSymlinkOrCollision, fmt.Sprintf("refusing symlink component %q in scheduler path", cur), false, nil)
+		}
+		isLast := i == len(parts)-1
+		if !isLast && !info.IsDir() {
+			return oath.NewGateError(oath.StatusPolicyViolation, oath.ReasonPolicyViolation, fmt.Sprintf("ancestor %q of scheduler state is not a directory", cur), false, nil)
+		}
+	}
+	return nil
+}
+
 func (s *GroupScheduler) withFileLock(exclusive bool, fn func() error) error {
 	if s.persistPath == "" {
 		return fn()
 	}
+	lockPath := s.persistPath + ".lock"
+	if err := checkNoSymlinkSchedulerAncestors(lockPath); err != nil {
+		return err
+	}
 	if err := os.MkdirAll(filepath.Dir(s.persistPath), 0o700); err != nil {
 		return fmt.Errorf("ensure scheduler directory: %w", err)
 	}
-	lockPath := s.persistPath + ".lock"
 	if fi, err := os.Lstat(lockPath); err == nil && fi.Mode()&os.ModeSymlink != 0 {
 		return oath.NewGateError(oath.StatusPolicyViolation, oath.ReasonEscapingSymlinkOrCollision, fmt.Sprintf("refusing symlink scheduler lock path %q", lockPath), false, nil)
 	}
 	lf, err := os.OpenFile(lockPath, os.O_CREATE|os.O_RDWR|syscall.O_NOFOLLOW, 0o600)
 	if err != nil {
+		if errors.Is(err, syscall.ELOOP) {
+			return oath.NewGateError(oath.StatusPolicyViolation, oath.ReasonEscapingSymlinkOrCollision, fmt.Sprintf("refusing symlink scheduler lock path %q", lockPath), false, err)
+		}
 		return fmt.Errorf("open scheduler lock file: %w", err)
 	}
 	defer lf.Close()
@@ -294,25 +382,94 @@ func (s *GroupScheduler) withFileLock(exclusive bool, fn func() error) error {
 	return fn()
 }
 
-func (s *GroupScheduler) loadLocked() error {
-	if s.persistPath == "" {
-		return nil
+func readSchedulerFileNoFollow(path string) ([]byte, error) {
+	if err := checkNoSymlinkSchedulerAncestors(path); err != nil {
+		return nil, err
 	}
-	if fi, err := os.Lstat(s.persistPath); err == nil && fi.Mode()&os.ModeSymlink != 0 {
-		return oath.NewGateError(oath.StatusPolicyViolation, oath.ReasonEscapingSymlinkOrCollision, fmt.Sprintf("refusing symlink scheduler state path %q", s.persistPath), false, nil)
-	}
-	raw, err := os.ReadFile(s.persistPath)
+	info, err := os.Lstat(path)
 	if err != nil {
-		if os.IsNotExist(err) {
-			return nil
+		return nil, err
+	}
+	if info.Mode()&os.ModeSymlink != 0 {
+		return nil, oath.NewGateError(oath.StatusPolicyViolation, oath.ReasonEscapingSymlinkOrCollision, fmt.Sprintf("refusing symlink scheduler state path %q", path), false, nil)
+	}
+	if !info.Mode().IsRegular() {
+		return nil, oath.NewGateError(oath.StatusPolicyViolation, oath.ReasonPolicyViolation, fmt.Sprintf("scheduler state path %q must be a regular file", path), false, nil)
+	}
+	f, err := os.OpenFile(path, os.O_RDONLY|syscall.O_NOFOLLOW, 0)
+	if err != nil {
+		if errors.Is(err, syscall.ELOOP) {
+			return nil, oath.NewGateError(oath.StatusPolicyViolation, oath.ReasonEscapingSymlinkOrCollision, fmt.Sprintf("refusing symlink scheduler state path %q", path), false, err)
 		}
-		return fmt.Errorf("read scheduler state %q: %w", s.persistPath, err)
+		return nil, err
+	}
+	defer f.Close()
+	data, err := io.ReadAll(io.LimitReader(f, maxSchedulerStateFileBytes+1))
+	if err != nil {
+		return nil, err
+	}
+	if int64(len(data)) > maxSchedulerStateFileBytes {
+		return nil, oath.NewGateError(oath.StatusPolicyViolation, oath.ReasonPolicyViolation, fmt.Sprintf("scheduler state %q exceeds %d-byte limit", path, maxSchedulerStateFileBytes), false, nil)
+	}
+	return data, nil
+}
+
+// PersistentFailureRecord is a typed R44 persistent domain failure entry.
+type PersistentFailureRecord struct {
+	ProjectID            string
+	EffectiveInputDigest string
+	OriginatingRunID     string
+}
+
+// LoadSchedulerSnapshot reads persisted GroupRecords and R44 persistent domain
+// failures from path strictly read-only (zero writes, zero lock-file creation,
+// O_NOFOLLOW symlink rejection). Safe alongside concurrent atomic-rename writers.
+func LoadSchedulerSnapshot(path string) ([]*GroupRecord, []PersistentFailureRecord, error) {
+	if strings.TrimSpace(path) == "" {
+		return nil, nil, oath.NewGateError(oath.StatusInconclusive, oath.ReasonInvalidSignatureOrSchema, "scheduler state path must be non-empty", false, nil)
+	}
+	raw, err := readSchedulerFileNoFollow(path)
+	if err != nil {
+		return nil, nil, err
+	}
+	if len(bytes.TrimSpace(raw)) == 0 {
+		return nil, nil, nil
 	}
 	var st persistedSchedulerState
 	if err := receipt.DecodeStrictJSON(raw, &st); err != nil {
-		return oath.NewGateError(oath.StatusPolicyViolation, oath.ReasonInvalidSignatureOrSchema, "corrupt or invalid persisted scheduler state", false, err)
+		return nil, nil, oath.NewGateError(oath.StatusPolicyViolation, oath.ReasonInvalidSignatureOrSchema, "corrupt or invalid persisted scheduler state", false, err)
 	}
+	groups, pfs := decodePersistedSchedulerState(st)
+	records := make([]*GroupRecord, 0, len(groups))
+	for _, rec := range groups {
+		records = append(records, rec)
+	}
+	sortGroupRecords(records)
+	pfOut := make([]PersistentFailureRecord, 0, len(pfs))
+	for pk, runID := range pfs {
+		proj, dig, ok := splitPersistKey(pk)
+		if !ok {
+			continue
+		}
+		pfOut = append(pfOut, PersistentFailureRecord{
+			ProjectID:            proj,
+			EffectiveInputDigest: dig,
+			OriginatingRunID:     runID,
+		})
+	}
+	sort.Slice(pfOut, func(i, j int) bool {
+		if pfOut[i].ProjectID != pfOut[j].ProjectID {
+			return pfOut[i].ProjectID < pfOut[j].ProjectID
+		}
+		if pfOut[i].EffectiveInputDigest != pfOut[j].EffectiveInputDigest {
+			return pfOut[i].EffectiveInputDigest < pfOut[j].EffectiveInputDigest
+		}
+		return pfOut[i].OriginatingRunID < pfOut[j].OriginatingRunID
+	})
+	return records, pfOut, nil
+}
 
+func decodePersistedSchedulerState(st persistedSchedulerState) (map[GroupKey]*GroupRecord, map[string]string) {
 	groups := make(map[GroupKey]*GroupRecord, len(st.Groups))
 	for _, pg := range st.Groups {
 		authCases := make(map[string]oath.CaseOutcomeStatus, len(pg.AuthoritativeCases))
@@ -361,12 +518,50 @@ func (s *GroupScheduler) loadLocked() error {
 			SupersededRunIDs:     superseded,
 		}
 	}
-
 	pfs := make(map[string]string, len(st.PersistentFailures))
 	for _, pf := range st.PersistentFailures {
 		pfs[persistKey(pf.ProjectID, pf.EffectiveInputDigest)] = pf.RunID
 	}
+	return groups, pfs
+}
 
+func sortGroupRecords(out []*GroupRecord) {
+	sort.Slice(out, func(i, j int) bool {
+		if out[i].Key.ProjectID != out[j].Key.ProjectID {
+			return out[i].Key.ProjectID < out[j].Key.ProjectID
+		}
+		if out[i].Key.Group != out[j].Key.Group {
+			return out[i].Key.Group < out[j].Key.Group
+		}
+		if out[i].Key.Profile != out[j].Key.Profile {
+			return out[i].Key.Profile < out[j].Key.Profile
+		}
+		if out[i].Key.Purpose != out[j].Key.Purpose {
+			return out[i].Key.Purpose < out[j].Key.Purpose
+		}
+		return out[i].Key.EffectiveInputDigest < out[j].Key.EffectiveInputDigest
+	})
+}
+
+func (s *GroupScheduler) loadLocked() error {
+	if s.persistPath == "" {
+		return nil
+	}
+	raw, err := readSchedulerFileNoFollow(s.persistPath)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return nil
+		}
+		return err
+	}
+	if len(bytes.TrimSpace(raw)) == 0 {
+		return nil
+	}
+	var st persistedSchedulerState
+	if err := receipt.DecodeStrictJSON(raw, &st); err != nil {
+		return oath.NewGateError(oath.StatusPolicyViolation, oath.ReasonInvalidSignatureOrSchema, "corrupt or invalid persisted scheduler state", false, err)
+	}
+	groups, pfs := decodePersistedSchedulerState(st)
 	s.totalWorkersUsed = st.TotalWorkersUsed
 	s.groups = groups
 	s.persistentFailures = pfs
@@ -456,6 +651,9 @@ func (s *GroupScheduler) saveLocked() error {
 		return fmt.Errorf("marshal scheduler state: %w", err)
 	}
 
+	if err := checkNoSymlinkSchedulerAncestors(s.persistPath); err != nil {
+		return err
+	}
 	dir := filepath.Dir(s.persistPath)
 	if fi, err := os.Lstat(s.persistPath); err == nil && fi.Mode()&os.ModeSymlink != 0 {
 		return oath.NewGateError(oath.StatusPolicyViolation, oath.ReasonEscapingSymlinkOrCollision, fmt.Sprintf("refusing symlink scheduler state path %q", s.persistPath), false, nil)
@@ -1007,6 +1205,78 @@ func (s *GroupScheduler) HasPersistentFailure(projectID, effectiveInputDigest st
 	_ = s.withFileLock(false, s.loadLocked)
 	orig, ok := s.persistentFailures[persistKey(projectID, effectiveInputDigest)]
 	return ok, orig
+}
+
+// PersistentFailures returns a cloned map of persistent domain failures keyed by
+// "<project_id>:<effective_input_digest>" -> originating failing run ID (R44).
+func (s *GroupScheduler) PersistentFailures() map[string]string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	_ = s.withFileLock(false, s.loadLocked)
+	out := make(map[string]string, len(s.persistentFailures))
+	for pk, runID := range s.persistentFailures {
+		proj, dig, ok := splitPersistKey(pk)
+		if !ok {
+			continue
+		}
+		out[proj+":"+dig] = runID
+	}
+	return out
+}
+
+// AllRecords returns cloned copies of all recorded GroupRecords sorted deterministically
+// by (ProjectID, Group, Profile, Purpose, EffectiveInputDigest) for read-only history
+// inspection (R44).
+func (s *GroupScheduler) AllRecords() []*GroupRecord {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	_ = s.withFileLock(false, s.loadLocked)
+	out := make([]*GroupRecord, 0, len(s.groups))
+	for _, rec := range s.groups {
+		cp := &GroupRecord{
+			Key:                  rec.Key,
+			ActiveRunID:          rec.ActiveRunID,
+			InfraRetriesUsed:     rec.InfraRetriesUsed,
+			Frozen:               rec.Frozen,
+			FreezeReason:         rec.FreezeReason,
+			PersistentDomainFail: rec.PersistentDomainFail,
+			AuthoritativeVerdict: rec.AuthoritativeVerdict,
+			AuthoritativeCases:   make(map[string]oath.CaseOutcomeStatus, len(rec.AuthoritativeCases)),
+			SupersededRunIDs:     make(map[string]bool, len(rec.SupersededRunIDs)),
+			Attempts:             make([]*ExecutionAttempt, 0, len(rec.Attempts)),
+		}
+		for k, v := range rec.AuthoritativeCases {
+			cp.AuthoritativeCases[k] = v
+		}
+		for k, v := range rec.SupersededRunIDs {
+			cp.SupersededRunIDs[k] = v
+		}
+		for _, a := range rec.Attempts {
+			ac := &ExecutionAttempt{
+				RunID:         a.RunID,
+				AttemptNumber: a.AttemptNumber,
+				Owner:         a.Owner,
+				State:         a.State,
+				Result:        a.Result,
+				Events:        make(map[string]string, len(a.Events)),
+				CaseEvents:    make(map[string]string, len(a.CaseEvents)),
+				CaseVerdicts:  make(map[string]oath.CaseOutcomeStatus, len(a.CaseVerdicts)),
+			}
+			for k, v := range a.Events {
+				ac.Events[k] = v
+			}
+			for k, v := range a.CaseEvents {
+				ac.CaseEvents[k] = v
+			}
+			for k, v := range a.CaseVerdicts {
+				ac.CaseVerdicts[k] = v
+			}
+			cp.Attempts = append(cp.Attempts, ac)
+		}
+		out = append(out, cp)
+	}
+	sortGroupRecords(out)
+	return out
 }
 
 // WorkersUsed returns the total worker invocations consumed against GlobalWorkerBudget.

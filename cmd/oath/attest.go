@@ -45,6 +45,7 @@ type attestSummary struct {
 	Complete               bool                `json:"complete"`
 	NoCache                bool                `json:"no_cache"`
 	OutPath                string              `json:"out_path,omitempty"`
+	AuditRecordDigest      string              `json:"audit_record_digest,omitempty"`
 }
 
 func cmdAttest(args []string, stdout, stderr io.Writer) int {
@@ -70,6 +71,7 @@ func cmdAttest(args []string, stdout, stderr io.Writer) int {
 	fs.Var(&expectedScopeFlags, "expected-scope", "pre-declared inherited required case ID for R33 completeness (repeatable)")
 	outPath := fs.String("out", "", "output path for signed DSSE VerifierOutcome envelope JSON")
 	schedulerStatePath := fs.String("scheduler-state", "", "optional persistent GroupScheduler JSON path to coalesce duplicate runs and track retries (R34/R44)")
+	auditDir := fs.String("audit-dir", "", "optional private directory for quarantined R52 raw failure diagnostics/logs (must be outside repo, mode 0700)")
 	noCache := fs.Bool("no-cache", false, "disable build/test caches (always enforced in Tier-2 sandbox)")
 
 	if err := fs.Parse(args); err != nil {
@@ -131,6 +133,33 @@ func cmdAttest(args []string, stdout, stderr io.Writer) int {
 			Retryable: true,
 			NoCache:   *noCache,
 		})
+	}
+
+	validAuditDir := ""
+	if trimmedAudit := strings.TrimSpace(*auditDir); trimmedAudit != "" {
+		if isPathInsideDir(trimmedAudit, gp.RepoRoot()) {
+			logDiag(stderr, *quiet, "--audit-dir %q must be outside repository working tree %q (R52)", trimmedAudit, gp.RepoRoot())
+			return emitAttestResult(*jsonOut, *quiet, stdout, stderr, attestSummary{
+				Scope:   "attest",
+				Mode:    oath.ModeEnforced,
+				Status:  oath.StatusPolicyViolation,
+				Reason:  oath.ReasonPolicyViolation,
+				NoCache: *noCache,
+			})
+		}
+		if vErr := receipt.ValidateAuditDirPath(trimmedAudit); vErr != nil {
+			st, rc, retry := gateErrDetails(vErr, oath.StatusPolicyViolation, oath.ReasonPolicyViolation)
+			logDiag(stderr, *quiet, "invalid --audit-dir %q: %v", trimmedAudit, vErr)
+			return emitAttestResult(*jsonOut, *quiet, stdout, stderr, attestSummary{
+				Scope:     "attest",
+				Mode:      oath.ModeEnforced,
+				Status:    st,
+				Reason:    rc,
+				Retryable: retry,
+				NoCache:   *noCache,
+			})
+		}
+		validAuditDir = trimmedAudit
 	}
 
 	candRef := *candRev
@@ -582,6 +611,7 @@ func cmdAttest(args []string, stdout, stderr io.Writer) int {
 	// domain failures, coalesce duplicate runs, and bound retries across processes.
 	var sched *runner.GroupScheduler
 	var schedKey runner.GroupKey
+	alreadySucceeded := false
 	if strings.TrimSpace(*schedulerStatePath) != "" {
 		maxRetries := int(pol.MaxInfraRetries)
 		if maxRetries <= 0 {
@@ -722,20 +752,28 @@ func cmdAttest(args []string, stdout, stderr io.Writer) int {
 				})
 			}
 			if dup {
-				if recSnap, ok := sched.Snapshot(schedKey); ok && recSnap.PersistentDomainFail {
-					logDiag(stderr, *quiet, "duplicate request hit persistent domain failure (run=%s); blocking (R44)", plannedRunID)
-					return emitAttestResult(*jsonOut, *quiet, stdout, stderr, attestSummary{
-						Scope:         "attest",
-						Mode:          oath.ModeEnforced,
-						Status:        oath.StatusFailed,
-						Reason:        oath.ReasonRequiredCaseFailed,
-						ProjectID:     pol.ProjectID,
-						BaseCommit:    baseOID,
-						Candidate:     candOID,
-						RunID:         plannedRunID,
-						DomainVerdict: oath.VerdictFail,
-						NoCache:       *noCache,
-					})
+				if recSnap, ok := sched.Snapshot(schedKey); ok {
+					if recSnap.PersistentDomainFail {
+						logDiag(stderr, *quiet, "duplicate request hit persistent domain failure (run=%s); blocking (R44)", plannedRunID)
+						return emitAttestResult(*jsonOut, *quiet, stdout, stderr, attestSummary{
+							Scope:         "attest",
+							Mode:          oath.ModeEnforced,
+							Status:        oath.StatusFailed,
+							Reason:        oath.ReasonRequiredCaseFailed,
+							ProjectID:     pol.ProjectID,
+							BaseCommit:    baseOID,
+							Candidate:     candOID,
+							RunID:         plannedRunID,
+							DomainVerdict: oath.VerdictFail,
+							NoCache:       *noCache,
+						})
+					}
+					for _, att := range recSnap.Attempts {
+						if att.RunID == plannedRunID && att.State == runner.AttemptSucceeded {
+							alreadySucceeded = true
+							break
+						}
+					}
 				}
 				runID = plannedRunID
 				attestCfg.Run.RunID = plannedRunID
@@ -745,45 +783,127 @@ func cmdAttest(args []string, stdout, stderr io.Writer) int {
 
 	outcome, env, err := launcher.AttestRun(ctx, attestCfg)
 	if sched != nil {
-		schedRes := &oath.RunResult{
-			RunID:          runID,
-			ExecutionError: oath.SomeExecutionError(oath.ReasonInfraFault),
-			DomainVerdict:  oath.VerdictUnknown,
-		}
-		if err != nil {
-			schedRes.InfraFault = true
-			schedRes.InfraFaultReason = err.Error()
-		} else if outcome != nil {
-			schedRes.DomainVerdict = outcome.DomainVerdict
-			schedRes.ExecutionError = outcome.ExecutionError
-			schedRes.StreamClosedCleanly = outcome.Complete
-			if outcome.Implementation != nil {
-				schedRes.ObservedCases = outcome.Implementation.ObservedCases
+		if alreadySucceeded {
+			// P2-P1-1: Re-running attest on an already-sealed passing commit must succeed
+			// idempotently when the re-run confirms VerdictPass, while freezing as
+			// AuthoritativeConflict if a non-deterministic re-run contradicts with VerdictFail!
+			if err == nil && outcome != nil && outcome.DomainVerdict == oath.VerdictFail {
+				caseVerdicts := make(map[string]oath.CaseOutcomeStatus)
+				if outcome.Implementation != nil {
+					for _, oc := range outcome.Implementation.ObservedCases {
+						caseVerdicts[oc.ID] = oc.Status
+					}
+				}
+				cErr := sched.RecordAuthoritativeOutcome(schedKey, runID, oath.VerdictFail, caseVerdicts)
+				st, rc, retry := gateErrDetails(cErr, oath.StatusInconclusive, oath.ReasonAuthoritativeConflict)
+				logDiag(stderr, *quiet, "re-run contradicted previously succeeded attempt %q: %v", runID, cErr)
+				return emitAttestResult(*jsonOut, *quiet, stdout, stderr, attestSummary{
+					Scope:         "attest",
+					Mode:          oath.ModeEnforced,
+					Status:        st,
+					Reason:        rc,
+					Retryable:     retry,
+					ProjectID:     pol.ProjectID,
+					BaseCommit:    baseOID,
+					Candidate:     candOID,
+					RunID:         runID,
+					DomainVerdict: oath.VerdictFail,
+					NoCache:       *noCache,
+				})
+			}
+		} else {
+			schedRes := &oath.RunResult{
+				RunID:          runID,
+				ExecutionError: oath.SomeExecutionError(oath.ReasonInfraFault),
+				DomainVerdict:  oath.VerdictUnknown,
+			}
+			if err != nil {
+				_, rc, _ := gateErrDetails(err, oath.StatusInconclusive, oath.ReasonInfraFault)
+				schedRes.InfraFault = true
+				schedRes.InfraFaultReason = oath.SafeReasonCode(rc) // R52: never persist raw err text in scheduler.json
+			} else if outcome != nil {
+				schedRes.DomainVerdict = outcome.DomainVerdict
+				schedRes.ExecutionError = outcome.ExecutionError
+				schedRes.StreamClosedCleanly = outcome.Complete
+				if outcome.Implementation != nil {
+					scrubbed := make([]oath.ObservedCase, len(outcome.Implementation.ObservedCases))
+					for i, oc := range outcome.Implementation.ObservedCases {
+						oc.Diagnostic = "" // R52: raw diagnostics belong strictly in --audit-dir
+						scrubbed[i] = oc
+					}
+					schedRes.ObservedCases = scrubbed
+				}
+			}
+			if cErr := sched.CompleteAttempt(schedKey, runID, schedRes); cErr != nil {
+				st, rc, retry := gateErrDetails(cErr, oath.StatusInconclusive, oath.ReasonInfraFault)
+				logDiag(stderr, *quiet, "record scheduler attempt completion: %v", cErr)
+				if st == oath.StatusPolicyViolation || (outcome != nil && outcome.DomainVerdict == oath.VerdictFail) {
+					return emitAttestResult(*jsonOut, *quiet, stdout, stderr, attestSummary{
+						Scope:      "attest",
+						Mode:       oath.ModeEnforced,
+						Status:     st,
+						Reason:     rc,
+						Retryable:  retry,
+						ProjectID:  pol.ProjectID,
+						BaseCommit: baseOID,
+						Candidate:  candOID,
+						RunID:      runID,
+						NoCache:    *noCache,
+					})
+				}
 			}
 		}
-		_ = sched.CompleteAttempt(schedKey, runID, schedRes)
 	}
 	if err != nil {
 		st, rc, retry := gateErrDetails(err, oath.StatusInconclusive, oath.ReasonInfraFault)
 		logDiag(stderr, *quiet, "sandboxed attest failed: %v", err)
+		auditDigest := ""
+		if validAuditDir != "" {
+			d, aErr := writeGateAuditRecord(validAuditDir, rc, map[string]any{
+				"schema_version":   "oath.audit-payload/v1",
+				"scope":            "attest",
+				"project_id":       pol.ProjectID,
+				"base_commit":      baseOID,
+				"candidate_commit": candOID,
+				"run_id":           runID,
+				"verifier_id":      vid,
+				"profile":          prof,
+				"purpose":          purp,
+				"status":           st,
+				"reason_code":      rc,
+				"error":            err.Error(),
+				"recorded_at":      time.Now().UTC(),
+			})
+			if aErr != nil {
+				ast, _, _ := gateErrDetails(aErr, oath.StatusInconclusive, oath.ReasonInfraFault)
+				logDiag(stderr, *quiet, "write R52 audit record to --audit-dir %q: %v", validAuditDir, aErr)
+				if ast == oath.StatusPolicyViolation {
+					st = oath.StatusPolicyViolation
+					rc = oath.ReasonPolicyViolation
+				}
+			} else {
+				auditDigest = d
+			}
+		}
 		return emitAttestResult(*jsonOut, *quiet, stdout, stderr, attestSummary{
-			Scope:          "attest",
-			Mode:           oath.ModeEnforced,
-			Status:         st,
-			Reason:         rc,
-			Retryable:      retry,
-			ProjectID:      pol.ProjectID,
-			BaseCommit:     baseOID,
-			Candidate:      candOID,
-			CandidateTree:  candManifest.TreeOID,
-			ManifestDigest: candManifest.Digest,
-			SpecIdentity:   specIdentity,
-			PolicyDigest:   pol.Digest,
-			RunID:          runID,
-			VerifierID:     vid,
-			Profile:        prof,
-			Purpose:        purp,
-			NoCache:        *noCache,
+			Scope:             "attest",
+			Mode:              oath.ModeEnforced,
+			Status:            st,
+			Reason:            rc,
+			Retryable:         retry,
+			ProjectID:         pol.ProjectID,
+			BaseCommit:        baseOID,
+			Candidate:         candOID,
+			CandidateTree:     candManifest.TreeOID,
+			ManifestDigest:    candManifest.Digest,
+			SpecIdentity:      specIdentity,
+			PolicyDigest:      pol.Digest,
+			RunID:             runID,
+			VerifierID:        vid,
+			Profile:           prof,
+			Purpose:           purp,
+			NoCache:           *noCache,
+			AuditRecordDigest: auditDigest,
 		})
 	}
 
@@ -887,6 +1007,57 @@ func cmdAttest(args []string, stdout, stderr io.Writer) int {
 		}
 	}
 
+	auditDigest := ""
+	if status != oath.StatusEligible && validAuditDir != "" {
+		var failedCases []gateAuditCaseDiag
+		if validated.Implementation != nil {
+			for _, oc := range validated.Implementation.ObservedCases {
+				if oc.Status != oath.CasePass {
+					failedCases = append(failedCases, gateAuditCaseDiag{
+						ID:         oc.ID,
+						Status:     oc.Status,
+						Diagnostic: oc.Diagnostic,
+					})
+				}
+			}
+		}
+		d, aErr := writeGateAuditRecord(validAuditDir, reason, map[string]any{
+			"schema_version":   "oath.audit-payload/v1",
+			"scope":            "attest",
+			"project_id":       validated.ProjectID,
+			"base_commit":      baseOID,
+			"candidate_commit": candOID,
+			"run_id":           validated.RunID,
+			"verifier_id":      validated.VerifierID,
+			"profile":          validated.Profile,
+			"purpose":          validated.Purpose,
+			"status":           status,
+			"reason_code":      reason,
+			"domain_verdict":   validated.DomainVerdict,
+			"complete":         validated.Complete,
+			"execution_error":  validated.ExecutionError,
+			"failed_cases":     failedCases,
+			"recorded_at":      time.Now().UTC(),
+		})
+		if aErr != nil {
+			ast, arc, aretry := gateErrDetails(aErr, oath.StatusInconclusive, oath.ReasonInfraFault)
+			logDiag(stderr, *quiet, "write R52 audit record to --audit-dir %q: %v", validAuditDir, aErr)
+			return emitAttestResult(*jsonOut, *quiet, stdout, stderr, attestSummary{
+				Scope:      "attest",
+				Mode:       oath.ModeEnforced,
+				Status:     ast,
+				Reason:     arc,
+				Retryable:  aretry,
+				ProjectID:  validated.ProjectID,
+				BaseCommit: baseOID,
+				Candidate:  candOID,
+				RunID:      validated.RunID,
+				NoCache:    *noCache,
+			})
+		}
+		auditDigest = d
+	}
+
 	return emitAttestResult(*jsonOut, *quiet, stdout, stderr, attestSummary{
 		Scope:                  "attest",
 		Mode:                   oath.ModeEnforced,
@@ -909,6 +1080,7 @@ func cmdAttest(args []string, stdout, stderr io.Writer) int {
 		Complete:               validated.Complete,
 		NoCache:                *noCache,
 		OutPath:                *outPath,
+		AuditRecordDigest:      auditDigest,
 	})
 }
 

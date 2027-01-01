@@ -3,6 +3,7 @@ package publish
 import (
 	"context"
 	"errors"
+	"os"
 	"path/filepath"
 	"strings"
 	"sync"
@@ -585,4 +586,174 @@ func (a *ambiguousHeadMockGit) ConditionalUpdateRef(_ context.Context, refName, 
 	defer a.mu.Unlock()
 	a.head[refName] = a.postHead
 	return errors.New("simulated lost network ack")
+}
+
+func TestDurableEvaluationHistoryAndReadOnlySnapshot_R43_R52(t *testing.T) {
+	dir := t.TempDir()
+	storePath := filepath.Join(dir, "bindings.json")
+	store, err := NewBindingStore(storePath)
+	if err != nil {
+		t.Fatalf("NewBindingStore: %v", err)
+	}
+
+	t1 := time.Date(2027, 1, 1, 10, 0, 0, 0, time.UTC)
+	t2 := t1.Add(2 * time.Minute)
+	validDigest := strings.Repeat("ab", 32)
+
+	// Reject eligible/landed or missing identity.
+	if err := store.RecordEvaluation(&oath.GateEvaluation{
+		ProjectID: "proj-oath", TargetRef: "refs/heads/main", BaseCommit: "b1", CandidateCommit: "c1",
+		Status: oath.StatusEligible, ReasonCode: oath.ReasonOK,
+	}); err == nil {
+		t.Fatal("expected RecordEvaluation to reject StatusEligible")
+	}
+	if err := store.RecordEvaluation(&oath.GateEvaluation{
+		ProjectID: "proj-oath", TargetRef: "refs/heads/main", BaseCommit: "b1",
+		Status: oath.StatusFailed, ReasonCode: oath.ReasonRequiredCaseFailed,
+	}); err == nil {
+		t.Fatal("expected RecordEvaluation to reject missing CandidateCommit")
+	}
+
+	// Record review_required on (b1, c1), then policy_violation with secret details on (b1, c2).
+	if err := store.RecordEvaluation(&oath.GateEvaluation{
+		ProjectID:       "proj-oath",
+		TargetRef:       "refs/heads/main",
+		BaseCommit:      "b1",
+		CandidateCommit: "c1",
+		Status:          oath.StatusReviewRequired,
+		ReasonCode:      oath.ReasonAssignmentPending,
+		OpenDecisions: []oath.OpenDecision{{
+			ID:         "spec-1",
+			Kind:       "meaning",
+			Summary:    "Spec review pending",
+			Scope:      "docs/SPEC.md",
+			ReasonCode: oath.ReasonAssignmentPending,
+		}},
+		EvaluatedAt: t1,
+	}); err != nil {
+		t.Fatalf("RecordEvaluation review_required: %v", err)
+	}
+	if err := store.RecordEvaluation(&oath.GateEvaluation{
+		ProjectID:         "proj-oath",
+		TargetRef:         "refs/heads/main",
+		BaseCommit:        "b1",
+		CandidateCommit:   "c2",
+		Status:            oath.StatusPolicyViolation,
+		ReasonCode:        oath.ReasonProhibitedControlMutation,
+		AuditRecordDigest: validDigest,
+		Findings: []oath.DiagnosticFinding{{
+			ReasonCode:     oath.ReasonProhibitedControlMutation,
+			CaseID:         "LEAKED_CASE_SECRET",
+			Path:           ".oath/LEAKED_PATH_SECRET",
+			Counterexample: "LEAKED_TOKEN_SECRET",
+		}},
+		OpenObligations: []oath.OpenObligation{{
+			ID:         "LEAKED_OB_SECRET",
+			Kind:       "control",
+			ReasonCode: oath.ReasonPolicyViolation,
+			Detail:     "LEAKED_DETAIL_SECRET",
+		}},
+		EvaluatedAt: t2,
+	}); err != nil {
+		t.Fatalf("RecordEvaluation policy_violation: %v", err)
+	}
+
+	// R52: Raw binding-store.json on disk must NEVER contain any policy_violation secrets!
+	rawStore, err := os.ReadFile(storePath)
+	if err != nil {
+		t.Fatalf("read storePath: %v", err)
+	}
+	for _, secret := range []string{"LEAKED_CASE_SECRET", "LEAKED_PATH_SECRET", "LEAKED_TOKEN_SECRET", "LEAKED_OB_SECRET", "LEAKED_DETAIL_SECRET"} {
+		if strings.Contains(string(rawStore), secret) {
+			t.Fatalf("R52 REGRESSION: binding-store.json leaked %q!", secret)
+		}
+	}
+
+	// R43: Blocked evaluation on (b1, c1) MUST NOT consume the write-once eligible binding slot!
+	future := time.Now().UTC().Add(time.Hour)
+	recC1 := makeEligibleReceipt("refs/heads/main", "b1", "c1", "view-b1", 1, &future)
+	digC1 := mustCanonicalDigest(t, recC1)
+	keyC1 := oath.ReceiptBindingKey{ProjectID: "proj-oath", TargetRef: "refs/heads/main", BaseCommit: "b1", CandidateCommit: "c1"}
+	if _, created, err := store.BindEligible(keyC1, recC1, digC1); err != nil || !created {
+		t.Fatalf("R43 REGRESSION: blocked evaluation consumed eligible binding slot! created=%v err=%v", created, err)
+	}
+
+	// Remove .lock and chmod directory 0500 to prove LoadBindingStoreSnapshot is 100% read-only!
+	_ = os.Remove(storePath + ".lock")
+	if err := os.Chmod(dir, 0o500); err != nil {
+		t.Fatalf("chmod 0500: %v", err)
+	}
+	defer func() { _ = os.Chmod(dir, 0o700) }()
+
+	evals, bindings, err := LoadBindingStoreSnapshot(storePath)
+	if err != nil {
+		t.Fatalf("LoadBindingStoreSnapshot on read-only dir failed: %v", err)
+	}
+	if _, statErr := os.Lstat(storePath + ".lock"); !os.IsNotExist(statErr) {
+		t.Fatal("LoadBindingStoreSnapshot unexpectedly created a .lock file")
+	}
+	if len(evals) != 2 || len(bindings) != 1 {
+		t.Fatalf("expected 2 evals and 1 binding, got %d evals, %d bindings", len(evals), len(bindings))
+	}
+	if evals[0].CandidateCommit != "c1" || evals[0].Status != oath.StatusReviewRequired {
+		t.Fatalf("unexpected first chronological eval: %+v", evals[0])
+	}
+	if evals[1].CandidateCommit != "c2" || evals[1].AuditRecordDigest != validDigest {
+		t.Fatalf("unexpected second chronological eval: %+v", evals[1])
+	}
+
+	// Symlink binding store must be rejected fail-closed.
+	symDir := t.TempDir()
+	symStore := filepath.Join(symDir, "sym-bindings.json")
+	if err := os.Symlink(storePath, symStore); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := LoadBindingStoreSnapshot(symStore); err == nil {
+		t.Fatal("expected LoadBindingStoreSnapshot to reject symlink binding store")
+	}
+
+	// P2-P0-1: Symlinked ancestor directory rejected by BOTH LoadBindingStoreSnapshot and NewBindingStore.
+	symParent := filepath.Join(symDir, "sym-parent")
+	if err := os.Symlink(dir, symParent); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := LoadBindingStoreSnapshot(filepath.Join(symParent, "bindings.json")); err == nil {
+		t.Fatal("P2-P0-1 REGRESSION: LoadBindingStoreSnapshot allowed symlinked ancestor")
+	}
+	if _, err := NewBindingStore(filepath.Join(symParent, "new-bindings.json")); err == nil {
+		t.Fatal("P2-P0-1 REGRESSION: NewBindingStore allowed symlinked ancestor")
+	}
+
+	// P2-P1-4: Symlinked .lock file in RecordEvaluation MUST return StatusPolicyViolation (never InfraFault!).
+	lockDir := t.TempDir()
+	lockStorePath := filepath.Join(lockDir, "bs.json")
+	lockStore, err := NewBindingStore(lockStorePath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	victimLock := filepath.Join(lockDir, "victim-lock")
+	if err := os.Symlink(victimLock, lockStorePath+".lock"); err != nil {
+		t.Fatal(err)
+	}
+	recErr := lockStore.RecordEvaluation(&oath.GateEvaluation{
+		ProjectID: "proj-oath", TargetRef: "refs/heads/main", BaseCommit: "b1", CandidateCommit: "c9",
+		Status: oath.StatusFailed, ReasonCode: oath.ReasonRequiredCaseFailed, EvaluatedAt: t2,
+	})
+	var ge *oath.GateError
+	if !errors.As(recErr, &ge) || ge.Status != oath.StatusPolicyViolation || ge.ReasonCode != oath.ReasonEscapingSymlinkOrCollision {
+		t.Fatalf("P2-P1-4 REGRESSION: symlinked .lock expected StatusPolicyViolation/escaping_symlink_or_collision, got %v", recErr)
+	}
+
+	// P2-P2-2: Hand-tampered StatusEligible inside persisted evaluations must be rejected fail-closed.
+	tamperedPath := filepath.Join(t.TempDir(), "tampered-bindings.json")
+	tamperedJSON := `{"schema_version":"oath.binding-store/v1","bindings":{},"evaluations":{"k":[{"schema_version":"oath.gate-evaluation/v1","eval_id":"e1","project_id":"p","target_ref":"refs/heads/main","base_commit":"b","candidate_commit":"c","status":"eligible","reason_code":"ok"}]}}`
+	if err := os.WriteFile(tamperedPath, []byte(tamperedJSON), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := LoadBindingStoreSnapshot(tamperedPath); err == nil {
+		t.Fatal("P2-P2-2 REGRESSION: LoadBindingStoreSnapshot accepted tampered StatusEligible inside evaluations")
+	}
+	if _, err := NewBindingStore(tamperedPath); err == nil {
+		t.Fatal("P2-P2-2 REGRESSION: NewBindingStore accepted tampered StatusEligible inside evaluations")
+	}
 }

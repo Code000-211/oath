@@ -4,9 +4,12 @@ package publish
 
 import (
 	"bytes"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"sort"
@@ -19,7 +22,10 @@ import (
 	"github.com/Code000-211/oath/pkg/oath"
 )
 
-const bindingStoreSchemaVersion = "oath.binding-store/v1"
+const (
+	bindingStoreSchemaVersion = "oath.binding-store/v1"
+	maxBindingStoreFileBytes  = 64 << 20
+)
 
 // BindingKeyString returns an unambiguous canonical string key for a ReceiptBindingKey.
 func BindingKeyString(key oath.ReceiptBindingKey) string {
@@ -95,14 +101,165 @@ func NewBindingStore(path string) (*BindingStore, error) {
 	return s, nil
 }
 
+// checkNoSymlinkAncestors walks every path component from root down to the
+// deepest existing component of path (including path itself if it exists),
+// failing closed with StatusPolicyViolation/ReasonEscapingSymlinkOrCollision
+// if any component is a symlink (P2-P0-1).
+func checkNoSymlinkAncestors(path string) error {
+	absPath, err := filepath.Abs(path)
+	if err != nil {
+		return oath.NewGateError(oath.StatusPolicyViolation, oath.ReasonPolicyViolation, fmt.Sprintf("resolve binding store path %q: %v", path, err), false, err)
+	}
+	cleaned := filepath.Clean(absPath)
+	vol := filepath.VolumeName(cleaned)
+	rest := strings.TrimPrefix(cleaned, vol)
+	sep := string(filepath.Separator)
+	var cur string
+	if strings.HasPrefix(rest, sep) {
+		cur = vol + sep
+		rest = strings.TrimPrefix(rest, sep)
+	} else {
+		cur = vol
+	}
+	if rest == "" {
+		return nil
+	}
+	parts := strings.Split(rest, sep)
+	for i, part := range parts {
+		if part == "" || part == "." {
+			continue
+		}
+		if cur == "" || cur == sep {
+			cur = cur + part
+		} else {
+			cur = filepath.Join(cur, part)
+		}
+		info, lErr := os.Lstat(cur)
+		if lErr != nil {
+			if errors.Is(lErr, os.ErrNotExist) {
+				return nil
+			}
+			return oath.NewGateError(oath.StatusInconclusive, oath.ReasonInfraFault, fmt.Sprintf("stat path component %q: %v", cur, lErr), false, lErr)
+		}
+		if info.Mode()&os.ModeSymlink != 0 {
+			return oath.NewGateError(oath.StatusPolicyViolation, oath.ReasonEscapingSymlinkOrCollision, fmt.Sprintf("refusing symlink component %q in binding store path", cur), false, nil)
+		}
+		isLast := i == len(parts)-1
+		if !isLast && !info.IsDir() {
+			return oath.NewGateError(oath.StatusPolicyViolation, oath.ReasonPolicyViolation, fmt.Sprintf("ancestor %q of binding store is not a directory", cur), false, nil)
+		}
+	}
+	return nil
+}
+
+func wrapStoreErr(err error, fallbackMsg string) error {
+	var ge *oath.GateError
+	if errors.As(err, &ge) {
+		return ge
+	}
+	if errors.Is(err, syscall.ELOOP) {
+		return oath.NewGateError(oath.StatusPolicyViolation, oath.ReasonEscapingSymlinkOrCollision, fallbackMsg+": symlink rejected", false, err)
+	}
+	return oath.NewGateError(oath.StatusInconclusive, oath.ReasonInfraFault, fallbackMsg, true, err)
+}
+
+func readRegularNoFollow(path string, maxBytes int64) ([]byte, error) {
+	if err := checkNoSymlinkAncestors(path); err != nil {
+		return nil, err
+	}
+	info, err := os.Lstat(path)
+	if err != nil {
+		return nil, err
+	}
+	if info.Mode()&os.ModeSymlink != 0 {
+		return nil, oath.NewGateError(oath.StatusPolicyViolation, oath.ReasonEscapingSymlinkOrCollision, fmt.Sprintf("refusing symlink binding store %q", path), false, nil)
+	}
+	if !info.Mode().IsRegular() {
+		return nil, oath.NewGateError(oath.StatusPolicyViolation, oath.ReasonPolicyViolation, fmt.Sprintf("binding store %q must be a regular file", path), false, nil)
+	}
+	f, err := os.OpenFile(path, os.O_RDONLY|syscall.O_NOFOLLOW, 0)
+	if err != nil {
+		if errors.Is(err, syscall.ELOOP) {
+			return nil, oath.NewGateError(oath.StatusPolicyViolation, oath.ReasonEscapingSymlinkOrCollision, fmt.Sprintf("refusing symlink binding store %q", path), false, err)
+		}
+		return nil, err
+	}
+	defer f.Close()
+	data, err := io.ReadAll(io.LimitReader(f, maxBytes+1))
+	if err != nil {
+		return nil, err
+	}
+	if int64(len(data)) > maxBytes {
+		return nil, oath.NewGateError(oath.StatusPolicyViolation, oath.ReasonPolicyViolation, fmt.Sprintf("binding store %q exceeds %d-byte limit", path, maxBytes), false, nil)
+	}
+	return data, nil
+}
+
+// LoadBindingStoreSnapshot reads all persisted non-eligible GateEvaluations and
+// write-once eligible bindings from path strictly read-only (zero writes, zero
+// lock-file creation, O_NOFOLLOW symlink rejection). Safe alongside concurrent
+// atomic-rename writers (R43, R52).
+func LoadBindingStoreSnapshot(path string) ([]oath.GateEvaluation, []BindingRecord, error) {
+	if strings.TrimSpace(path) == "" {
+		return nil, nil, oath.NewGateError(oath.StatusInconclusive, oath.ReasonInvalidSignatureOrSchema, "binding store path must be non-empty", false, nil)
+	}
+	data, err := readRegularNoFollow(path, maxBindingStoreFileBytes)
+	if err != nil {
+		return nil, nil, err
+	}
+	if len(bytes.TrimSpace(data)) == 0 {
+		return nil, nil, nil
+	}
+	var ps persistedBindingStore
+	if err := receipt.DecodeStrictJSON(data, &ps); err != nil {
+		return nil, nil, oath.NewGateError(oath.StatusPolicyViolation, oath.ReasonInvalidSignatureOrSchema, fmt.Sprintf("decode binding store %q: %v", path, err), false, err)
+	}
+	if ps.SchemaVersion != "" && ps.SchemaVersion != bindingStoreSchemaVersion {
+		return nil, nil, oath.NewGateError(oath.StatusPolicyViolation, oath.ReasonInvalidSignatureOrSchema, fmt.Sprintf("unsupported binding store schema version %q", ps.SchemaVersion), false, nil)
+	}
+	var evals []oath.GateEvaluation
+	for _, list := range ps.Evaluations {
+		for _, ev := range list {
+			if ev.Status == oath.StatusEligible || ev.Status == oath.StatusLanded {
+				return nil, nil, oath.NewGateError(oath.StatusPolicyViolation, oath.ReasonInvalidSignatureOrSchema, fmt.Sprintf("binding store %q contains invalid %q status in evaluations", path, ev.Status), false, nil)
+			}
+			evals = append(evals, receipt.SanitizeGateEvaluation(cloneEvaluation(ev)))
+		}
+	}
+	sort.Slice(evals, func(i, j int) bool {
+		if !evals[i].EvaluatedAt.Equal(evals[j].EvaluatedAt) {
+			return evals[i].EvaluatedAt.Before(evals[j].EvaluatedAt)
+		}
+		if evals[i].EvalID != evals[j].EvalID {
+			return evals[i].EvalID < evals[j].EvalID
+		}
+		return evals[i].CandidateCommit < evals[j].CandidateCommit
+	})
+	bindings := make([]BindingRecord, 0, len(ps.Bindings))
+	for _, b := range ps.Bindings {
+		bindings = append(bindings, cloneBinding(b))
+	}
+	sort.Slice(bindings, func(i, j int) bool {
+		if !bindings[i].BoundAt.Equal(bindings[j].BoundAt) {
+			return bindings[i].BoundAt.Before(bindings[j].BoundAt)
+		}
+		return bindings[i].ReceiptDigest < bindings[j].ReceiptDigest
+	})
+	return evals, bindings, nil
+}
+
 func (s *BindingStore) reloadLocked() error {
 	if s.path == "" {
 		return nil
 	}
-	data, err := os.ReadFile(s.path)
+	data, err := readRegularNoFollow(s.path, maxBindingStoreFileBytes)
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) {
 			return nil
+		}
+		var ge *oath.GateError
+		if errors.As(err, &ge) {
+			return ge
 		}
 		return fmt.Errorf("read binding store %q: %w", s.path, err)
 	}
@@ -124,6 +281,9 @@ func (s *BindingStore) reloadLocked() error {
 	for k, evs := range ps.Evaluations {
 		cp := make([]oath.GateEvaluation, len(evs))
 		for i, ev := range evs {
+			if ev.Status == oath.StatusEligible || ev.Status == oath.StatusLanded {
+				return oath.NewGateError(oath.StatusPolicyViolation, oath.ReasonInvalidSignatureOrSchema, fmt.Sprintf("binding store %q contains invalid %q status in evaluations", s.path, ev.Status), false, nil)
+			}
 			cp[i] = cloneEvaluation(ev)
 		}
 		evals[k] = cp
@@ -248,11 +408,11 @@ func (s *BindingStore) BindEligible(key oath.ReceiptBindingKey, recInput *oath.A
 	if s.path != "" {
 		unlock, err := lockFileExclusive(s.path + ".lock")
 		if err != nil {
-			return nil, false, oath.NewGateError(oath.StatusInconclusive, oath.ReasonInfraFault, "acquire binding store lock", true, err)
+			return nil, false, wrapStoreErr(err, "acquire binding store lock")
 		}
 		defer unlock()
 		if err := s.reloadLocked(); err != nil {
-			return nil, false, oath.NewGateError(oath.StatusInconclusive, oath.ReasonInfraFault, "reload binding store", true, err)
+			return nil, false, wrapStoreErr(err, "reload binding store")
 		}
 	}
 
@@ -291,7 +451,7 @@ func (s *BindingStore) BindEligible(key oath.ReceiptBindingKey, recInput *oath.A
 
 	if s.path != "" {
 		if err := persistBindingStore(s.path, nextBindings, nextEvals, nextReserved, nextConsumed, nextMeta); err != nil {
-			return nil, false, oath.NewGateError(oath.StatusInconclusive, oath.ReasonInfraFault, "persist binding store", true, err)
+			return nil, false, wrapStoreErr(err, "persist binding store")
 		}
 	}
 
@@ -343,11 +503,11 @@ func (s *BindingStore) ReserveBindingAndWaivers(key oath.ReceiptBindingKey, recI
 	if s.path != "" {
 		unlock, err := lockFileExclusive(s.path + ".lock")
 		if err != nil {
-			return nil, false, oath.NewGateError(oath.StatusInconclusive, oath.ReasonInfraFault, "acquire binding store lock", true, err)
+			return nil, false, wrapStoreErr(err, "acquire binding store lock")
 		}
 		defer unlock()
 		if err := s.reloadLocked(); err != nil {
-			return nil, false, oath.NewGateError(oath.StatusInconclusive, oath.ReasonInfraFault, "reload binding store", true, err)
+			return nil, false, wrapStoreErr(err, "reload binding store")
 		}
 	}
 
@@ -411,7 +571,7 @@ func (s *BindingStore) ReserveBindingAndWaivers(key oath.ReceiptBindingKey, recI
 		if needPersist {
 			if s.path != "" {
 				if err := persistBindingStore(s.path, nextBindings, nextEvals, nextReserved, nextConsumed, nextMeta); err != nil {
-					return nil, false, oath.NewGateError(oath.StatusInconclusive, oath.ReasonInfraFault, "persist binding store reservation", true, err)
+					return nil, false, wrapStoreErr(err, "persist binding store reservation")
 				}
 			}
 			s.mu.Lock()
@@ -468,7 +628,7 @@ func (s *BindingStore) ReserveBindingAndWaivers(key oath.ReceiptBindingKey, recI
 
 	if s.path != "" {
 		if err := persistBindingStore(s.path, nextBindings, nextEvals, nextReserved, nextConsumed, nextMeta); err != nil {
-			return nil, false, oath.NewGateError(oath.StatusInconclusive, oath.ReasonInfraFault, "persist binding store", true, err)
+			return nil, false, wrapStoreErr(err, "persist binding store")
 		}
 	}
 
@@ -501,11 +661,11 @@ func (s *BindingStore) CommitWaiversConsumed(key oath.ReceiptBindingKey, receipt
 	if s.path != "" {
 		unlock, err := lockFileExclusive(s.path + ".lock")
 		if err != nil {
-			return oath.NewGateError(oath.StatusInconclusive, oath.ReasonInfraFault, "acquire binding store lock", true, err)
+			return wrapStoreErr(err, "acquire binding store lock")
 		}
 		defer unlock()
 		if err := s.reloadLocked(); err != nil {
-			return oath.NewGateError(oath.StatusInconclusive, oath.ReasonInfraFault, "reload binding store", true, err)
+			return wrapStoreErr(err, "reload binding store")
 		}
 	}
 
@@ -556,7 +716,7 @@ func (s *BindingStore) CommitWaiversConsumed(key oath.ReceiptBindingKey, receipt
 	}
 	if s.path != "" {
 		if err := persistBindingStore(s.path, nextBindings, nextEvals, nextReserved, nextConsumed, nextMeta); err != nil {
-			return oath.NewGateError(oath.StatusInconclusive, oath.ReasonInfraFault, "persist committed waivers", true, err)
+			return wrapStoreErr(err, "persist committed waivers")
 		}
 	}
 
@@ -588,11 +748,11 @@ func (s *BindingStore) ReleaseWaiverReservations(key oath.ReceiptBindingKey, rec
 	if s.path != "" {
 		unlock, err := lockFileExclusive(s.path + ".lock")
 		if err != nil {
-			return oath.NewGateError(oath.StatusInconclusive, oath.ReasonInfraFault, "acquire binding store lock", true, err)
+			return wrapStoreErr(err, "acquire binding store lock")
 		}
 		defer unlock()
 		if err := s.reloadLocked(); err != nil {
-			return oath.NewGateError(oath.StatusInconclusive, oath.ReasonInfraFault, "reload binding store", true, err)
+			return wrapStoreErr(err, "reload binding store")
 		}
 	}
 
@@ -619,7 +779,7 @@ func (s *BindingStore) ReleaseWaiverReservations(key oath.ReceiptBindingKey, rec
 	}
 	if s.path != "" {
 		if err := persistBindingStore(s.path, nextBindings, nextEvals, nextReserved, nextConsumed, nextMeta); err != nil {
-			return oath.NewGateError(oath.StatusInconclusive, oath.ReasonInfraFault, "persist released waiver reservations", true, err)
+			return wrapStoreErr(err, "persist released waiver reservations")
 		}
 	}
 
@@ -673,8 +833,10 @@ func (s *BindingStore) LookupBinding(key oath.ReceiptBindingKey) (*BindingRecord
 	return &out, true
 }
 
-// RecordEvaluation appends an intermediate/blocked GateEvaluation to history
-// without consuming the write-once eligible publication binding (R43).
+// RecordEvaluation appends an intermediate/blocked GateEvaluation to protected
+// history without consuming the write-once eligible publication binding (R43, R52).
+// Defense-in-depth R52 sanitization strips sensitive paths/details on policy violations
+// and enforces allowlisted reason codes before persisting.
 func (s *BindingStore) RecordEvaluation(eval *oath.GateEvaluation) error {
 	if eval == nil {
 		return oath.NewGateError(oath.StatusInconclusive, oath.ReasonInvalidSignatureOrSchema, "evaluation must not be nil", false, nil)
@@ -682,11 +844,22 @@ func (s *BindingStore) RecordEvaluation(eval *oath.GateEvaluation) error {
 	if eval.Status == oath.StatusEligible || eval.Status == oath.StatusLanded {
 		return oath.NewGateError(oath.StatusPolicyViolation, oath.ReasonInvalidSignatureOrSchema, "eligible/landed decisions must use AdmissionReceipt and BindEligible", false, nil)
 	}
+	if strings.TrimSpace(eval.ProjectID) == "" ||
+		strings.TrimSpace(eval.TargetRef) == "" ||
+		strings.TrimSpace(eval.BaseCommit) == "" ||
+		strings.TrimSpace(eval.CandidateCommit) == "" {
+		return oath.NewGateError(oath.StatusPolicyViolation, oath.ReasonObservableInputsMismatch, "evaluation transition identity (project, ref, base, candidate) must be non-empty", false, nil)
+	}
+	sanitized := receipt.SanitizeGateEvaluation(cloneEvaluation(*eval))
+	if strings.TrimSpace(sanitized.EvalID) == "" {
+		sum := sha256.Sum256([]byte(sanitized.ProjectID + "|" + sanitized.TargetRef + "|" + sanitized.BaseCommit + "|" + sanitized.CandidateCommit + "|" + string(sanitized.Status) + "|" + sanitized.ReasonCode + "|" + sanitized.EvaluatedAt.UTC().Format(time.RFC3339Nano)))
+		sanitized.EvalID = "eval-" + hex.EncodeToString(sum[:12])
+	}
 	key := oath.ReceiptBindingKey{
-		ProjectID:       eval.ProjectID,
-		TargetRef:       eval.TargetRef,
-		BaseCommit:      eval.BaseCommit,
-		CandidateCommit: eval.CandidateCommit,
+		ProjectID:       sanitized.ProjectID,
+		TargetRef:       sanitized.TargetRef,
+		BaseCommit:      sanitized.BaseCommit,
+		CandidateCommit: sanitized.CandidateCommit,
 	}
 	kStr := BindingKeyString(key)
 
@@ -696,11 +869,11 @@ func (s *BindingStore) RecordEvaluation(eval *oath.GateEvaluation) error {
 	if s.path != "" {
 		unlock, err := lockFileExclusive(s.path + ".lock")
 		if err != nil {
-			return oath.NewGateError(oath.StatusInconclusive, oath.ReasonInfraFault, "acquire binding store lock", true, err)
+			return wrapStoreErr(err, "acquire binding store lock")
 		}
 		defer unlock()
 		if err := s.reloadLocked(); err != nil {
-			return oath.NewGateError(oath.StatusInconclusive, oath.ReasonInfraFault, "reload binding store", true, err)
+			return wrapStoreErr(err, "reload binding store")
 		}
 	}
 
@@ -710,7 +883,7 @@ func (s *BindingStore) RecordEvaluation(eval *oath.GateEvaluation) error {
 		nextBindings[k] = cloneBinding(v)
 	}
 	nextEvals := cloneEvaluationsMap(s.evaluations)
-	nextEvals[kStr] = append(nextEvals[kStr], cloneEvaluation(*eval))
+	nextEvals[kStr] = append(nextEvals[kStr], cloneEvaluation(sanitized))
 	nextReserved := cloneReservationMap(s.reservedWaivers)
 	nextConsumed := cloneBoolMap(s.consumedWaivers)
 	nextMeta := cloneConsumedMetaMap(s.consumedWaiverMeta)
@@ -718,7 +891,7 @@ func (s *BindingStore) RecordEvaluation(eval *oath.GateEvaluation) error {
 
 	if s.path != "" {
 		if err := persistBindingStore(s.path, nextBindings, nextEvals, nextReserved, nextConsumed, nextMeta); err != nil {
-			return oath.NewGateError(oath.StatusInconclusive, oath.ReasonInfraFault, "persist evaluation history", true, err)
+			return wrapStoreErr(err, "persist evaluation history")
 		}
 	}
 
@@ -741,11 +914,11 @@ func (s *BindingStore) MarkWaiverConsumed(waiverID string) error {
 	if s.path != "" {
 		unlock, err := lockFileExclusive(s.path + ".lock")
 		if err != nil {
-			return oath.NewGateError(oath.StatusInconclusive, oath.ReasonInfraFault, "acquire binding store lock", true, err)
+			return wrapStoreErr(err, "acquire binding store lock")
 		}
 		defer unlock()
 		if err := s.reloadLocked(); err != nil {
-			return oath.NewGateError(oath.StatusInconclusive, oath.ReasonInfraFault, "reload binding store", true, err)
+			return wrapStoreErr(err, "reload binding store")
 		}
 	}
 
@@ -769,7 +942,7 @@ func (s *BindingStore) MarkWaiverConsumed(waiverID string) error {
 
 	if s.path != "" {
 		if err := persistBindingStore(s.path, nextBindings, nextEvals, nextReserved, nextConsumed, nextMeta); err != nil {
-			return oath.NewGateError(oath.StatusInconclusive, oath.ReasonInfraFault, "persist consumed waivers", true, err)
+			return wrapStoreErr(err, "persist consumed waivers")
 		}
 	}
 
@@ -820,6 +993,49 @@ func (s *BindingStore) EvaluationsFor(key oath.ReceiptBindingKey) []oath.GateEva
 	for i, ev := range evs {
 		out[i] = cloneEvaluation(ev)
 	}
+	return out
+}
+
+// AllEvaluations returns cloned copies of all persisted non-eligible GateEvaluations
+// across every transition, sorted chronologically by EvaluatedAt (R43).
+func (s *BindingStore) AllEvaluations() []oath.GateEvaluation {
+	s.refreshForRead()
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	var out []oath.GateEvaluation
+	for _, evs := range s.evaluations {
+		for _, ev := range evs {
+			out = append(out, receipt.SanitizeGateEvaluation(cloneEvaluation(ev)))
+		}
+	}
+	sort.Slice(out, func(i, j int) bool {
+		if !out[i].EvaluatedAt.Equal(out[j].EvaluatedAt) {
+			return out[i].EvaluatedAt.Before(out[j].EvaluatedAt)
+		}
+		if out[i].EvalID != out[j].EvalID {
+			return out[i].EvalID < out[j].EvalID
+		}
+		return out[i].CandidateCommit < out[j].CandidateCommit
+	})
+	return out
+}
+
+// AllBindings returns cloned copies of all write-once eligible receipt bindings,
+// sorted chronologically by BoundAt.
+func (s *BindingStore) AllBindings() []BindingRecord {
+	s.refreshForRead()
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	out := make([]BindingRecord, 0, len(s.bindings))
+	for _, b := range s.bindings {
+		out = append(out, cloneBinding(b))
+	}
+	sort.Slice(out, func(i, j int) bool {
+		if !out[i].BoundAt.Equal(out[j].BoundAt) {
+			return out[i].BoundAt.Before(out[j].BoundAt)
+		}
+		return out[i].ReceiptDigest < out[j].ReceiptDigest
+	})
 	return out
 }
 
@@ -922,14 +1138,20 @@ func persistBindingStore(path string, bindings map[string]BindingRecord, evaluat
 }
 
 func lockFileShared(lockPath string) (func(), error) {
+	if err := checkNoSymlinkAncestors(lockPath); err != nil {
+		return nil, err
+	}
 	if err := os.MkdirAll(filepath.Dir(lockPath), 0o700); err != nil {
 		return nil, err
 	}
 	if fi, err := os.Lstat(lockPath); err == nil && fi.Mode()&os.ModeSymlink != 0 {
-		return nil, fmt.Errorf("refusing symlink lock path %q", lockPath)
+		return nil, oath.NewGateError(oath.StatusPolicyViolation, oath.ReasonEscapingSymlinkOrCollision, fmt.Sprintf("refusing symlink lock path %q", lockPath), false, nil)
 	}
 	f, err := os.OpenFile(lockPath, os.O_CREATE|os.O_RDWR|syscall.O_NOFOLLOW, 0o600)
 	if err != nil {
+		if errors.Is(err, syscall.ELOOP) {
+			return nil, oath.NewGateError(oath.StatusPolicyViolation, oath.ReasonEscapingSymlinkOrCollision, fmt.Sprintf("refusing symlink lock path %q", lockPath), false, err)
+		}
 		return nil, err
 	}
 	if err := syscall.Flock(int(f.Fd()), syscall.LOCK_SH); err != nil {
@@ -943,14 +1165,20 @@ func lockFileShared(lockPath string) (func(), error) {
 }
 
 func lockFileExclusive(lockPath string) (func(), error) {
+	if err := checkNoSymlinkAncestors(lockPath); err != nil {
+		return nil, err
+	}
 	if err := os.MkdirAll(filepath.Dir(lockPath), 0o700); err != nil {
 		return nil, err
 	}
 	if fi, err := os.Lstat(lockPath); err == nil && fi.Mode()&os.ModeSymlink != 0 {
-		return nil, fmt.Errorf("refusing symlink lock path %q", lockPath)
+		return nil, oath.NewGateError(oath.StatusPolicyViolation, oath.ReasonEscapingSymlinkOrCollision, fmt.Sprintf("refusing symlink lock path %q", lockPath), false, nil)
 	}
 	f, err := os.OpenFile(lockPath, os.O_CREATE|os.O_RDWR|syscall.O_NOFOLLOW, 0o600)
 	if err != nil {
+		if errors.Is(err, syscall.ELOOP) {
+			return nil, oath.NewGateError(oath.StatusPolicyViolation, oath.ReasonEscapingSymlinkOrCollision, fmt.Sprintf("refusing symlink lock path %q", lockPath), false, err)
+		}
 		return nil, err
 	}
 	if err := syscall.Flock(int(f.Fd()), syscall.LOCK_EX); err != nil {
@@ -964,12 +1192,15 @@ func lockFileExclusive(lockPath string) (func(), error) {
 }
 
 func writeFileAtomic(path string, data []byte, perm os.FileMode) error {
+	if err := checkNoSymlinkAncestors(path); err != nil {
+		return err
+	}
 	dir := filepath.Dir(path)
 	if err := os.MkdirAll(dir, 0o700); err != nil {
 		return err
 	}
 	if fi, err := os.Lstat(path); err == nil && fi.Mode()&os.ModeSymlink != 0 {
-		return fmt.Errorf("refusing symlink target path %q", path)
+		return oath.NewGateError(oath.StatusPolicyViolation, oath.ReasonEscapingSymlinkOrCollision, fmt.Sprintf("refusing symlink target path %q", path), false, nil)
 	}
 	tmp, err := os.CreateTemp(dir, ".oath-publish-*.tmp")
 	if err != nil {

@@ -22,6 +22,7 @@ Works directly over unmodified Git (`>= 2.38`) without forking Git or replacing 
 | `git oath attest` | Execute candidate verification inside Tier-2 `bwrap` sandbox (with `--expected-package`, `--claim-map`, `--scheduler-state`) and emit a signed DSSE `VerifierOutcome`. |
 | `git oath gate` | Evaluate Promotion Gate (`B1` observation default; `B2` enforced admission with live `--github-pr` assignment resolution, enrollment flags, and DSSE `--receipt-key` signing). |
 | `git oath publish` | Publish a cryptographically verified DSSE `AdmissionReceipt` via local CAS, `--atomic-push`, or `--github-update-refs` with 2-phase one-use waiver reservation and live assignment drift checks. |
+| `git oath history` | Read-only inspection of durable R43 blocked `GateEvaluation` history (`--binding-store`) and R44 persistent domain failures (`--scheduler-state`), strictly separated from quarantined R52 raw `--audit-dir` diagnostics. |
 | `git oath attempt` | Capture, list, or rebuild local Git attempt checkpoints under `refs/oath/attempts/...`. |
 | `git oath formal` | Verify Lean 4.37+ audits, SMT UNSAT proofs / SAT models, and SMT-LIB 2.7 roundtrip queries (enforcing explicit premises on implications). |
 | `git oath probe` | Characterize target Git repository and live GitHub/Forgejo publisher capabilities (`--github-owner`/`--forgejo-url`, `--require-qualified`). |

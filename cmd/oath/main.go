@@ -31,6 +31,8 @@ func run(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 		return cmdAttest(args[1:], stdout, stderr)
 	case "publish":
 		return cmdPublish(args[1:], stdout, stderr)
+	case "history":
+		return cmdHistory(args[1:], stdout, stderr)
 	case "attempt":
 		return cmdAttempt(args[1:], stdout, stderr)
 	case "formal":
@@ -66,6 +68,7 @@ Commands:
   gate     Promotion Gate (default Mode B1 observation; B2 enforced)
   attest   Execute tests in Tier-2 bwrap sandbox & emit signed DSSE outcome
   publish  Publish a verified AdmissionReceipt (local CAS or atomic push)
+  history  Inspect durable R43 gate evaluation history and R44 persistent failures (read-only)
   attempt  Capture, list, or rebuild local Git attempt checkpoints
   formal   Verify Lean 4.37+ audits, SMT proofs/models, and roundtrip queries
   probe    Phase 0 target capability characterization

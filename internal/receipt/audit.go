@@ -59,15 +59,16 @@ func SanitizePeerFinding(f oath.DiagnosticFinding, hidden bool) oath.DiagnosticF
 
 	return oath.DiagnosticFinding{
 		ReasonCode:     code,
-		CaseID:         truncateUTF8(stripControlsAndANSI(f.CaseID, false), 512),
-		Path:           truncateUTF8(stripControlsAndANSI(f.Path, false), 512),
+		CaseID:         truncateUTF8(sanitizeSingleLine(f.CaseID), 512),
+		Path:           truncateUTF8(sanitizeSingleLine(f.Path), 512),
 		Retryable:      f.Retryable,
 		Counterexample: truncateUTF8(sanitizeCounterexample(f.Counterexample), oath.MaxPeerWitnessBytes),
 	}
 }
 
 // BuildAuditRecord computes the SHA-256 integrity digest and exact byte size
-// over the full raw input, then returns an immutable AuditRecord and a bounded
+// over the full raw input, then returns an immutable AuditRecord (also carrying
+// StoredDigest and StoredByteSize over the exact persisted bytes) and a bounded
 // defensive copy of stored bytes (truncated cleanly if maxBytes >= 0 and len(raw) > maxBytes).
 func BuildAuditRecord(raw []byte, maxBytes int, reasonCode, retentionPolicy string) (*oath.AuditRecord, []byte) {
 	sum := sha256.Sum256(raw)
@@ -82,24 +83,156 @@ func BuildAuditRecord(raw []byte, maxBytes int, reasonCode, retentionPolicy stri
 	stored := make([]byte, storedLen)
 	copy(stored, raw[:storedLen])
 
-	rec := &oath.AuditRecord{
+	storedDigest := digest
+	if truncated {
+		storedSum := sha256.Sum256(stored)
+		storedDigest = hex.EncodeToString(storedSum[:])
+	}
+
+	return &oath.AuditRecord{
 		SchemaVersion:   schemaVersionAudit,
 		AuditID:         "audit-" + digest[:16],
 		IntegrityDigest: digest,
 		ByteSize:        oath.Counter(len(raw)),
+		StoredDigest:    storedDigest,
+		StoredByteSize:  oath.Counter(len(stored)),
 		Truncated:       truncated,
 		RetentionPolicy: retentionPolicy,
 		ReasonCode:      oath.SafeReasonCode(reasonCode),
 		CreatedAt:       time.Now().UTC(),
+	}, stored
+}
+
+// AuditIDFromDigest derives the canonical audit ID ("audit-<16-hex>") from a
+// 64-char lowercase hex SHA-256 AuditRecordDigest (R52).
+func AuditIDFromDigest(digest string) (string, bool) {
+	if !isLowerHexSHA256(digest) {
+		return "", false
 	}
-	return rec, stored
+	return "audit-" + digest[:16], true
+}
+
+func isLowerHexSHA256(s string) bool {
+	if len(s) != 64 {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if !((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f')) {
+			return false
+		}
+	}
+	return true
+}
+
+// SanitizeGateEvaluation enforces R52 separation on a GateEvaluation before
+// writing it to durable protected history (BindingStore) or public output
+// (--out-eval, oath history): allowlisted reason codes only, peer-sanitized
+// findings/obligations/decisions, valid hex-only AuditRecordDigest, and
+// complete stripping of identifying details on policy violations.
+func SanitizeGateEvaluation(ev oath.GateEvaluation) oath.GateEvaluation {
+	cp := ev
+	if strings.TrimSpace(cp.SchemaVersion) == "" {
+		cp.SchemaVersion = oath.SchemaVersionGateEvaluation
+	}
+	if cp.EvaluatedAt.IsZero() {
+		cp.EvaluatedAt = time.Now().UTC()
+	}
+	cp.ReasonCode = oath.SafeReasonCode(cp.ReasonCode)
+	if !isLowerHexSHA256(cp.AuditRecordDigest) {
+		cp.AuditRecordDigest = ""
+	}
+	if len(ev.ExistingOutcomeDigests) > 0 {
+		cp.ExistingOutcomeDigests = append([]string(nil), ev.ExistingOutcomeDigests...)
+	} else {
+		cp.ExistingOutcomeDigests = nil
+	}
+
+	isViolation := cp.Status == oath.StatusPolicyViolation || policyViolationReasonCodes[cp.ReasonCode]
+
+	if len(ev.Findings) > 0 {
+		clean := make([]oath.DiagnosticFinding, 0, len(ev.Findings))
+		for _, f := range ev.Findings {
+			clean = append(clean, SanitizePeerFinding(f, isViolation))
+		}
+		cp.Findings = clean
+	} else {
+		cp.Findings = nil
+	}
+
+	if len(ev.OpenObligations) > 0 {
+		cleanObs := make([]oath.OpenObligation, 0, len(ev.OpenObligations))
+		for _, ob := range ev.OpenObligations {
+			safeRC := oath.SafeReasonCode(ob.ReasonCode)
+			if isViolation || policyViolationReasonCodes[safeRC] {
+				cleanObs = append(cleanObs, oath.OpenObligation{
+					Kind:       truncateUTF8(stripControlsAndANSI(ob.Kind, false), 64),
+					ReasonCode: safeRC,
+				})
+				continue
+			}
+			san := SanitizePeerFinding(oath.DiagnosticFinding{
+				ReasonCode:     safeRC,
+				CaseID:         ob.ID,
+				Counterexample: ob.Detail,
+			}, false)
+			cleanObs = append(cleanObs, oath.OpenObligation{
+				ID:         san.CaseID,
+				Kind:       truncateUTF8(stripControlsAndANSI(ob.Kind, false), 64),
+				ReasonCode: san.ReasonCode,
+				Detail:     truncateUTF8(san.Counterexample, 512),
+			})
+		}
+		cp.OpenObligations = cleanObs
+	} else {
+		cp.OpenObligations = nil
+	}
+
+	if len(ev.OpenDecisions) > 0 {
+		cleanDecs := make([]oath.OpenDecision, 0, len(ev.OpenDecisions))
+		for _, dec := range ev.OpenDecisions {
+			safeRC := oath.SafeReasonCode(dec.ReasonCode)
+			if isViolation || policyViolationReasonCodes[safeRC] {
+				cleanDecs = append(cleanDecs, oath.OpenDecision{
+					Kind:       truncateUTF8(stripControlsAndANSI(dec.Kind, false), 64),
+					ReasonCode: safeRC,
+				})
+				continue
+			}
+			san := SanitizePeerFinding(oath.DiagnosticFinding{
+				ReasonCode:     safeRC,
+				CaseID:         dec.ID,
+				Path:           dec.Scope,
+				Counterexample: dec.Summary,
+			}, false)
+			cleanDecs = append(cleanDecs, oath.OpenDecision{
+				ID:         san.CaseID,
+				Kind:       truncateUTF8(stripControlsAndANSI(dec.Kind, false), 64),
+				Summary:    truncateUTF8(san.Counterexample, 512),
+				Scope:      truncateUTF8(san.Path, 512),
+				ReasonCode: san.ReasonCode,
+			})
+		}
+		cp.OpenDecisions = cleanDecs
+	} else {
+		cp.OpenDecisions = nil
+	}
+	return cp
+}
+
+func sanitizeSingleLine(s string) string {
+	return sanitizeText(s, false)
 }
 
 func sanitizeCounterexample(s string) string {
+	return sanitizeText(s, true)
+}
+
+func sanitizeText(s string, keepNewlineTab bool) string {
 	if s == "" {
 		return ""
 	}
-	s = stripControlsAndANSI(s, true)
+	s = stripControlsAndANSI(s, keepNewlineTab)
 	for pass := 0; pass < 8; pass++ {
 		prev := s
 		s = scriptTagRegexp.ReplaceAllString(s, "")

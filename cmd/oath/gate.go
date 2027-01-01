@@ -43,7 +43,8 @@ func cmdGate(args []string, stdout, stderr io.Writer) int {
 	signersPath := fs.String("allowed-signers", "", "OpenSSH allowed_signers path (bootstrap B1 only; rejected in B2)")
 	waiversDir := fs.String("waivers-dir", "", "directory of detached DSSE-signed Waiver JSON envelopes")
 	oraclesPath := fs.String("oracles", "", "qualified OracleControl JSON array path (defaults to .oath/oracles.json on B)")
-	bindingStorePath := fs.String("binding-store", "", "durable BindingStore JSON path for consumed-waiver replay prevention")
+	bindingStorePath := fs.String("binding-store", "", "durable BindingStore JSON path for consumed-waiver replay prevention and R43 evaluation history")
+	auditDir := fs.String("audit-dir", "", "optional private directory for quarantined R52 raw diagnostics/logs (must be outside repo, mode 0700)")
 	consumeWaivers := fs.Bool("consume-waivers", false, "mark accepted waivers consumed in --binding-store on eligible outcome")
 	expectedObsDigest := fs.String("expected-observable-digest", "", "optional expected observable_inputs_digest for implementation outcomes")
 	gotestJSONPath := fs.String("gotest-json", "", "raw go test -json stream path (B1 observation advisory only)")
@@ -77,6 +78,28 @@ func cmdGate(args []string, stdout, stderr io.Writer) int {
 		return int(oath.ExitIncomplete)
 	}
 
+	var persistCfg gatePersistConfig
+	emitGateEarly := func(
+		jsonOut, quiet bool,
+		stdout, stderr io.Writer,
+		mode oath.DeploymentMode,
+		status oath.GateStatus,
+		reason string,
+		retryable bool,
+		projectID, targetRef, baseOID, candOID, candTree, policyDigest string,
+		outEval string,
+		findings []oath.DiagnosticFinding,
+		diagMsg string,
+	) int {
+		return emitGateEarlyWithPersist(
+			persistCfg,
+			jsonOut, quiet, stdout, stderr,
+			mode, status, reason, retryable,
+			projectID, targetRef, baseOID, candOID, candTree, policyDigest,
+			outEval, findings, diagMsg,
+		)
+	}
+
 	var mode oath.DeploymentMode
 	switch oath.DeploymentMode(*modeFlag) {
 	case oath.ModeObserve:
@@ -107,6 +130,30 @@ func cmdGate(args []string, stdout, stderr io.Writer) int {
 			*outEval, nil,
 			fmt.Sprintf("open repo: %v", err),
 		)
+	}
+
+	// Validate optional separate R52 raw audit directory strictly outside the repo working tree.
+	if trimmedAudit := strings.TrimSpace(*auditDir); trimmedAudit != "" {
+		if isPathInsideDir(trimmedAudit, gp.RepoRoot()) {
+			return emitGateEarly(
+				*jsonOut, *quiet, stdout, stderr,
+				mode, oath.StatusPolicyViolation, oath.ReasonPolicyViolation, false,
+				"", *refFlag, *baseRev, *candRev, "", "",
+				*outEval, nil,
+				fmt.Sprintf("--audit-dir %q must be outside repository working tree %q (R52)", trimmedAudit, gp.RepoRoot()),
+			)
+		}
+		if vErr := receipt.ValidateAuditDirPath(trimmedAudit); vErr != nil {
+			st, rc, retry := gateErrDetails(vErr, oath.StatusPolicyViolation, oath.ReasonPolicyViolation)
+			return emitGateEarly(
+				*jsonOut, *quiet, stdout, stderr,
+				mode, st, rc, retry,
+				"", *refFlag, *baseRev, *candRev, "", "",
+				*outEval, nil,
+				fmt.Sprintf("invalid --audit-dir %q: %v", trimmedAudit, vErr),
+			)
+		}
+		persistCfg.auditDir = trimmedAudit
 	}
 
 	candRef := *candRev
@@ -171,6 +218,30 @@ func cmdGate(args []string, stdout, stderr io.Writer) int {
 	}
 	if *refFlag == "" && pol.TargetRef != "" {
 		targetRef = pol.TargetRef
+	}
+
+	// Open optional durable BindingStore early so BOTH consumed-waiver checks (P0-12)
+	// AND durable R43 non-eligible GateEvaluation history cover all post-policy blocks
+	// on candidate C without consuming the write-once eligible binding slot.
+	var bindingStore *publish.BindingStore
+	var consumedWaiverIDs map[string]bool
+	if *bindingStorePath != "" {
+		bindingStore, err = publish.NewBindingStore(*bindingStorePath)
+		if err != nil {
+			st, rc, retry := gateErrDetails(err, oath.StatusInconclusive, oath.ReasonInfraFault)
+			if st == oath.StatusInconclusive && rc == oath.ReasonInfraFault {
+				retry = true
+			}
+			return emitGateEarly(
+				*jsonOut, *quiet, stdout, stderr,
+				mode, st, rc, retry,
+				pol.ProjectID, targetRef, baseOID, candOID, "", pol.Digest,
+				*outEval, nil,
+				fmt.Sprintf("open --binding-store %q: %v", *bindingStorePath, err),
+			)
+		}
+		consumedWaiverIDs = bindingStore.ConsumedWaivers()
+		persistCfg.bindingStore = bindingStore
 	}
 
 	// Build canonical source manifest for C and diff B -> C (preserve GateError status/reason, P1-17).
@@ -312,23 +383,6 @@ func cmdGate(args []string, stdout, stderr io.Writer) int {
 			)
 		}
 		view = bound.View
-	}
-
-	// Open optional durable BindingStore for consumed one-use waiver replay prevention (P0-12).
-	var bindingStore *publish.BindingStore
-	var consumedWaiverIDs map[string]bool
-	if *bindingStorePath != "" {
-		bindingStore, err = publish.NewBindingStore(*bindingStorePath)
-		if err != nil {
-			return emitGateEarly(
-				*jsonOut, *quiet, stdout, stderr,
-				mode, oath.StatusInconclusive, oath.ReasonInfraFault, true,
-				pol.ProjectID, targetRef, baseOID, candOID, candManifest.TreeOID, pol.Digest,
-				*outEval, nil,
-				fmt.Sprintf("open --binding-store %q: %v", *bindingStorePath, err),
-			)
-		}
-		consumedWaiverIDs = bindingStore.ConsumedWaivers()
 	}
 
 	if mode == oath.ModeEnforced && (*gotestJSONPath != "" || *runTests) {
@@ -1027,15 +1081,81 @@ func cmdGate(args []string, stdout, stderr io.Writer) int {
 				return int(oath.ExitIncomplete)
 			}
 		}
-	} else if out.Evaluation != nil && *outEval != "" {
-		raw, mErr := json.MarshalIndent(out.Evaluation, "", "  ")
-		if mErr != nil {
-			logDiag(stderr, *quiet, "marshal evaluation: %v", mErr)
-			return int(oath.ExitIncomplete)
+	} else if out.Evaluation != nil {
+		// R52: Quarantine raw/sensitive diagnostics strictly inside separate --audit-dir
+		// BEFORE sanitizing out.Evaluation for durable BindingStore history and --out-eval.
+		persistStatus := out.Status
+		persistReason := out.ReasonCode
+		persistFailed := false
+		if persistCfg.auditDir != "" {
+			auditPayload := buildGateAuditPayload(mode, out, outcomes)
+			auditDigest, auditErr := writeGateAuditRecord(persistCfg.auditDir, out.ReasonCode, auditPayload)
+			if auditErr != nil {
+				st, rc, _ := gateErrDetails(auditErr, oath.StatusInconclusive, oath.ReasonInfraFault)
+				logDiag(stderr, *quiet, "write R52 audit record to --audit-dir %q: %v", persistCfg.auditDir, auditErr)
+				persistFailed = true
+				if st == oath.StatusPolicyViolation {
+					persistStatus = oath.StatusPolicyViolation
+					persistReason = rc
+				} else if persistStatus != oath.StatusPolicyViolation {
+					persistStatus = oath.StatusInconclusive
+					persistReason = rc
+				}
+			} else {
+				out.Evaluation.AuditRecordDigest = auditDigest
+			}
 		}
-		if wErr := writeFileAtomic(*outEval, append(raw, '\n'), 0o600); wErr != nil {
-			logDiag(stderr, *quiet, "write --out-eval %q: %v", *outEval, wErr)
-			return int(oath.ExitIncomplete)
+
+		// R52: Enforce identical sanitization across BindingStore, --out-eval, and stdout summary
+		// (including resyncing summary.CaseID per P2-P2-1).
+		sanitizedEval := receipt.SanitizeGateEvaluation(*out.Evaluation)
+		*out.Evaluation = sanitizedEval
+		summary.Findings = sanitizedEval.Findings
+		if len(sanitizedEval.Findings) > 0 {
+			summary.CaseID = sanitizedEval.Findings[0].CaseID
+		} else {
+			summary.CaseID = ""
+		}
+
+		// R43: Durably persist non-eligible GateEvaluation referencing reused candidate C
+		// into protected BindingStore history without consuming the write-once eligible slot.
+		if !persistFailed && persistCfg.bindingStore != nil {
+			if recErr := persistCfg.bindingStore.RecordEvaluation(out.Evaluation); recErr != nil {
+				st, rc, _ := gateErrDetails(recErr, oath.StatusInconclusive, oath.ReasonInfraFault)
+				logDiag(stderr, *quiet, "persist blocked GateEvaluation to --binding-store: %v", recErr)
+				if st == oath.StatusPolicyViolation {
+					persistFailed = true
+					persistStatus = oath.StatusPolicyViolation
+					persistReason = rc
+				} else if mode == oath.ModeEnforced {
+					persistFailed = true
+					if persistStatus != oath.StatusPolicyViolation {
+						persistStatus = oath.StatusInconclusive
+						persistReason = rc
+					}
+				}
+			}
+		}
+
+		if persistFailed {
+			// P2-P1-4: Preserve --json single-object stdout contract even on persistence/symlink failure.
+			summary.Status = persistStatus
+			summary.Reason = oath.SafeReasonCode(persistReason)
+			if persistStatus == oath.StatusPolicyViolation {
+				summary.CaseID = ""
+				summary.Findings = []oath.DiagnosticFinding{{ReasonCode: summary.Reason}}
+			}
+			out.ExitCode = oath.ExitCodeForStatus(persistStatus)
+		} else if *outEval != "" {
+			raw, mErr := json.MarshalIndent(out.Evaluation, "", "  ")
+			if mErr != nil {
+				logDiag(stderr, *quiet, "marshal evaluation: %v", mErr)
+				return int(oath.ExitIncomplete)
+			}
+			if wErr := writeFileAtomic(*outEval, append(raw, '\n'), 0o600); wErr != nil {
+				logDiag(stderr, *quiet, "write --out-eval %q: %v", *outEval, wErr)
+				return int(oath.ExitIncomplete)
+			}
 		}
 	}
 
@@ -1087,7 +1207,133 @@ func loadAssignments(path string, receiptSvc *receipt.Service) (oath.AssignmentS
 	return snap, review.NewResolver(store), nil
 }
 
-func emitGateEarly(
+type gatePersistConfig struct {
+	bindingStore *publish.BindingStore
+	auditDir     string
+}
+
+type gateAuditOutcomeDiag struct {
+	RunID          string                 `json:"run_id"`
+	VerifierID     string                 `json:"verifier_id,omitempty"`
+	Profile        string                 `json:"profile,omitempty"`
+	Purpose        string                 `json:"purpose,omitempty"`
+	DomainVerdict  oath.DomainVerdict     `json:"domain_verdict,omitempty"`
+	Complete       bool                   `json:"complete"`
+	ExecutionError oath.NullableError     `json:"execution_error"`
+	FailedCases    []gateAuditCaseDiag    `json:"failed_cases,omitempty"`
+}
+
+type gateAuditCaseDiag struct {
+	ID         string                 `json:"id"`
+	Status     oath.CaseOutcomeStatus `json:"status"`
+	Diagnostic string                 `json:"diagnostic,omitempty"`
+}
+
+type gateAuditPayload struct {
+	SchemaVersion      string                   `json:"schema_version"`
+	Scope              string                   `json:"scope"`
+	Mode               oath.DeploymentMode      `json:"mode"`
+	EvalID             string                   `json:"eval_id,omitempty"`
+	ProjectID          string                   `json:"project_id,omitempty"`
+	TargetRef          string                   `json:"target_ref,omitempty"`
+	BaseCommit         string                   `json:"base_commit,omitempty"`
+	CandidateCommit    string                   `json:"candidate_commit,omitempty"`
+	Status             oath.GateStatus          `json:"status"`
+	ReasonCode         string                   `json:"reason_code"`
+	DiagnosticMessage  string                   `json:"diagnostic_message,omitempty"`
+	ProhibitedFindings []oath.DiagnosticFinding `json:"prohibited_findings,omitempty"`
+	ReviewReasons      []oath.OpenDecision      `json:"review_reasons,omitempty"`
+	TouchedControls    []string                 `json:"touched_controls,omitempty"`
+	TouchedSpecs       []string                 `json:"touched_specs,omitempty"`
+	EscapingSymlinks   []string                 `json:"escaping_symlinks,omitempty"`
+	PlatformCollisions []string                 `json:"platform_collisions,omitempty"`
+	OpenObligations    []oath.OpenObligation    `json:"open_obligations,omitempty"`
+	OpenDecisions      []oath.OpenDecision      `json:"open_decisions,omitempty"`
+	Findings           []oath.DiagnosticFinding `json:"findings,omitempty"`
+	OutcomeDiagnostics []gateAuditOutcomeDiag   `json:"outcome_diagnostics,omitempty"`
+	EvaluatedAt        time.Time                `json:"evaluated_at"`
+}
+
+func buildGateAuditPayload(mode oath.DeploymentMode, out *oath.GateOutput, outcomes []*oath.VerifierOutcome) gateAuditPayload {
+	p := gateAuditPayload{
+		SchemaVersion: "oath.audit-payload/v1",
+		Scope:         "gate",
+		Mode:          mode,
+		Status:        out.Status,
+		ReasonCode:    oath.SafeReasonCode(out.ReasonCode),
+		Findings:      out.Findings,
+		EvaluatedAt:   time.Now().UTC(),
+	}
+	if out.Evaluation != nil {
+		p.EvalID = out.Evaluation.EvalID
+		p.ProjectID = out.Evaluation.ProjectID
+		p.TargetRef = out.Evaluation.TargetRef
+		p.BaseCommit = out.Evaluation.BaseCommit
+		p.CandidateCommit = out.Evaluation.CandidateCommit
+		p.OpenObligations = out.Evaluation.OpenObligations
+		p.OpenDecisions = out.Evaluation.OpenDecisions
+		if !out.Evaluation.EvaluatedAt.IsZero() {
+			p.EvaluatedAt = out.Evaluation.EvaluatedAt
+		}
+	}
+	if out.DiffClass != nil {
+		p.ProhibitedFindings = out.DiffClass.ProhibitedFindings
+		p.ReviewReasons = out.DiffClass.ReviewReasons
+		p.TouchedControls = out.DiffClass.ControlPathsTouched
+		p.TouchedSpecs = out.DiffClass.SpecPathsTouched
+		p.EscapingSymlinks = out.DiffClass.EscapingSymlinks
+		p.PlatformCollisions = out.DiffClass.PlatformCollisions
+	}
+	for _, o := range outcomes {
+		if o == nil {
+			continue
+		}
+		var failedCases []gateAuditCaseDiag
+		if o.Implementation != nil {
+			for _, oc := range o.Implementation.ObservedCases {
+				if oc.Status != oath.CasePass {
+					failedCases = append(failedCases, gateAuditCaseDiag{
+						ID:         oc.ID,
+						Status:     oc.Status,
+						Diagnostic: oc.Diagnostic,
+					})
+				}
+			}
+		}
+		if o.DomainVerdict != oath.VerdictPass || !o.Complete || !o.ExecutionError.IsExplicitNull() || len(failedCases) > 0 {
+			p.OutcomeDiagnostics = append(p.OutcomeDiagnostics, gateAuditOutcomeDiag{
+				RunID:          o.RunID,
+				VerifierID:     o.VerifierID,
+				Profile:        o.Profile,
+				Purpose:        o.Purpose,
+				DomainVerdict:  o.DomainVerdict,
+				Complete:       o.Complete,
+				ExecutionError: o.ExecutionError,
+				FailedCases:    failedCases,
+			})
+		}
+	}
+	return p
+}
+
+func writeGateAuditRecord(auditDir, reasonCode string, payload any) (string, error) {
+	if strings.TrimSpace(auditDir) == "" {
+		return "", nil
+	}
+	raw, err := json.MarshalIndent(payload, "", "  ")
+	if err != nil {
+		return "", oath.NewGateError(oath.StatusInconclusive, oath.ReasonInfraFault, "marshal audit payload", false, err)
+	}
+	raw = append(raw, '\n')
+	rec, err := receipt.WriteAuditEntry(auditDir, raw, receipt.DefaultMaxAuditBytes, reasonCode, receipt.DefaultAuditRetention)
+	if err != nil {
+		return "", err
+	}
+	return rec.IntegrityDigest, nil
+}
+
+func emitGateEarlyWithPersist(
+	persistCfg gatePersistConfig,
 	jsonOut, quiet bool,
 	stdout, stderr io.Writer,
 	mode oath.DeploymentMode,
@@ -1104,31 +1350,92 @@ func emitGateEarly(
 	if len(findings) == 0 {
 		findings = []oath.DiagnosticFinding{{ReasonCode: safeReason, Retryable: retryable}}
 	}
+
+	now := time.Now().UTC()
+	idSum := sha256.Sum256([]byte(projectID + "|" + targetRef + "|" + baseOID + "|" + candOID + "|" + string(status) + "|" + safeReason + "|" + now.Format(time.RFC3339Nano)))
+	evalID := "eval-" + hex.EncodeToString(idSum[:12])
+
+	auditDigest := ""
+	if persistCfg.auditDir != "" {
+		rawPayload := gateAuditPayload{
+			SchemaVersion:     "oath.audit-payload/v1",
+			Scope:             "gate",
+			Mode:              mode,
+			EvalID:            evalID,
+			ProjectID:         projectID,
+			TargetRef:         targetRef,
+			BaseCommit:        baseOID,
+			CandidateCommit:   candOID,
+			Status:            status,
+			ReasonCode:        safeReason,
+			DiagnosticMessage: diagMsg,
+			Findings:          findings,
+			EvaluatedAt:       now,
+		}
+		d, auditErr := writeGateAuditRecord(persistCfg.auditDir, safeReason, rawPayload)
+		if auditErr != nil {
+			st, rc, _ := gateErrDetails(auditErr, oath.StatusInconclusive, oath.ReasonInfraFault)
+			logDiag(stderr, quiet, "write R52 audit record to --audit-dir %q: %v", persistCfg.auditDir, auditErr)
+			if st == oath.StatusPolicyViolation {
+				status = oath.StatusPolicyViolation
+				safeReason = rc
+			} else if status != oath.StatusPolicyViolation {
+				status = oath.StatusInconclusive
+				safeReason = rc
+			}
+		} else {
+			auditDigest = d
+		}
+	}
+
+	view := oath.AuthoritativeView{
+		Mode:       "git_only",
+		BaseCommit: baseOID,
+	}
+	view.ViewDigest = computeViewDigest(view)
+	ev := receipt.SanitizeGateEvaluation(oath.GateEvaluation{
+		SchemaVersion:      oath.SchemaVersionGateEvaluation,
+		EvalID:             evalID,
+		ProjectID:          projectID,
+		TargetRef:          targetRef,
+		BaseCommit:         baseOID,
+		CandidateCommit:    candOID,
+		CandidateTree:      candTree,
+		View:               view,
+		Status:             status,
+		ReasonCode:         safeReason,
+		Retryable:          retryable,
+		ActivePolicyDigest: policyDigest,
+		Findings:           findings,
+		AuditRecordDigest:  auditDigest,
+		EvaluatedAt:        now,
+	})
+
+	if persistCfg.bindingStore != nil &&
+		strings.TrimSpace(projectID) != "" &&
+		strings.TrimSpace(targetRef) != "" &&
+		strings.TrimSpace(baseOID) != "" &&
+		strings.TrimSpace(candOID) != "" {
+		if recErr := persistCfg.bindingStore.RecordEvaluation(&ev); recErr != nil {
+			st, rc, _ := gateErrDetails(recErr, oath.StatusInconclusive, oath.ReasonInfraFault)
+			logDiag(stderr, quiet, "persist early GateEvaluation to --binding-store: %v", recErr)
+			if st == oath.StatusPolicyViolation {
+				status = oath.StatusPolicyViolation
+				safeReason = rc
+				ev.Status = status
+				ev.ReasonCode = safeReason
+				ev = receipt.SanitizeGateEvaluation(ev)
+			} else if mode == oath.ModeEnforced && status != oath.StatusPolicyViolation {
+				status = oath.StatusInconclusive
+				safeReason = rc
+				ev.Status = status
+				ev.ReasonCode = safeReason
+			}
+		}
+	}
+
 	if outEval != "" {
-		now := time.Now().UTC()
-		view := oath.AuthoritativeView{
-			Mode:       "git_only",
-			BaseCommit: baseOID,
-		}
-		view.ViewDigest = computeViewDigest(view)
-		idSum := sha256.Sum256([]byte(projectID + "|" + targetRef + "|" + baseOID + "|" + candOID + "|" + safeReason))
-		ev := &oath.GateEvaluation{
-			SchemaVersion:      oath.SchemaVersionGateEvaluation,
-			EvalID:             "eval-" + hex.EncodeToString(idSum[:12]),
-			ProjectID:          projectID,
-			TargetRef:          targetRef,
-			BaseCommit:         baseOID,
-			CandidateCommit:    candOID,
-			CandidateTree:      candTree,
-			View:               view,
-			Status:             status,
-			ReasonCode:         safeReason,
-			Retryable:          retryable,
-			ActivePolicyDigest: policyDigest,
-			Findings:           findings,
-			EvaluatedAt:        now,
-		}
-		if raw, err := json.MarshalIndent(ev, "", "  "); err == nil {
+		if raw, err := json.MarshalIndent(&ev, "", "  "); err == nil {
 			_ = writeFileAtomic(outEval, append(raw, '\n'), 0o600)
 		}
 	}
@@ -1140,7 +1447,7 @@ func emitGateEarly(
 		Retryable:  retryable,
 		BaseCommit: baseOID,
 		Candidate:  candOID,
-		Findings:   findings,
+		Findings:   ev.Findings,
 	}
 	if jsonOut {
 		if err := emitJSON(stdout, summary); err != nil {

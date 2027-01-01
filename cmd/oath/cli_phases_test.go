@@ -2051,3 +2051,564 @@ func TestExternalReviewRemediationsCLI(t *testing.T) {
 		}
 	})
 }
+
+func TestDurableFailureHistoryAndAuditSeparation_R43_R44_R52(t *testing.T) {
+	if _, err := os.Stat("/usr/bin/bwrap"); err != nil {
+		if _, err2 := os.Stat("/bin/bwrap"); err2 != nil {
+			t.Skip("bwrap unavailable for Tier-2 R43/R44/R52 end-to-end test")
+		}
+	}
+
+	repoDir := t.TempDir()
+	extDir := t.TempDir()
+	auditDir := filepath.Join(extDir, "private-audit")
+	bindStorePath := filepath.Join(extDir, "binding-store.json")
+	schedPath := filepath.Join(extDir, "scheduler.json")
+
+	runGitCmd(t, repoDir, "init", "-b", "main")
+
+	_, verPriv, verPubLine, err := receipt.GenerateEd25519Keypair()
+	if err != nil {
+		t.Fatalf("keygen verifier: %v", err)
+	}
+	_, verKeyID, _ := receipt.ParseOpenSSHPublicKey(verPubLine)
+	verKeyPath := filepath.Join(extDir, "verifier.pem")
+	writeEd25519KeyPEM(t, verKeyPath, verPriv)
+
+	_, pubPriv, pubPubLine, err := receipt.GenerateEd25519Keypair()
+	if err != nil {
+		t.Fatalf("keygen publisher: %v", err)
+	}
+	_, pubKeyID, _ := receipt.ParseOpenSSHPublicKey(pubPubLine)
+	pubKeyPath := filepath.Join(extDir, "publisher.pem")
+	writeEd25519KeyPEM(t, pubKeyPath, pubPriv)
+
+	pol := oath.Policy{
+		SchemaVersion:     oath.SchemaVersionPolicy,
+		ProjectID:         "org:acme/demo-history",
+		TargetRef:         "refs/heads/main",
+		Mode:              oath.ModeEnforced,
+		TrustEpoch:        1,
+		Salt:              "hist-salt-r43",
+		SpecRootPrefixes:  []string{"docs/"},
+		DefaultProfile:    "go-core",
+		RequiredProfiles:  []string{"go-core"},
+		RequiredVerifiers: []string{"gotest-tier2"},
+		HardFloors: oath.AssuranceDimensions{
+			MinIsolationTier:     oath.Tier2,
+			RequireVerifiedTier2: true,
+			OracleIndependence:   "protected_blackbox",
+			EvidenceKind:         "go_test_json",
+			CoverageMode:         "enumerated",
+			MinBound:             1,
+		},
+		DefaultNewCaseFloor: oath.AssuranceDimensions{
+			MinIsolationTier:     oath.Tier2,
+			RequireVerifiedTier2: true,
+			OracleIndependence:   "protected_blackbox",
+			EvidenceKind:         "go_test_json",
+			CoverageMode:         "enumerated",
+			MinBound:             1,
+		},
+		RequiredReviewQuorum: 1,
+	}
+	polBytes, _ := json.MarshalIndent(pol, "", "  ")
+	invB := oath.Inventory{
+		SchemaVersion: "oath.inventory/v1",
+		Profile:       "go-core",
+		Platform:      defaultPlatform(),
+		Cases: []oath.InventoryCase{{
+			ID:         "example.com/hist/TestCore",
+			Suite:      "example.com/hist",
+			Leaf:       "TestCore",
+			Purpose:    "contract",
+			Profile:    "go-core",
+			Commitment: pol.HardFloors,
+		}},
+	}
+	invBytes, _ := json.MarshalIndent(invB, "", "  ")
+	signersRaw := []byte(fmt.Sprintf("verifier@acme.dev,role=verifier %s\npublisher@acme.dev,role=publisher %s\n", verPubLine, pubPubLine))
+	oraclesBytes, _ := json.MarshalIndent([]oath.OracleControl{{
+		OracleID:             "orc-hist-1",
+		GoodWitnessPassed:    true,
+		BadVariantPassed:     false,
+		BadVariantFailReason: "assertion_failed",
+		ExpectedFailReason:   "assertion_failed",
+		PremisesSatisfiable:  true,
+	}}, "", "  ")
+
+	writeFile(t, filepath.Join(repoDir, ".oath", "policy.json"), polBytes)
+	writeFile(t, filepath.Join(repoDir, ".oath", "inventory.json"), invBytes)
+	writeFile(t, filepath.Join(repoDir, ".oath", "oracles.json"), oraclesBytes)
+	writeFile(t, filepath.Join(repoDir, ".oath", "allowed_signers"), signersRaw)
+	writeFile(t, filepath.Join(repoDir, "docs", "SPEC.md"), []byte("# Spec v1\n"))
+	writeFile(t, filepath.Join(repoDir, "go.mod"), []byte("module example.com/hist\n\ngo 1.21\n"))
+	writeFile(t, filepath.Join(repoDir, "core_test.go"), []byte("package hist\nimport \"testing\"\nfunc TestCore(t *testing.T) {}\n"))
+	runGitCmd(t, repoDir, "add", ".")
+	runGitCmd(t, repoDir, "commit", "-m", "base B")
+	baseOID := runGitCmd(t, repoDir, "rev-parse", "HEAD")
+
+	// Candidate 1 (C_fail): genuine failing test with unique diagnostic token.
+	runGitCmd(t, repoDir, "checkout", "-b", "cand-fail", baseOID)
+	writeFile(t, filepath.Join(repoDir, "core_test.go"), []byte("package hist\nimport \"testing\"\nfunc TestCore(t *testing.T) { t.Fatal(\"RAW_ATTEST_SECRET_TOKEN_98765\") }\n"))
+	runGitCmd(t, repoDir, "add", "core_test.go")
+	runGitCmd(t, repoDir, "commit", "-m", "failing candidate")
+	failOID := runGitCmd(t, repoDir, "rev-parse", "HEAD")
+
+	// Candidate 2 (C_pv): escaping symlink with unique secret path name (triggers R52 PolicyViolation).
+	runGitCmd(t, repoDir, "checkout", "-b", "cand-pv", baseOID)
+	if err := os.Symlink("../../etc/passwd", filepath.Join(repoDir, "secret-escape-marker-777")); err != nil {
+		t.Fatal(err)
+	}
+	runGitCmd(t, repoDir, "add", "secret-escape-marker-777")
+	runGitCmd(t, repoDir, "commit", "-m", "escaping symlink violation")
+	pvOID := runGitCmd(t, repoDir, "rev-parse", "HEAD")
+
+	// Candidate 3 (C_review): valid code + passing tests, initially blocked by review_required on GitHub PR,
+	// then approved and published reusing the EXACT SAME commit C_review (R43)!
+	runGitCmd(t, repoDir, "checkout", "-b", "cand-reuse", baseOID)
+	writeFile(t, filepath.Join(repoDir, "core_test.go"), []byte("package hist\nimport \"testing\"\nfunc TestCore(t *testing.T) { _ = 42 }\n"))
+	runGitCmd(t, repoDir, "add", "core_test.go")
+	runGitCmd(t, repoDir, "commit", "-m", "reusable candidate C")
+	reuseOID := runGitCmd(t, repoDir, "rev-parse", "HEAD")
+	runGitCmd(t, repoDir, "checkout", "main")
+
+	initialCommitCount := runGitCmd(t, repoDir, "rev-list", "--all", "--count")
+
+	// 1. R44 + R52: oath attest on C_fail records persistent domain failure + quarantines raw log in --audit-dir.
+	failOutcomesDir := filepath.Join(extDir, "fail-outcomes")
+	if err := os.MkdirAll(failOutcomesDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	failOutcomePath := filepath.Join(failOutcomesDir, "fail.dsse.json")
+	{
+		var out, errBuf bytes.Buffer
+		code := run([]string{
+			"attest", "--json",
+			"--repo", repoDir, "--base", baseOID, "--candidate", failOID,
+			"--key", verKeyPath, "--key-id", verKeyID,
+			"--scheduler-state", schedPath,
+			"--audit-dir", auditDir,
+			"--out", failOutcomePath,
+			"--", "./...",
+		}, nil, &out, &errBuf)
+		if code != int(oath.ExitFailed) {
+			t.Fatalf("attest C_fail expected exit 1, got %d out=%s err=%s", code, out.String(), errBuf.String())
+		}
+		if strings.Contains(out.String(), "RAW_ATTEST_SECRET_TOKEN_98765") {
+			t.Fatalf("R52 REGRESSION: attest stdout JSON leaked raw test diagnostic: %s", out.String())
+		}
+		var sum attestSummary
+		mustDecodeSingleJSON(t, out.Bytes(), &sum)
+		auditID, ok := receipt.AuditIDFromDigest(sum.AuditRecordDigest)
+		if !ok {
+			t.Fatalf("expected valid 64-hex audit_record_digest in attest summary, got %q", sum.AuditRecordDigest)
+		}
+		rec, blob, err := receipt.ReadAuditRecord(auditDir, auditID)
+		if err != nil {
+			t.Fatalf("ReadAuditRecord(%s): %v", auditID, err)
+		}
+		if rec.IntegrityDigest != sum.AuditRecordDigest || !strings.Contains(string(blob), "RAW_ATTEST_SECRET_TOKEN_98765") {
+			t.Fatalf("quarantined attest audit blob missing raw diagnostic: rec=%+v blob=%s", rec, string(blob))
+		}
+		// P2-P1-3: scheduler.json on disk must NEVER leak raw test diagnostics!
+		schedDiskRaw, err := os.ReadFile(schedPath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if strings.Contains(string(schedDiskRaw), "RAW_ATTEST_SECRET_TOKEN_98765") {
+			t.Fatalf("P2-P1-3 REGRESSION: scheduler.json leaked raw attest secret token!")
+		}
+	}
+
+	// Second attest on identical C_fail is blocked by R44 persistent failure without re-running.
+	{
+		var out, errBuf bytes.Buffer
+		code := run([]string{
+			"attest", "--json",
+			"--repo", repoDir, "--base", baseOID, "--candidate", failOID,
+			"--key", verKeyPath, "--key-id", verKeyID,
+			"--scheduler-state", schedPath,
+			"--", "./...",
+		}, nil, &out, &errBuf)
+		if code != int(oath.ExitFailed) {
+			t.Fatalf("second attest C_fail expected exit 1 (R44 persistent failure), got %d out=%s", code, out.String())
+		}
+	}
+
+	// 2. R43 + R52: oath gate B2 on C_fail persists GateEvaluation in binding-store + quarantines raw failure in --audit-dir.
+	absentAssignPath := filepath.Join(extDir, "assignments-absent.json")
+	writeFile(t, absentAssignPath, []byte(`{"snapshot_id":"snap-absent","authoritative_lookup":true,"authoritative_absent":true}`))
+	failEvalPath := filepath.Join(extDir, "fail-eval.json")
+	{
+		var out, errBuf bytes.Buffer
+		code := run([]string{
+			"gate", "--mode", "B2", "--json",
+			"--repo", repoDir, "--base", baseOID, "--candidate", failOID,
+			"--assignments", absentAssignPath,
+			"--outcomes-dir", failOutcomesDir,
+			"--binding-store", bindStorePath,
+			"--audit-dir", auditDir,
+			"--out-eval", failEvalPath,
+		}, nil, &out, &errBuf)
+		if code != int(oath.ExitFailed) {
+			t.Fatalf("gate C_fail expected exit 1, got %d out=%s err=%s", code, out.String(), errBuf.String())
+		}
+		var ev oath.GateEvaluation
+		rawEval, err := os.ReadFile(failEvalPath)
+		if err != nil {
+			t.Fatalf("read failEvalPath: %v", err)
+		}
+		mustDecodeSingleJSON(t, rawEval, &ev)
+		if ev.CandidateCommit != failOID || ev.Status != oath.StatusFailed || ev.AuditRecordDigest == "" {
+			t.Fatalf("unexpected persisted fail evaluation: %+v", ev)
+		}
+		failAuditID, ok := receipt.AuditIDFromDigest(ev.AuditRecordDigest)
+		if !ok {
+			t.Fatalf("expected valid audit_record_digest on fail eval, got %q", ev.AuditRecordDigest)
+		}
+		_, failBlob, err := receipt.ReadAuditRecord(auditDir, failAuditID)
+		if err != nil || !strings.Contains(string(failBlob), "RAW_ATTEST_SECRET_TOKEN_98765") {
+			t.Fatalf("expected raw failed case diagnostic in quarantined gate audit blob, err=%v blob=%s", err, string(failBlob))
+		}
+	}
+
+	// 3. R52 PolicyViolation separation: C_pv (escaping symlink) MUST keep secret path ONLY in --audit-dir,
+	//    NEVER in stdout, --out-eval, binding-store.json, or `oath history`.
+	pvEvalPath := filepath.Join(extDir, "pv-eval.json")
+	{
+		var out, errBuf bytes.Buffer
+		code := run([]string{
+			"gate", "--mode", "B2", "--json",
+			"--repo", repoDir, "--base", baseOID, "--candidate", pvOID,
+			"--binding-store", bindStorePath,
+			"--audit-dir", auditDir,
+			"--out-eval", pvEvalPath,
+		}, nil, &out, &errBuf)
+		if code != int(oath.ExitPolicyViolation) {
+			t.Fatalf("gate C_pv expected exit 5, got %d out=%s err=%s", code, out.String(), errBuf.String())
+		}
+		if strings.Contains(out.String(), "secret-escape-marker-777") {
+			t.Fatalf("R52 REGRESSION: gate stdout leaked prohibited symlink path: %s", out.String())
+		}
+		rawPVEval, err := os.ReadFile(pvEvalPath)
+		if err != nil {
+			t.Fatalf("read pvEvalPath: %v", err)
+		}
+		if strings.Contains(string(rawPVEval), "secret-escape-marker-777") {
+			t.Fatalf("R52 REGRESSION: --out-eval leaked prohibited symlink path: %s", string(rawPVEval))
+		}
+		rawStore, err := os.ReadFile(bindStorePath)
+		if err != nil {
+			t.Fatalf("read bindStorePath: %v", err)
+		}
+		if strings.Contains(string(rawStore), "secret-escape-marker-777") {
+			t.Fatalf("R52 REGRESSION: binding-store.json leaked prohibited symlink path!")
+		}
+		var pvEv oath.GateEvaluation
+		mustDecodeSingleJSON(t, rawPVEval, &pvEv)
+		pvAuditID, ok := receipt.AuditIDFromDigest(pvEv.AuditRecordDigest)
+		if !ok {
+			t.Fatalf("expected valid audit_record_digest on policy_violation eval, got %q", pvEv.AuditRecordDigest)
+		}
+		_, pvBlob, err := receipt.ReadAuditRecord(auditDir, pvAuditID)
+		if err != nil {
+			t.Fatalf("ReadAuditRecord(%s): %v", pvAuditID, err)
+		}
+		if !strings.Contains(string(pvBlob), "secret-escape-marker-777") {
+			t.Fatalf("expected raw prohibited symlink path inside quarantined --audit-dir blob, got: %s", string(pvBlob))
+		}
+	}
+
+	// 4. R43 Reuse of exact candidate C_reuse:
+	//    (a) Attest C_reuse cleanly TWICE with the same --scheduler-state (P2-P1-1 idempotent passing re-run!).
+	reuseOutcomesDir := filepath.Join(extDir, "reuse-outcomes")
+	if err := os.MkdirAll(reuseOutcomesDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	for runNum := 1; runNum <= 2; runNum++ {
+		var out, errBuf bytes.Buffer
+		code := run([]string{
+			"attest", "--json",
+			"--repo", repoDir, "--base", baseOID, "--candidate", reuseOID,
+			"--key", verKeyPath, "--key-id", verKeyID,
+			"--scheduler-state", schedPath,
+			"--audit-dir", auditDir,
+			"--out", filepath.Join(reuseOutcomesDir, "reuse.dsse.json"),
+			"--", "./...",
+		}, nil, &out, &errBuf)
+		if code != int(oath.ExitSuccess) {
+			t.Fatalf("attest C_reuse run #%d expected exit 0 (P2-P1-1), got %d out=%s err=%s", runNum, code, out.String(), errBuf.String())
+		}
+	}
+
+	//    (b) Mock GitHub PR initially returns CHANGES_REQUESTED -> gate exits 3 (review_required),
+	//        persists blocked GateEvaluation for C_reuse without burning write-once eligible binding!
+	var prApproved atomic.Bool
+	ghSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch {
+		case r.Method == http.MethodGet && strings.HasSuffix(r.URL.Path, "/repos/acme/demo-history/pulls/7"):
+			_, _ = fmt.Fprintf(w, `{"number":7,"state":"open","merged":false,"user":{"login":"dev"},"head":{"sha":%q,"ref":"cand-reuse"},"base":{"sha":%q,"ref":"main"},"updated_at":"2027-01-01T12:00:00Z"}`, reuseOID, baseOID)
+		case r.Method == http.MethodGet && strings.HasSuffix(r.URL.Path, "/repos/acme/demo-history/pulls/7/reviews"):
+			if prApproved.Load() {
+				_, _ = fmt.Fprintf(w, `[{"id":202,"state":"APPROVED","body":"Approved","commit_id":%q,"submitted_at":"2027-01-01T12:05:00Z","user":{"login":"publisher@acme.dev"}}]`, reuseOID)
+				return
+			}
+			_, _ = fmt.Fprintf(w, `[{"id":201,"state":"CHANGES_REQUESTED","body":"Wait for reviewer","commit_id":%q,"submitted_at":"2027-01-01T12:01:00Z","user":{"login":"publisher@acme.dev"}}]`, reuseOID)
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer ghSrv.Close()
+
+	{
+		prApproved.Store(false)
+		var out, errBuf bytes.Buffer
+		code := run([]string{
+			"gate", "--mode", "B2", "--json",
+			"--repo", repoDir, "--base", baseOID, "--candidate", reuseOID,
+			"--outcomes-dir", reuseOutcomesDir,
+			"--github-owner", "acme", "--github-repo", "demo-history", "--github-pr", "7", "--github-api-url", ghSrv.URL,
+			"--binding-store", bindStorePath,
+			"--audit-dir", auditDir,
+		}, nil, &out, &errBuf)
+		if code != int(oath.ExitReviewRequired) {
+			t.Fatalf("gate C_reuse before approval expected exit 3, got %d out=%s err=%s", code, out.String(), errBuf.String())
+		}
+	}
+
+	//    (c) Approve PR #7 on the EXACT SAME candidate C_reuse -> gate exits 0 (eligible) and publish lands C_reuse!
+	receiptPath := filepath.Join(extDir, "reuse-receipt.dsse.json")
+	{
+		prApproved.Store(true)
+		var out, errBuf bytes.Buffer
+		code := run([]string{
+			"gate", "--mode", "B2", "--json",
+			"--repo", repoDir, "--base", baseOID, "--candidate", reuseOID,
+			"--outcomes-dir", reuseOutcomesDir,
+			"--github-owner", "acme", "--github-repo", "demo-history", "--github-pr", "7", "--github-api-url", ghSrv.URL,
+			"--binding-store", bindStorePath,
+			"--audit-dir", auditDir,
+			"--out-receipt", receiptPath, "--receipt-key", pubKeyPath, "--receipt-key-id", pubKeyID,
+		}, nil, &out, &errBuf)
+		if code != int(oath.ExitSuccess) {
+			t.Fatalf("gate C_reuse after approval expected exit 0, got %d out=%s err=%s", code, out.String(), errBuf.String())
+		}
+	}
+	{
+		var out, errBuf bytes.Buffer
+		code := run([]string{
+			"publish", "--json",
+			"--repo", repoDir, "--ref", "refs/heads/main",
+			"--receipt", receiptPath,
+			"--binding-store", bindStorePath,
+		}, nil, &out, &errBuf)
+		if code != int(oath.ExitSuccess) {
+			t.Fatalf("publish reused C_reuse expected exit 0 (R43 write-once slot unconsumed), got %d out=%s err=%s", code, out.String(), errBuf.String())
+		}
+		if gotMain := runGitCmd(t, repoDir, "rev-parse", "refs/heads/main"); gotMain != reuseOID {
+			t.Fatalf("refs/heads/main = %s, want exact reused candidate %s", gotMain, reuseOID)
+		}
+	}
+
+	// Verify ZERO extra commits and ZERO automatic refs/oath/attempts checkpoints were created!
+	if afterCommitCount := runGitCmd(t, repoDir, "rev-list", "--all", "--count"); afterCommitCount != initialCommitCount {
+		t.Fatalf("expected commit count to remain %s (candidate reused without attempt commits), got %s", initialCommitCount, afterCommitCount)
+	}
+	if attemptRefs := strings.TrimSpace(runGitCmd(t, repoDir, "for-each-ref", "refs/oath/attempts")); attemptRefs != "" {
+		t.Fatalf("expected zero automatic refs/oath/attempts checkpoints, found: %s", attemptRefs)
+	}
+
+	// 5. Read-only `oath history` inspects ALL 3 durable blocked evaluations + R44 persistent failures
+	//    with zero raw secret leakage and zero filesystem writes (even on a 0500 read-only dir!).
+	roDir := t.TempDir()
+	roBind := filepath.Join(roDir, "binding-store.json")
+	roSched := filepath.Join(roDir, "scheduler.json")
+	bsRaw, err := os.ReadFile(bindStorePath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	scRaw, err := os.ReadFile(schedPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	writeFile(t, roBind, bsRaw)
+	writeFile(t, roSched, scRaw)
+	if err := os.Chmod(roDir, 0o500); err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = os.Chmod(roDir, 0o700) }()
+
+	{
+		var out, errBuf bytes.Buffer
+		code := run([]string{
+			"history", "--json",
+			"--binding-store", roBind,
+			"--scheduler-state", roSched,
+		}, nil, &out, &errBuf)
+		if code != int(oath.ExitSuccess) {
+			t.Fatalf("oath history on read-only dir expected exit 0, got %d out=%s err=%s", code, out.String(), errBuf.String())
+		}
+		if strings.Contains(out.String(), "secret-escape-marker-777") || strings.Contains(out.String(), "RAW_ATTEST_SECRET_TOKEN_98765") {
+			t.Fatalf("R52 REGRESSION: oath history leaked sensitive raw details: %s", out.String())
+		}
+		var hs historySummary
+		mustDecodeSingleJSON(t, out.Bytes(), &hs)
+		if hs.TotalEvaluations != 3 || hs.Returned != 3 {
+			t.Fatalf("expected 3 durable blocked evaluations in history, got %d/%d (%+v)", hs.Returned, hs.TotalEvaluations, hs.Evaluations)
+		}
+		if len(hs.PersistentFailures) != 1 || hs.PersistentFailures[0].ProjectID != "org:acme/demo-history" {
+			t.Fatalf("expected 1 R44 persistent failure with colon-safe project ID, got %+v", hs.PersistentFailures)
+		}
+		if len(hs.SchedulerGroups) < 2 {
+			t.Fatalf("expected >= 2 scheduler groups, got %d", len(hs.SchedulerGroups))
+		}
+	}
+	// Filter by exact candidate + status.
+	{
+		var out, errBuf bytes.Buffer
+		code := run([]string{
+			"history", "--json",
+			"--binding-store", roBind,
+			"--candidate", reuseOID,
+			"--status", string(oath.StatusReviewRequired),
+		}, nil, &out, &errBuf)
+		if code != int(oath.ExitSuccess) {
+			t.Fatalf("filtered oath history expected exit 0, got %d out=%s", code, out.String())
+		}
+		var hs historySummary
+		mustDecodeSingleJSON(t, out.Bytes(), &hs)
+		if hs.Returned != 1 || hs.Evaluations[0].CandidateCommit != reuseOID || hs.Evaluations[0].Status != oath.StatusReviewRequired {
+			t.Fatalf("unexpected filtered history: %+v", hs)
+		}
+	}
+
+	// 6. Negative security checks: inside-repo/symlink/0777 --audit-dir, symlink history stores, trailing args.
+	{
+		var out, errBuf bytes.Buffer
+		code := run([]string{
+			"gate", "--mode", "B2", "--json",
+			"--repo", repoDir, "--base", baseOID, "--candidate", reuseOID,
+			"--audit-dir", filepath.Join(repoDir, ".oath-audit-inside"),
+		}, nil, &out, &errBuf)
+		if code != int(oath.ExitPolicyViolation) {
+			t.Fatalf("gate inside-repo --audit-dir expected exit 5, got %d out=%s", code, out.String())
+		}
+	}
+	{
+		var out, errBuf bytes.Buffer
+		code := run([]string{
+			"attest", "--json",
+			"--repo", repoDir, "--base", baseOID, "--candidate", reuseOID,
+			"--key", verKeyPath,
+			"--audit-dir", filepath.Join(repoDir, "inside-audit"),
+		}, nil, &out, &errBuf)
+		if code != int(oath.ExitPolicyViolation) {
+			t.Fatalf("attest inside-repo --audit-dir expected exit 5, got %d out=%s", code, out.String())
+		}
+	}
+	{
+		symAudit := filepath.Join(extDir, "sym-audit")
+		if err := os.Symlink(auditDir, symAudit); err != nil {
+			t.Fatal(err)
+		}
+		var out, errBuf bytes.Buffer
+		code := run([]string{
+			"gate", "--mode", "B2", "--json",
+			"--repo", repoDir, "--base", baseOID, "--candidate", reuseOID,
+			"--audit-dir", symAudit,
+		}, nil, &out, &errBuf)
+		if code != int(oath.ExitPolicyViolation) {
+			t.Fatalf("gate symlink --audit-dir expected exit 5, got %d out=%s", code, out.String())
+		}
+	}
+	{
+		worldAudit := filepath.Join(extDir, "world-audit")
+		if err := os.Mkdir(worldAudit, 0o777); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Chmod(worldAudit, 0o777); err != nil {
+			t.Fatal(err)
+		}
+		var out, errBuf bytes.Buffer
+		code := run([]string{
+			"gate", "--mode", "B2", "--json",
+			"--repo", repoDir, "--base", baseOID, "--candidate", reuseOID,
+			"--audit-dir", worldAudit,
+		}, nil, &out, &errBuf)
+		if code != int(oath.ExitPolicyViolation) {
+			t.Fatalf("gate 0777 --audit-dir expected exit 5, got %d out=%s", code, out.String())
+		}
+	}
+	{
+		symBind := filepath.Join(extDir, "sym-bind.json")
+		if err := os.Symlink(bindStorePath, symBind); err != nil {
+			t.Fatal(err)
+		}
+		var out, errBuf bytes.Buffer
+		code := run([]string{"history", "--json", "--binding-store", symBind}, nil, &out, &errBuf)
+		if code != int(oath.ExitPolicyViolation) {
+			t.Fatalf("history symlink --binding-store expected exit 5, got %d out=%s", code, out.String())
+		}
+	}
+	{
+		var out, errBuf bytes.Buffer
+		code := run([]string{"history", "--json", "--binding-store", roBind, "extra-arg"}, nil, &out, &errBuf)
+		if code != int(oath.ExitPolicyViolation) {
+			t.Fatalf("history trailing positional arg expected exit 5, got %d out=%s", code, out.String())
+		}
+	}
+	// P2-P0-1: Symlinked ancestor in --audit-dir rejected by gate with exit 5 and writes ZERO files into target!
+	{
+		realTarget := t.TempDir()
+		realSub := filepath.Join(realTarget, "sub")
+		if err := os.Mkdir(realSub, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		symAnc := filepath.Join(extDir, "sym-ancestor")
+		if err := os.Symlink(realTarget, symAnc); err != nil {
+			t.Fatal(err)
+		}
+		var out, errBuf bytes.Buffer
+		code := run([]string{
+			"gate", "--mode", "B2", "--json",
+			"--repo", repoDir, "--base", baseOID, "--candidate", failOID,
+			"--assignments", absentAssignPath,
+			"--outcomes-dir", failOutcomesDir,
+			"--audit-dir", filepath.Join(symAnc, "sub"),
+		}, nil, &out, &errBuf)
+		if code != int(oath.ExitPolicyViolation) {
+			t.Fatalf("P2-P0-1 gate symlinked ancestor --audit-dir expected exit 5, got %d out=%s", code, out.String())
+		}
+		entries, _ := os.ReadDir(realSub)
+		if len(entries) != 0 {
+			t.Fatalf("P2-P0-1 REGRESSION: gate wrote %d audit files through symlinked ancestor!", len(entries))
+		}
+	}
+	// P2-P1-4: Symlinked binding-store .lock MUST return exit 5 AND emit valid JSON in BOTH Mode B1 and Mode B2!
+	for _, m := range []string{"B1", "B2"} {
+		lockDir := t.TempDir()
+		bsLockPath := filepath.Join(lockDir, "bs.json")
+		victim := filepath.Join(lockDir, "victim-lock")
+		if err := os.Symlink(victim, bsLockPath+".lock"); err != nil {
+			t.Fatal(err)
+		}
+		var out, errBuf bytes.Buffer
+		code := run([]string{
+			"gate", "--mode", m, "--json",
+			"--repo", repoDir, "--base", baseOID, "--candidate", failOID,
+			"--assignments", absentAssignPath,
+			"--outcomes-dir", failOutcomesDir,
+			"--binding-store", bsLockPath,
+		}, nil, &out, &errBuf)
+		if code != int(oath.ExitPolicyViolation) {
+			t.Fatalf("P2-P1-4 gate mode=%s symlinked binding-store .lock expected exit 5, got %d out=%s err=%s", m, code, out.String(), errBuf.String())
+		}
+		var sum oath.CLISummary
+		mustDecodeSingleJSON(t, out.Bytes(), &sum)
+		if sum.Status != oath.StatusPolicyViolation || sum.Reason != oath.ReasonEscapingSymlinkOrCollision {
+			t.Fatalf("P2-P1-4 gate mode=%s unexpected JSON summary: %+v", m, sum)
+		}
+	}
+}
