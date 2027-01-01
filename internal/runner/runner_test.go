@@ -7,6 +7,8 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -1007,5 +1009,238 @@ func TestGroupScheduler_ActiveWorkerBudgetAllowsUnlimitedSequentialRuns(t *testi
 	}
 	if _, _, err := ps.Plan(k5, "run-conc-5", "verifier"); err != nil {
 		t.Fatalf("expected conc-5 to succeed after conc-1 freed a slot: %v", err)
+	}
+}
+
+func TestGroupScheduler_ConfirmedDeadOwnerReconciliationAndCrossRunnerSafety(t *testing.T) {
+	dir := t.TempDir()
+	statePath := filepath.Join(dir, "scheduler.json")
+	ps, err := NewPersistentGroupScheduler(statePath, 2, 1)
+	if err != nil {
+		t.Fatalf("NewPersistentGroupScheduler: %v", err)
+	}
+	key := GroupKey{
+		ProjectID:            "proj-dead",
+		EffectiveInputDigest: "sha256:dead-owner-1",
+		Profile:              "go-core",
+		Purpose:              "contract",
+		Group:                "commit:abc123",
+	}
+
+	// 1. Acquire kernel execution lock BEFORE planning attempt.
+	releaseOwnerLock, err := AcquireRunExecutionLock(statePath, "run-dead-1")
+	if err != nil {
+		t.Fatalf("AcquireRunExecutionLock: %v", err)
+	}
+	assigned, dup, err := ps.PlanWithOwnerMeta(key, "run-dead-1", "verifier", LocalHostID(), true)
+	if err != nil || dup || assigned != "run-dead-1" {
+		t.Fatalf("PlanWithOwnerMeta: assigned=%q dup=%v err=%v", assigned, dup, err)
+	}
+	if ps.ActiveWorkers() != 1 {
+		t.Fatalf("expected ActiveWorkers=1, got %d", ps.ActiveWorkers())
+	}
+
+	// 2. While owner holds the kernel flock, TryProbeRunExecutionStopped MUST report ALIVE (false),
+	//    and ReconcileConfirmedDeadOwner(confirmedStopped=false) MUST refuse reconciliation!
+	stopped, probeRel, err := TryProbeRunExecutionStopped(statePath, "run-dead-1")
+	if err != nil || stopped || probeRel != nil {
+		t.Fatalf("expected live owner flock to report stopped=false, got stopped=%v err=%v", stopped, err)
+	}
+	if rec, err := ps.ReconcileConfirmedDeadOwner(key, "run-dead-1", false, oath.ReasonInfraFault); err == nil || rec {
+		t.Fatalf("expected ReconcileConfirmedDeadOwner(confirmedStopped=false) to fail closed, got rec=%v err=%v", rec, err)
+	}
+
+	// 3. Simulate unexpected process death (release flock WITHOUT CompleteAttempt and WITHOUT deleting lock file).
+	//    Manually recreate unlocked lock file inode to mirror SIGKILL leaving the lock file behind.
+	releaseOwnerLock()
+	lockPath, err := runExecutionLockPath(statePath, "run-dead-1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(lockPath, nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	stopped, probeRel, err = TryProbeRunExecutionStopped(statePath, "run-dead-1")
+	if err != nil || !stopped || probeRel == nil {
+		t.Fatalf("expected dead owner lock file to confirm stopped=true, got stopped=%v err=%v", stopped, err)
+	}
+	reconciled, err := ps.ReconcileConfirmedDeadOwner(key, "run-dead-1", true, oath.ReasonInfraFault)
+	probeRel(reconciled)
+	if err != nil || !reconciled {
+		t.Fatalf("ReconcileConfirmedDeadOwner failed: reconciled=%v err=%v", reconciled, err)
+	}
+	// Slot MUST now be released (ActiveWorkers == 0)!
+	if ps.ActiveWorkers() != 0 {
+		t.Fatalf("expected ActiveWorkers=0 after dead-owner reconciliation, got %d", ps.ActiveWorkers())
+	}
+	// Second reconciliation call MUST be idempotent (returns false, nil).
+	reconciled2, err := ps.ReconcileConfirmedDeadOwner(key, "run-dead-1", true, oath.ReasonInfraFault)
+	if err != nil || reconciled2 {
+		t.Fatalf("expected idempotent second ReconcileConfirmedDeadOwner -> (false, nil), got (%v, %v)", reconciled2, err)
+	}
+
+	// 4. Concurrent waiters racing to claim RetryInfraFault: EXACTLY ONE MUST WIN!
+	var wins atomic.Int32
+	var wg sync.WaitGroup
+	for i := 0; i < 8; i++ {
+		wg.Add(1)
+		idx := i
+		go func() {
+			defer wg.Done()
+			newRun := fmt.Sprintf("run-retry-race-%d", idx)
+			if rErr := ps.RetryInfraFaultWithOwnerMeta(key, "run-dead-1", newRun, "verifier", LocalHostID(), true); rErr == nil {
+				wins.Add(1)
+			}
+		}()
+	}
+	wg.Wait()
+	if wins.Load() != 1 {
+		t.Fatalf("expected EXACTLY 1 concurrent waiter to win RetryInfraFault, got %d", wins.Load())
+	}
+	if ps.ActiveWorkers() != 1 {
+		t.Fatalf("expected ActiveWorkers=1 for winning retry attempt, got %d", ps.ActiveWorkers())
+	}
+
+	// 5. Missing lock file (deleted externally) MUST return stopped=false (UNKNOWN, never assumed dead).
+	snap, _ := ps.Snapshot(key)
+	stoppedMissing, _, err := TryProbeRunExecutionStopped(statePath, snap.ActiveRunID)
+	if err != nil || stoppedMissing {
+		t.Fatalf("missing lock file must be treated as unknown (stopped=false), got stopped=%v err=%v", stoppedMissing, err)
+	}
+
+	// 6. Unsupported schema_version MUST fail closed with StatusPolicyViolation in BOTH loader paths.
+	badVerPath := filepath.Join(dir, "bad-schema.json")
+	if err := os.WriteFile(badVerPath, []byte(`{"schema_version":99,"total_workers_used":0,"groups":[],"persistent_failures":[]}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := NewPersistentGroupScheduler(badVerPath, 1, 2); err == nil {
+		t.Fatal("expected NewPersistentGroupScheduler to reject unsupported schema_version 99")
+	} else {
+		var ge *oath.GateError
+		if !errors.As(err, &ge) || ge.Status != oath.StatusPolicyViolation {
+			t.Fatalf("expected StatusPolicyViolation for schema_version 99, got %v", err)
+		}
+	}
+	if _, _, err := LoadSchedulerSnapshot(badVerPath); err == nil {
+		t.Fatal("expected LoadSchedulerSnapshot to reject unsupported schema_version 99")
+	} else {
+		var ge *oath.GateError
+		if !errors.As(err, &ge) || ge.Status != oath.StatusPolicyViolation {
+			t.Fatalf("expected LoadSchedulerSnapshot StatusPolicyViolation for schema_version 99, got %v", err)
+		}
+	}
+	// ISSUE1-P2-1: schema_version 2 MUST reject persistent_failure with omitted/zero digest_version!
+	badV2ZeroDV := filepath.Join(dir, "bad-v2-zero-dv.json")
+	if err := os.WriteFile(badV2ZeroDV, []byte(`{"schema_version":2,"total_workers_used":1,"groups":[],"persistent_failures":[{"project_id":"p","effective_input_digest":"d","run_id":"r"}]}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := LoadSchedulerSnapshot(badV2ZeroDV); err == nil {
+		t.Fatal("ISSUE1-P2-1 REGRESSION: schema_version 2 must reject digest_version 0")
+	} else {
+		var ge *oath.GateError
+		if !errors.As(err, &ge) || ge.Status != oath.StatusPolicyViolation {
+			t.Fatalf("expected StatusPolicyViolation for schema_version 2 digest_version 0, got %v", err)
+		}
+	}
+}
+
+func TestGroupScheduler_LegacyV1ToV2MigrationAndUnresolvedBlock(t *testing.T) {
+	const (
+		proj         = "github.com/acme/upgrade-test"
+		v1DigestC    = "1111111111111111111111111111111111111111111111111111111111111111"
+		v1DigestCPr  = "2222222222222222222222222222222222222222222222222222222222222222"
+		v2DigestTree = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+		origRunID    = "attest-b27f332-orig-1"
+	)
+	b27f332JSON := fmt.Sprintf(`{
+  "schema_version": 1,
+  "total_workers_used": 1,
+  "groups": [],
+  "persistent_failures": [
+    {
+      "project_id": %q,
+      "effective_input_digest": %q,
+      "run_id": %q
+    }
+  ]
+}`, proj, v1DigestC, origRunID)
+
+	metaC := PersistentFailureRecord{
+		ProjectID:            proj,
+		EffectiveInputDigest: v2DigestTree,
+		TreeContentDigest:    "tree-digest-c",
+		OriginatingCommit:    "commit-c",
+		PolicyDigest:         "pol-digest-1",
+		SpecIdentity:         "spec-digest-1",
+		Platform:             "linux/amd64",
+		Profile:              "go-core",
+		Purpose:              "contract",
+		VerifierID:           "gotest-tier2",
+	}
+
+	// Path A: b27f332 failure on C -> upgrade -> request on C (migrates to V2 with provenance) -> request on C' (hits V2!).
+	pathA := filepath.Join(t.TempDir(), "scheduler-a.json")
+	if err := os.WriteFile(pathA, []byte(b27f332JSON), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	schedA, err := NewPersistentGroupScheduler(pathA, 1, 4)
+	if err != nil {
+		t.Fatalf("open b27f332 state A: %v", err)
+	}
+	matchedRun, unres, unresRun, err := schedA.CheckOrMigratePersistentFailure(proj, v2DigestTree, v1DigestC, metaC)
+	if err != nil || unres || unresRun != "" || matchedRun != origRunID {
+		t.Fatalf("Path A migrate on C: matched=%q unres=%v unresRun=%q err=%v", matchedRun, unres, unresRun, err)
+	}
+	// Verify migrated V2 record on disk preserves V1 provenance and schema_version 2.
+	_, pfsA, err := LoadSchedulerSnapshot(pathA)
+	if err != nil || len(pfsA) != 1 {
+		t.Fatalf("LoadSchedulerSnapshot A: len=%d err=%v", len(pfsA), err)
+	}
+	if pfsA[0].DigestVersion != 2 || pfsA[0].MigratedFromDigest != v1DigestC || pfsA[0].EffectiveInputDigest != v2DigestTree || pfsA[0].OriginatingRunID != origRunID || pfsA[0].TreeContentDigest != "tree-digest-c" {
+		t.Fatalf("unexpected migrated V2 record: %+v", pfsA[0])
+	}
+	// Amended C' (different V1 digest, SAME V2 tree digest) MUST now hit V2 immediately!
+	matchedCPr, unresCPr, _, err := schedA.CheckOrMigratePersistentFailure(proj, v2DigestTree, v1DigestCPr, metaC)
+	if err != nil || unresCPr || matchedCPr != origRunID {
+		t.Fatalf("Path A amended C' expected V2 hit %q, got matched=%q unres=%v err=%v", origRunID, matchedCPr, unresCPr, err)
+	}
+
+	// Path B: b27f332 failure on C -> upgrade -> FIRST post-upgrade request is ALREADY amended C'!
+	// V1(C') cannot match V1(C) -> MUST stay blocked fail-closed as unresolved legacy failure!
+	pathB := filepath.Join(t.TempDir(), "scheduler-b.json")
+	if err := os.WriteFile(pathB, []byte(b27f332JSON), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	schedB, err := NewPersistentGroupScheduler(pathB, 1, 4)
+	if err != nil {
+		t.Fatalf("open b27f332 state B: %v", err)
+	}
+	matchedB, unresB, unresRunB, err := schedB.CheckOrMigratePersistentFailure(proj, v2DigestTree, v1DigestCPr, metaC)
+	if err != nil || matchedB != "" || !unresB || unresRunB != origRunID {
+		t.Fatalf("Path B direct C' must stay blocked as unresolved legacy failure: matched=%q unres=%v unresRun=%q err=%v", matchedB, unresB, unresRunB, err)
+	}
+	// Direct Plan on C' MUST ALSO fail closed with StatusInconclusive while legacy failure is unresolved!
+	if _, _, pErr := schedB.Plan(GroupKey{
+		ProjectID:            proj,
+		EffectiveInputDigest: v2DigestTree,
+		Profile:              "go-core",
+		Purpose:              "contract",
+		Group:                "commit:c-prime",
+	}, "run-c-prime", "verifier"); pErr == nil {
+		t.Fatal("Path B expected Plan on C' to fail closed while unresolved legacy failure exists")
+	} else {
+		var ge *oath.GateError
+		if !errors.As(pErr, &ge) || ge.Status != oath.StatusInconclusive || ge.ReasonCode != oath.ReasonIncompleteExecution {
+			t.Fatalf("Path B expected StatusInconclusive/ReasonIncompleteExecution, got %v", pErr)
+		}
+	}
+	// Explicit operator reconciliation promotes it to V2 so C' is now matched as StatusFailed!
+	if err := schedB.ReconcileLegacyFailure(proj, v1DigestC, v2DigestTree, metaC); err != nil {
+		t.Fatalf("ReconcileLegacyFailure: %v", err)
+	}
+	matchedAfterRec, unresAfterRec, _, err := schedB.CheckOrMigratePersistentFailure(proj, v2DigestTree, v1DigestCPr, metaC)
+	if err != nil || unresAfterRec || matchedAfterRec != origRunID {
+		t.Fatalf("after ReconcileLegacyFailure expected V2 hit %q, got matched=%q unres=%v err=%v", origRunID, matchedAfterRec, unresAfterRec, err)
 	}
 }

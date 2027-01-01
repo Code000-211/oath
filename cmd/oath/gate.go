@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"slices"
 	"strings"
 	"time"
 
@@ -44,6 +45,7 @@ func cmdGate(args []string, stdout, stderr io.Writer) int {
 	waiversDir := fs.String("waivers-dir", "", "directory of detached DSSE-signed Waiver JSON envelopes")
 	oraclesPath := fs.String("oracles", "", "qualified OracleControl JSON array path (defaults to .oath/oracles.json on B)")
 	bindingStorePath := fs.String("binding-store", "", "durable BindingStore JSON path for consumed-waiver replay prevention and R43 evaluation history")
+	schedulerStatePath := fs.String("scheduler-state", "", "optional read-only persistent GroupScheduler JSON path used strictly as a blocking source for R44 persistent domain failures (never grants admission)")
 	auditDir := fs.String("audit-dir", "", "optional private directory for quarantined R52 raw diagnostics/logs (must be outside repo, mode 0700)")
 	consumeWaivers := fs.Bool("consume-waivers", false, "mark accepted waivers consumed in --binding-store on eligible outcome")
 	expectedObsDigest := fs.String("expected-observable-digest", "", "optional expected observable_inputs_digest for implementation outcomes")
@@ -324,6 +326,35 @@ func cmdGate(args []string, stdout, stderr io.Writer) int {
 
 	parentSpecDigest := computeSpecDigest(polEngine, pol, baseManifest)
 	candSpecDigest := computeSpecDigest(polEngine, pol, candManifest)
+
+	// Load optional read-only --scheduler-state strictly as a BLOCKING source ONLY (R44).
+	// Symlink, corrupt JSON, or unsupported schema violations (StatusPolicyViolation) fail
+	// closed immediately with exit 5. Missing/unreadable state errors (StatusInconclusive)
+	// are retained and enforced AFTER gate.Evaluate so higher-precedence StatusPolicyViolation
+	// (exit 5), StatusStale (exit 4), and StatusFailed (exit 1) are never downgraded while
+	// missing/unreadable --scheduler-state still NEVER grants admission (ISSUE1-P1-1).
+	var (
+		schedRecords            []*runner.GroupRecord
+		schedPersistentFailures []runner.PersistentFailureRecord
+		schedLoadErr            error
+	)
+	if schedPath := strings.TrimSpace(*schedulerStatePath); schedPath != "" {
+		var sErr error
+		schedRecords, schedPersistentFailures, sErr = runner.LoadSchedulerSnapshot(schedPath)
+		if sErr != nil {
+			var ge *oath.GateError
+			if errors.As(sErr, &ge) && ge.Status == oath.StatusPolicyViolation {
+				return emitGateEarly(
+					*jsonOut, *quiet, stdout, stderr,
+					mode, ge.Status, ge.ReasonCode, false,
+					pol.ProjectID, targetRef, baseOID, candOID, candManifest.TreeOID, pol.Digest,
+					*outEval, nil,
+					fmt.Sprintf("read --scheduler-state %q (read-only blocking source): %v", schedPath, sErr),
+				)
+			}
+			schedLoadErr = sErr
+		}
+	}
 
 	view := oath.AuthoritativeView{
 		Mode:       "git_only",
@@ -1031,6 +1062,216 @@ func cmdGate(args []string, stdout, stderr io.Writer) int {
 		}
 	}
 
+	// R44 read-only blocking enforcement from --scheduler-state (NEVER grants admission!).
+	// Preserves higher-precedence StatusPolicyViolation (exit 5) and StatusStale (exit 4).
+	if strings.TrimSpace(*schedulerStatePath) != "" &&
+		out.Status != oath.StatusPolicyViolation &&
+		out.Status != oath.StatusStale {
+		ensureEvalForBlock := func() {
+			if out.Evaluation != nil {
+				return
+			}
+			idSum := sha256.Sum256([]byte(pol.ProjectID + "|" + targetRef + "|" + baseOID + "|" + candOID + "|sched-block|" + now.Format(time.RFC3339Nano)))
+			out.Evaluation = &oath.GateEvaluation{
+				SchemaVersion:      oath.SchemaVersionGateEvaluation,
+				EvalID:             "eval-" + hex.EncodeToString(idSum[:12]),
+				ProjectID:          pol.ProjectID,
+				TargetRef:          targetRef,
+				BaseCommit:         baseOID,
+				CandidateCommit:    candOID,
+				CandidateTree:      candManifest.TreeOID,
+				View:               view,
+				ActivePolicyDigest: pol.Digest,
+				ExpectedSpecDigest: parentSpecDigest,
+				ActualSpecDigest:   candSpecDigest,
+				EvaluatedAt:        now,
+			}
+		}
+
+		if schedLoadErr != nil {
+			// ISSUE1-P1-1: Missing or unreadable required --scheduler-state MUST NOT grant
+			// admission, while preserving higher-precedence StatusFailed (exit 1).
+			if out.Status != oath.StatusFailed {
+				logDiag(stderr, *quiet, "read --scheduler-state %q failed (blocking admission): %v", *schedulerStatePath, schedLoadErr)
+				out.Status = oath.StatusInconclusive
+				out.ReasonCode = oath.ReasonIncompleteExecution
+				out.ExitCode = oath.ExitIncomplete
+				out.Receipt = nil
+				ensureEvalForBlock()
+				out.Evaluation.Status = oath.StatusInconclusive
+				out.Evaluation.ReasonCode = oath.ReasonIncompleteExecution
+				out.Evaluation.Retryable = false
+				out.Evaluation.OpenObligations = append(out.Evaluation.OpenObligations, oath.OpenObligation{
+					ID:         "scheduler_state",
+					Kind:       "scheduler_state_unavailable",
+					ReasonCode: oath.ReasonIncompleteExecution,
+					Detail:     "required_scheduler_state_unavailable",
+				})
+				f := oath.DiagnosticFinding{
+					ReasonCode: oath.ReasonIncompleteExecution,
+					Retryable:  false,
+				}
+				out.Evaluation.Findings = append([]oath.DiagnosticFinding{f}, out.Evaluation.Findings...)
+				out.Findings = out.Evaluation.Findings
+				out.CLISummary.Status = oath.StatusInconclusive
+				out.CLISummary.Reason = oath.ReasonIncompleteExecution
+				out.CLISummary.Retryable = false
+				out.CLISummary.ReceiptHash = ""
+				out.CLISummary.Findings = out.Evaluation.Findings
+			}
+		} else {
+			candTreeContentDigest, treeErr := gitplumb.ComputeTreeContentDigest(candManifest)
+			if treeErr != nil {
+				return emitGateEarly(
+					*jsonOut, *quiet, stdout, stderr,
+					mode, oath.StatusInconclusive, oath.ReasonInfraFault, true,
+					pol.ProjectID, targetRef, baseOID, candOID, candManifest.TreeOID, pol.Digest,
+					*outEval, nil,
+					fmt.Sprintf("compute candidate tree content digest for --scheduler-state check: %v", treeErr),
+				)
+			}
+			var (
+				matchedV2PF        *runner.PersistentFailureRecord
+				unresolvedLegacyPF *runner.PersistentFailureRecord
+			)
+			for i := range schedPersistentFailures {
+				pf := &schedPersistentFailures[i]
+				if pf.ProjectID != pol.ProjectID {
+					continue
+				}
+				// Treat both DigestVersion < 2 (legacy b27f332) AND any V2 record lacking
+				// required tree/policy/spec matching metadata as unresolved fail-closed (ISSUE1-P2-1).
+				if pf.DigestVersion < 2 || pf.TreeContentDigest == "" || pf.PolicyDigest == "" || pf.SpecIdentity == "" {
+					if unresolvedLegacyPF == nil {
+						unresolvedLegacyPF = pf
+					}
+					continue
+				}
+				if matchesGatePersistentFailure(*pf, pol, candTreeContentDigest, candSpecDigest, *platformFlag) {
+					matchedV2PF = pf
+					break
+				}
+			}
+
+			switch {
+			case matchedV2PF != nil:
+				ob := oath.OpenObligation{
+					ID:         matchedV2PF.OriginatingRunID,
+					Kind:       "persistent_domain_failure",
+					ReasonCode: oath.ReasonRequiredCaseFailed,
+					Detail:     "originating_run_id=" + matchedV2PF.OriginatingRunID,
+				}
+				if out.Status != oath.StatusFailed {
+					out.Status = oath.StatusFailed
+					out.ReasonCode = oath.ReasonRequiredCaseFailed
+					out.ExitCode = oath.ExitFailed
+					out.Receipt = nil
+					ensureEvalForBlock()
+					out.Evaluation.Status = oath.StatusFailed
+					out.Evaluation.ReasonCode = oath.ReasonRequiredCaseFailed
+					out.Evaluation.Retryable = false
+					out.Evaluation.OpenObligations = append(out.Evaluation.OpenObligations, ob)
+					f := oath.DiagnosticFinding{
+						ReasonCode: oath.ReasonRequiredCaseFailed,
+						CaseID:     matchedV2PF.OriginatingRunID,
+						Retryable:  false,
+					}
+					out.Evaluation.Findings = append([]oath.DiagnosticFinding{f}, out.Evaluation.Findings...)
+					out.Findings = out.Evaluation.Findings
+					out.CLISummary.Status = oath.StatusFailed
+					out.CLISummary.Reason = oath.ReasonRequiredCaseFailed
+					out.CLISummary.Retryable = false
+					out.CLISummary.CaseID = matchedV2PF.OriginatingRunID
+					out.CLISummary.ReceiptHash = ""
+					out.CLISummary.Findings = out.Evaluation.Findings
+				} else if out.Evaluation != nil {
+					hasLink := false
+					for _, existing := range out.Evaluation.OpenObligations {
+						if existing.ID == matchedV2PF.OriginatingRunID {
+							hasLink = true
+							break
+						}
+					}
+					if !hasLink {
+						out.Evaluation.OpenObligations = append(out.Evaluation.OpenObligations, ob)
+					}
+				}
+
+			case unresolvedLegacyPF != nil && out.Status != oath.StatusFailed:
+				out.Status = oath.StatusInconclusive
+				out.ReasonCode = oath.ReasonIncompleteExecution
+				out.ExitCode = oath.ExitIncomplete
+				out.Receipt = nil
+				ensureEvalForBlock()
+				out.Evaluation.Status = oath.StatusInconclusive
+				out.Evaluation.ReasonCode = oath.ReasonIncompleteExecution
+				out.Evaluation.Retryable = false
+				out.Evaluation.OpenObligations = append(out.Evaluation.OpenObligations, oath.OpenObligation{
+					ID:         unresolvedLegacyPF.OriginatingRunID,
+					Kind:       "legacy_persistent_failure",
+					ReasonCode: oath.ReasonIncompleteExecution,
+					Detail:     "unresolved_legacy_v1_originating_run_id=" + unresolvedLegacyPF.OriginatingRunID,
+				})
+				f := oath.DiagnosticFinding{
+					ReasonCode: oath.ReasonIncompleteExecution,
+					CaseID:     unresolvedLegacyPF.OriginatingRunID,
+					Retryable:  false,
+				}
+				out.Evaluation.Findings = append([]oath.DiagnosticFinding{f}, out.Evaluation.Findings...)
+				out.Findings = out.Evaluation.Findings
+				out.CLISummary.Status = oath.StatusInconclusive
+				out.CLISummary.Reason = oath.ReasonIncompleteExecution
+				out.CLISummary.Retryable = false
+				out.CLISummary.CaseID = unresolvedLegacyPF.OriginatingRunID
+				out.CLISummary.ReceiptHash = ""
+				out.CLISummary.Findings = out.Evaluation.Findings
+
+			case out.Status == oath.StatusEligible:
+				for _, rec := range schedRecords {
+					if rec == nil || !rec.Frozen || rec.Key.ProjectID != pol.ProjectID {
+						continue
+					}
+					// Match exact candidate commit group OR legacy non-"commit:" frozen groups (ISSUE1-P2-2).
+					if rec.Key.Group != "commit:"+candOID && strings.HasPrefix(rec.Key.Group, "commit:") {
+						continue
+					}
+					freezeRC := oath.SafeReasonCode(rec.FreezeReason)
+					if freezeRC == oath.ReasonPolicyViolation && rec.FreezeReason == "" {
+						freezeRC = oath.ReasonAuthoritativeConflict
+					}
+					out.Status = oath.StatusInconclusive
+					out.ReasonCode = freezeRC
+					out.ExitCode = oath.ExitIncomplete
+					out.Receipt = nil
+					ensureEvalForBlock()
+					out.Evaluation.Status = oath.StatusInconclusive
+					out.Evaluation.ReasonCode = freezeRC
+					out.Evaluation.Retryable = false
+					out.Evaluation.OpenObligations = append(out.Evaluation.OpenObligations, oath.OpenObligation{
+						ID:         rec.ActiveRunID,
+						Kind:       "frozen_execution_group",
+						ReasonCode: freezeRC,
+						Detail:     "originating_run_id=" + rec.ActiveRunID,
+					})
+					f := oath.DiagnosticFinding{
+						ReasonCode: freezeRC,
+						CaseID:     rec.ActiveRunID,
+						Retryable:  false,
+					}
+					out.Evaluation.Findings = []oath.DiagnosticFinding{f}
+					out.Findings = out.Evaluation.Findings
+					out.CLISummary.Status = oath.StatusInconclusive
+					out.CLISummary.Reason = freezeRC
+					out.CLISummary.Retryable = false
+					out.CLISummary.CaseID = rec.ActiveRunID
+					out.CLISummary.ReceiptHash = ""
+					out.CLISummary.Findings = out.Evaluation.Findings
+					break
+				}
+			}
+		}
+	}
+
 	summary := out.CLISummary
 
 	if out.Status == oath.StatusEligible && out.Receipt != nil {
@@ -1175,6 +1416,43 @@ func cmdGate(args []string, stdout, stderr io.Writer) int {
 		fmt.Fprintln(stdout)
 	}
 	return int(out.ExitCode)
+}
+
+func matchesGatePersistentFailure(
+	pf runner.PersistentFailureRecord,
+	pol *oath.Policy,
+	candTreeContentDigest, candSpecDigest, platform string,
+) bool {
+	if pf.DigestVersion < 2 || pol == nil || pf.ProjectID != pol.ProjectID {
+		return false
+	}
+	if pf.TreeContentDigest == "" || pf.TreeContentDigest != candTreeContentDigest {
+		return false
+	}
+	if pf.PolicyDigest == "" || pf.PolicyDigest != pol.Digest {
+		return false
+	}
+	if pf.SpecIdentity == "" || pf.SpecIdentity != candSpecDigest {
+		return false
+	}
+	if pf.Platform != "" && platform != "" && pf.Platform != platform {
+		return false
+	}
+	if pf.Profile != "" {
+		if len(pol.RequiredProfiles) > 0 {
+			if !slices.Contains(pol.RequiredProfiles, pf.Profile) && pf.Profile != pol.DefaultProfile {
+				return false
+			}
+		} else if pol.DefaultProfile != "" && pf.Profile != pol.DefaultProfile {
+			return false
+		}
+	}
+	if pf.VerifierID != "" && len(pol.RequiredVerifiers) > 0 {
+		if !slices.Contains(pol.RequiredVerifiers, pf.VerifierID) {
+			return false
+		}
+	}
+	return true
 }
 
 func loadAssignments(path string, receiptSvc *receipt.Service) (oath.AssignmentSnapshot, *review.Resolver, error) {

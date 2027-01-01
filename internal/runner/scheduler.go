@@ -19,7 +19,11 @@ import (
 	"github.com/Code000-211/oath/pkg/oath"
 )
 
-const maxSchedulerStateFileBytes = 64 << 20
+const (
+	maxSchedulerStateFileBytes = 64 << 20
+	schedulerSchemaVersionV1   = 1
+	schedulerSchemaVersionV2   = 2
+)
 
 // AttemptState represents the lifecycle state of a single execution attempt.
 type AttemptState string
@@ -49,6 +53,8 @@ type ExecutionAttempt struct {
 	RunID         string
 	AttemptNumber int
 	Owner         string
+	HostID        string
+	HasOwnerLock  bool
 	State         AttemptState
 	Result        *oath.RunResult
 	Events        map[string]string                // eventID -> SHA-256(payload)
@@ -80,9 +86,12 @@ type GroupScheduler struct {
 	globalWorkerBudget int
 	totalWorkersUsed   int
 	groups             map[GroupKey]*GroupRecord
-	// Tracks genuine domain failures by (ProjectID, EffectiveInputDigest) so they persist
+	// Tracks V2 genuine domain failures by (ProjectID, EffectiveInputDigest) so they persist
 	// even across new run IDs, timestamps, seeds, resharding, or commit SHAs with identical inputs.
-	persistentFailures map[string]string // project+"\x00"+effectiveInputDigest -> originating runID
+	persistentFailures map[string]PersistentFailureRecord // project+"\x00"+v2Digest -> record
+	// Tracks unresolved legacy V1 (b27f332 / schema_version 1) domain failures until migrated
+	// via original commit C or explicit operator reconciliation.
+	unresolvedLegacyFailures map[string]PersistentFailureRecord // project+"\x00"+v1Digest -> record
 }
 
 // ExecutionLedger is an alias for GroupScheduler.
@@ -97,10 +106,11 @@ func NewGroupScheduler(maxInfraRetries, globalWorkerBudget int) *GroupScheduler 
 		globalWorkerBudget = 0
 	}
 	return &GroupScheduler{
-		maxInfraRetries:    maxInfraRetries,
-		globalWorkerBudget: globalWorkerBudget,
-		groups:             make(map[GroupKey]*GroupRecord),
-		persistentFailures: make(map[string]string),
+		maxInfraRetries:          maxInfraRetries,
+		globalWorkerBudget:       globalWorkerBudget,
+		groups:                   make(map[GroupKey]*GroupRecord),
+		persistentFailures:       make(map[string]PersistentFailureRecord),
+		unresolvedLegacyFailures: make(map[string]PersistentFailureRecord),
 	}
 }
 
@@ -162,6 +172,16 @@ type persistedDomainFailureRec struct {
 	ProjectID            string `json:"project_id"`
 	EffectiveInputDigest string `json:"effective_input_digest"`
 	RunID                string `json:"run_id"`
+	DigestVersion        int    `json:"digest_version,omitempty"`
+	MigratedFromDigest   string `json:"migrated_from_digest,omitempty"`
+	TreeContentDigest    string `json:"tree_content_digest,omitempty"`
+	OriginatingCommit    string `json:"originating_commit,omitempty"`
+	PolicyDigest         string `json:"policy_digest,omitempty"`
+	SpecIdentity         string `json:"spec_identity,omitempty"`
+	Platform             string `json:"platform,omitempty"`
+	Profile              string `json:"profile,omitempty"`
+	Purpose              string `json:"purpose,omitempty"`
+	VerifierID           string `json:"verifier_id,omitempty"`
 }
 
 type persistedGroupRecord struct {
@@ -181,6 +201,8 @@ type persistedExecutionAttempt struct {
 	RunID         string                            `json:"run_id"`
 	AttemptNumber int                               `json:"attempt_number"`
 	Owner         string                            `json:"owner"`
+	HostID        string                            `json:"host_id,omitempty"`
+	HasOwnerLock  bool                              `json:"has_owner_lock,omitempty"`
 	State         AttemptState                      `json:"state"`
 	Result        *persistedRunResult               `json:"result,omitempty"`
 	Events        map[string]string                 `json:"events"`
@@ -414,11 +436,158 @@ func readSchedulerFileNoFollow(path string) ([]byte, error) {
 	return data, nil
 }
 
+// LocalHostID returns a stable, non-secret host+boot identifier for the local
+// kernel instance so per-run flock liveness proofs are strictly scoped to the
+// same host and boot (preventing cross-runner false dead-owner recovery).
+func LocalHostID() string {
+	host, _ := os.Hostname()
+	bootBytes, _ := os.ReadFile("/proc/sys/kernel/random/boot_id")
+	bootID := strings.TrimSpace(string(bootBytes))
+	sum := sha256.Sum256([]byte("oath.host.v1\x00" + host + "\x00" + bootID))
+	return "host-" + hex.EncodeToString(sum[:16])
+}
+
+func runExecutionLockPath(persistPath, runID string) (string, error) {
+	if strings.TrimSpace(persistPath) == "" || strings.TrimSpace(runID) == "" {
+		return "", oath.NewGateError(oath.StatusInconclusive, oath.ReasonIncompleteExecution, "persistPath and runID are required for execution lock", false, nil)
+	}
+	absPath, err := filepath.Abs(filepath.Clean(persistPath))
+	if err != nil {
+		return "", fmt.Errorf("resolve scheduler path: %w", err)
+	}
+	sum := sha256.Sum256([]byte(runID))
+	return absPath + ".run." + hex.EncodeToString(sum[:16]) + ".lock", nil
+}
+
+// AcquireRunExecutionLock acquires an exclusive kernel flock on a per-run lock file
+// adjacent to persistPath BEFORE an owner registers its execution attempt. The lock
+// stays held for the entire lifetime of the owner's execution and is automatically
+// released by the kernel if the owner process dies unexpectedly (no PID-reuse race).
+func AcquireRunExecutionLock(persistPath, runID string) (func(), error) {
+	lockPath, err := runExecutionLockPath(persistPath, runID)
+	if err != nil {
+		return nil, err
+	}
+	if err := checkNoSymlinkSchedulerAncestors(lockPath); err != nil {
+		return nil, err
+	}
+	if err := os.MkdirAll(filepath.Dir(lockPath), 0o700); err != nil {
+		return nil, fmt.Errorf("ensure scheduler lock directory: %w", err)
+	}
+	if fi, lErr := os.Lstat(lockPath); lErr == nil {
+		if fi.Mode()&os.ModeSymlink != 0 {
+			return nil, oath.NewGateError(oath.StatusPolicyViolation, oath.ReasonEscapingSymlinkOrCollision, fmt.Sprintf("refusing symlink run lock path %q", lockPath), false, nil)
+		}
+		if !fi.Mode().IsRegular() {
+			return nil, oath.NewGateError(oath.StatusPolicyViolation, oath.ReasonPolicyViolation, fmt.Sprintf("run lock path %q must be a regular file", lockPath), false, nil)
+		}
+	}
+	lf, err := os.OpenFile(lockPath, os.O_CREATE|os.O_RDWR|syscall.O_NOFOLLOW, 0o600)
+	if err != nil {
+		if errors.Is(err, syscall.ELOOP) {
+			return nil, oath.NewGateError(oath.StatusPolicyViolation, oath.ReasonEscapingSymlinkOrCollision, fmt.Sprintf("refusing symlink run lock path %q", lockPath), false, err)
+		}
+		return nil, fmt.Errorf("open run lock file: %w", err)
+	}
+	if err := syscall.Flock(int(lf.Fd()), syscall.LOCK_EX|syscall.LOCK_NB); err != nil {
+		_ = lf.Close()
+		return nil, oath.NewGateError(oath.StatusInconclusive, oath.ReasonInfraFault, fmt.Sprintf("acquire run execution flock for %q: %v", runID, err), true, err)
+	}
+	var once sync.Once
+	return func() {
+		once.Do(func() {
+			_ = os.Remove(lockPath)
+			_ = syscall.Flock(int(lf.Fd()), syscall.LOCK_UN)
+			_ = lf.Close()
+		})
+	}, nil
+}
+
+// TryProbeRunExecutionStopped checks kernel-backed flock evidence on the SAME host
+// to determine whether runID's execution has definitively stopped.
+//   - Returns (false, nil, nil) if the owner still holds the flock (ALIVE) or if the
+//     lock file is missing/replaced (UNKNOWN — never assumed dead).
+//   - Returns (true, releaseFn, nil) ONLY when LOCK_EX|LOCK_NB succeeds on the exact
+//     existing inode, proving the owner process no longer holds its execution lock.
+//     The caller MUST hold the probe lock across ReconcileConfirmedDeadOwner and then
+//     call releaseFn(removeDeadLockFile).
+func TryProbeRunExecutionStopped(persistPath, runID string) (bool, func(remove bool), error) {
+	lockPath, err := runExecutionLockPath(persistPath, runID)
+	if err != nil {
+		return false, nil, err
+	}
+	if err := checkNoSymlinkSchedulerAncestors(lockPath); err != nil {
+		return false, nil, err
+	}
+	fi, lErr := os.Lstat(lockPath)
+	if lErr != nil {
+		if errors.Is(lErr, os.ErrNotExist) {
+			return false, nil, nil
+		}
+		return false, nil, lErr
+	}
+	if fi.Mode()&os.ModeSymlink != 0 {
+		return false, nil, oath.NewGateError(oath.StatusPolicyViolation, oath.ReasonEscapingSymlinkOrCollision, fmt.Sprintf("refusing symlink run lock path %q", lockPath), false, nil)
+	}
+	if !fi.Mode().IsRegular() {
+		return false, nil, oath.NewGateError(oath.StatusPolicyViolation, oath.ReasonPolicyViolation, fmt.Sprintf("run lock path %q must be a regular file", lockPath), false, nil)
+	}
+	// Open WITHOUT O_CREATE so a missing/deleted lock file is never mistaken for a dead owner.
+	lf, err := os.OpenFile(lockPath, os.O_RDWR|syscall.O_NOFOLLOW, 0)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return false, nil, nil
+		}
+		if errors.Is(err, syscall.ELOOP) {
+			return false, nil, oath.NewGateError(oath.StatusPolicyViolation, oath.ReasonEscapingSymlinkOrCollision, fmt.Sprintf("refusing symlink run lock path %q", lockPath), false, err)
+		}
+		return false, nil, err
+	}
+	if err := syscall.Flock(int(lf.Fd()), syscall.LOCK_EX|syscall.LOCK_NB); err != nil {
+		_ = lf.Close()
+		if errors.Is(err, syscall.EWOULDBLOCK) || errors.Is(err, syscall.EAGAIN) {
+			return false, nil, nil
+		}
+		return false, nil, err
+	}
+	// Confirm our locked fd still refers to the live inode at lockPath (closes open-vs-unlink race).
+	fInfo, fErr := lf.Stat()
+	pInfo, pErr := os.Lstat(lockPath)
+	if fErr != nil || pErr != nil || !os.SameFile(fInfo, pInfo) {
+		_ = syscall.Flock(int(lf.Fd()), syscall.LOCK_UN)
+		_ = lf.Close()
+		return false, nil, nil
+	}
+	var once sync.Once
+	release := func(remove bool) {
+		once.Do(func() {
+			if remove {
+				_ = os.Remove(lockPath)
+			}
+			_ = syscall.Flock(int(lf.Fd()), syscall.LOCK_UN)
+			_ = lf.Close()
+		})
+	}
+	return true, release, nil
+}
+
 // PersistentFailureRecord is a typed R44 persistent domain failure entry.
+// DigestVersion == 2 denotes a V2 commit-SHA-independent (TreeContentDigest) record;
+// DigestVersion < 2 denotes an unresolved legacy V1 (b27f332) record requiring migration.
 type PersistentFailureRecord struct {
 	ProjectID            string
 	EffectiveInputDigest string
 	OriginatingRunID     string
+	DigestVersion        int
+	MigratedFromDigest   string
+	TreeContentDigest    string
+	OriginatingCommit    string
+	PolicyDigest         string
+	SpecIdentity         string
+	Platform             string
+	Profile              string
+	Purpose              string
+	VerifierID           string
 }
 
 // LoadSchedulerSnapshot reads persisted GroupRecords and R44 persistent domain
@@ -439,23 +608,21 @@ func LoadSchedulerSnapshot(path string) ([]*GroupRecord, []PersistentFailureReco
 	if err := receipt.DecodeStrictJSON(raw, &st); err != nil {
 		return nil, nil, oath.NewGateError(oath.StatusPolicyViolation, oath.ReasonInvalidSignatureOrSchema, "corrupt or invalid persisted scheduler state", false, err)
 	}
-	groups, pfs := decodePersistedSchedulerState(st)
+	groups, pfs, legacyPFs, err := decodePersistedSchedulerState(st)
+	if err != nil {
+		return nil, nil, err
+	}
 	records := make([]*GroupRecord, 0, len(groups))
 	for _, rec := range groups {
 		records = append(records, rec)
 	}
 	sortGroupRecords(records)
-	pfOut := make([]PersistentFailureRecord, 0, len(pfs))
-	for pk, runID := range pfs {
-		proj, dig, ok := splitPersistKey(pk)
-		if !ok {
-			continue
-		}
-		pfOut = append(pfOut, PersistentFailureRecord{
-			ProjectID:            proj,
-			EffectiveInputDigest: dig,
-			OriginatingRunID:     runID,
-		})
+	pfOut := make([]PersistentFailureRecord, 0, len(pfs)+len(legacyPFs))
+	for _, rec := range pfs {
+		pfOut = append(pfOut, rec)
+	}
+	for _, rec := range legacyPFs {
+		pfOut = append(pfOut, rec)
 	}
 	sort.Slice(pfOut, func(i, j int) bool {
 		if pfOut[i].ProjectID != pfOut[j].ProjectID {
@@ -464,12 +631,24 @@ func LoadSchedulerSnapshot(path string) ([]*GroupRecord, []PersistentFailureReco
 		if pfOut[i].EffectiveInputDigest != pfOut[j].EffectiveInputDigest {
 			return pfOut[i].EffectiveInputDigest < pfOut[j].EffectiveInputDigest
 		}
+		if pfOut[i].DigestVersion != pfOut[j].DigestVersion {
+			return pfOut[i].DigestVersion < pfOut[j].DigestVersion
+		}
 		return pfOut[i].OriginatingRunID < pfOut[j].OriginatingRunID
 	})
 	return records, pfOut, nil
 }
 
-func decodePersistedSchedulerState(st persistedSchedulerState) (map[GroupKey]*GroupRecord, map[string]string) {
+func decodePersistedSchedulerState(st persistedSchedulerState) (map[GroupKey]*GroupRecord, map[string]PersistentFailureRecord, map[string]PersistentFailureRecord, error) {
+	if st.SchemaVersion != schedulerSchemaVersionV1 && st.SchemaVersion != schedulerSchemaVersionV2 {
+		return nil, nil, nil, oath.NewGateError(
+			oath.StatusPolicyViolation,
+			oath.ReasonInvalidSignatureOrSchema,
+			fmt.Sprintf("unsupported persisted scheduler schema_version %d", st.SchemaVersion),
+			false,
+			nil,
+		)
+	}
 	groups := make(map[GroupKey]*GroupRecord, len(st.Groups))
 	for _, pg := range st.Groups {
 		authCases := make(map[string]oath.CaseOutcomeStatus, len(pg.AuthoritativeCases))
@@ -498,6 +677,8 @@ func decodePersistedSchedulerState(st persistedSchedulerState) (map[GroupKey]*Gr
 				RunID:         pa.RunID,
 				AttemptNumber: pa.AttemptNumber,
 				Owner:         pa.Owner,
+				HostID:        pa.HostID,
+				HasOwnerLock:  pa.HasOwnerLock,
 				State:         pa.State,
 				Result:        fromPersistedResult(pa.Result),
 				Events:        events,
@@ -518,11 +699,54 @@ func decodePersistedSchedulerState(st persistedSchedulerState) (map[GroupKey]*Gr
 			SupersededRunIDs:     superseded,
 		}
 	}
-	pfs := make(map[string]string, len(st.PersistentFailures))
+	pfs := make(map[string]PersistentFailureRecord, len(st.PersistentFailures))
+	legacyPFs := make(map[string]PersistentFailureRecord)
 	for _, pf := range st.PersistentFailures {
-		pfs[persistKey(pf.ProjectID, pf.EffectiveInputDigest)] = pf.RunID
+		if strings.TrimSpace(pf.ProjectID) == "" || strings.TrimSpace(pf.EffectiveInputDigest) == "" || strings.TrimSpace(pf.RunID) == "" {
+			return nil, nil, nil, oath.NewGateError(
+				oath.StatusPolicyViolation,
+				oath.ReasonInvalidSignatureOrSchema,
+				"persisted scheduler persistent_failure missing required fields",
+				false,
+				nil,
+			)
+		}
+		dv := pf.DigestVersion
+		if dv == 0 && st.SchemaVersion == schedulerSchemaVersionV1 {
+			dv = 1
+		}
+		if dv != 1 && dv != 2 {
+			return nil, nil, nil, oath.NewGateError(
+				oath.StatusPolicyViolation,
+				oath.ReasonInvalidSignatureOrSchema,
+				fmt.Sprintf("unsupported persistent_failure digest_version %d for schema_version %d", pf.DigestVersion, st.SchemaVersion),
+				false,
+				nil,
+			)
+		}
+		rec := PersistentFailureRecord{
+			ProjectID:            pf.ProjectID,
+			EffectiveInputDigest: pf.EffectiveInputDigest,
+			OriginatingRunID:     pf.RunID,
+			DigestVersion:        dv,
+			MigratedFromDigest:   pf.MigratedFromDigest,
+			TreeContentDigest:    pf.TreeContentDigest,
+			OriginatingCommit:    pf.OriginatingCommit,
+			PolicyDigest:         pf.PolicyDigest,
+			SpecIdentity:         pf.SpecIdentity,
+			Platform:             pf.Platform,
+			Profile:              pf.Profile,
+			Purpose:              pf.Purpose,
+			VerifierID:           pf.VerifierID,
+		}
+		pk := persistKey(pf.ProjectID, pf.EffectiveInputDigest)
+		if dv < 2 {
+			legacyPFs[pk] = rec
+		} else {
+			pfs[pk] = rec
+		}
 	}
-	return groups, pfs
+	return groups, pfs, legacyPFs, nil
 }
 
 func sortGroupRecords(out []*GroupRecord) {
@@ -561,11 +785,33 @@ func (s *GroupScheduler) loadLocked() error {
 	if err := receipt.DecodeStrictJSON(raw, &st); err != nil {
 		return oath.NewGateError(oath.StatusPolicyViolation, oath.ReasonInvalidSignatureOrSchema, "corrupt or invalid persisted scheduler state", false, err)
 	}
-	groups, pfs := decodePersistedSchedulerState(st)
+	groups, pfs, legacyPFs, err := decodePersistedSchedulerState(st)
+	if err != nil {
+		return err
+	}
 	s.totalWorkersUsed = st.TotalWorkersUsed
 	s.groups = groups
 	s.persistentFailures = pfs
+	s.unresolvedLegacyFailures = legacyPFs
 	return nil
+}
+
+// EnsurePersisted ensures the backing scheduler.json file exists on disk as a
+// valid schema_version 2 snapshot without overwriting existing state.
+func (s *GroupScheduler) EnsurePersisted() error {
+	if s.persistPath == "" {
+		return nil
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.withFileLock(true, func() error {
+		if _, err := os.Lstat(s.persistPath); err == nil {
+			return s.loadLocked()
+		} else if !errors.Is(err, os.ErrNotExist) {
+			return err
+		}
+		return s.saveLocked()
+	})
 }
 
 func (s *GroupScheduler) saveLocked() error {
@@ -601,6 +847,8 @@ func (s *GroupScheduler) saveLocked() error {
 				RunID:         a.RunID,
 				AttemptNumber: a.AttemptNumber,
 				Owner:         a.Owner,
+				HostID:        a.HostID,
+				HasOwnerLock:  a.HasOwnerLock,
 				State:         a.State,
 				Result:        toPersistedResult(a.Result),
 				Events:        a.Events,
@@ -622,26 +870,60 @@ func (s *GroupScheduler) saveLocked() error {
 		})
 	}
 
-	pfKeys := make([]string, 0, len(s.persistentFailures))
-	for k := range s.persistentFailures {
-		pfKeys = append(pfKeys, k)
-	}
-	sort.Strings(pfKeys)
-	pfs := make([]persistedDomainFailureRec, 0, len(pfKeys))
-	for _, pk := range pfKeys {
-		proj, dig, ok := splitPersistKey(pk)
-		if !ok {
-			continue
+	pfs := make([]persistedDomainFailureRec, 0, len(s.persistentFailures)+len(s.unresolvedLegacyFailures))
+	for _, rec := range s.persistentFailures {
+		dv := rec.DigestVersion
+		if dv < 2 {
+			dv = 2
 		}
 		pfs = append(pfs, persistedDomainFailureRec{
-			ProjectID:            proj,
-			EffectiveInputDigest: dig,
-			RunID:                s.persistentFailures[pk],
+			ProjectID:            rec.ProjectID,
+			EffectiveInputDigest: rec.EffectiveInputDigest,
+			RunID:                rec.OriginatingRunID,
+			DigestVersion:        dv,
+			MigratedFromDigest:   rec.MigratedFromDigest,
+			TreeContentDigest:    rec.TreeContentDigest,
+			OriginatingCommit:    rec.OriginatingCommit,
+			PolicyDigest:         rec.PolicyDigest,
+			SpecIdentity:         rec.SpecIdentity,
+			Platform:             rec.Platform,
+			Profile:              rec.Profile,
+			Purpose:              rec.Purpose,
+			VerifierID:           rec.VerifierID,
 		})
 	}
+	for _, rec := range s.unresolvedLegacyFailures {
+		pfs = append(pfs, persistedDomainFailureRec{
+			ProjectID:            rec.ProjectID,
+			EffectiveInputDigest: rec.EffectiveInputDigest,
+			RunID:                rec.OriginatingRunID,
+			DigestVersion:        1,
+			MigratedFromDigest:   rec.MigratedFromDigest,
+			TreeContentDigest:    rec.TreeContentDigest,
+			OriginatingCommit:    rec.OriginatingCommit,
+			PolicyDigest:         rec.PolicyDigest,
+			SpecIdentity:         rec.SpecIdentity,
+			Platform:             rec.Platform,
+			Profile:              rec.Profile,
+			Purpose:              rec.Purpose,
+			VerifierID:           rec.VerifierID,
+		})
+	}
+	sort.Slice(pfs, func(i, j int) bool {
+		if pfs[i].ProjectID != pfs[j].ProjectID {
+			return pfs[i].ProjectID < pfs[j].ProjectID
+		}
+		if pfs[i].EffectiveInputDigest != pfs[j].EffectiveInputDigest {
+			return pfs[i].EffectiveInputDigest < pfs[j].EffectiveInputDigest
+		}
+		if pfs[i].DigestVersion != pfs[j].DigestVersion {
+			return pfs[i].DigestVersion < pfs[j].DigestVersion
+		}
+		return pfs[i].RunID < pfs[j].RunID
+	})
 
 	st := persistedSchedulerState{
-		SchemaVersion:      1,
+		SchemaVersion:      schedulerSchemaVersionV2,
 		TotalWorkersUsed:   s.totalWorkersUsed,
 		Groups:             groups,
 		PersistentFailures: pfs,
@@ -705,6 +987,12 @@ func splitPersistKey(pk string) (string, string, bool) {
 // instead of launching duplicate executions.
 // Genuine domain failures persist across identical effective inputs.
 func (s *GroupScheduler) Plan(key GroupKey, runID, owner string) (string, bool, error) {
+	return s.PlanWithOwnerMeta(key, runID, owner, "", false)
+}
+
+// PlanWithOwnerMeta registers (key, runID, owner) together with host/lock liveness
+// metadata BEFORE execution begins.
+func (s *GroupScheduler) PlanWithOwnerMeta(key GroupKey, runID, owner, hostID string, hasOwnerLock bool) (string, bool, error) {
 	if key.ProjectID == "" || key.EffectiveInputDigest == "" || runID == "" {
 		return "", false, oath.NewGateError(oath.StatusInconclusive, oath.ReasonIncompleteExecution, "projectID, effectiveInputDigest, and runID are required", false, nil)
 	}
@@ -737,12 +1025,34 @@ func (s *GroupScheduler) Plan(key GroupKey, runID, owner string) (string, bool, 
 
 		// Genuine domain failure persists across identical effective inputs regardless of runID/seed/shard.
 		pk := persistKey(key.ProjectID, key.EffectiveInputDigest)
-		if origRunID, failed := s.persistentFailures[pk]; failed {
-			retRunID, retDup = origRunID, true
+		if pfRec, failed := s.persistentFailures[pk]; failed {
+			retRunID, retDup = pfRec.OriginatingRunID, true
 			retErr = oath.NewGateError(
 				oath.StatusFailed,
 				oath.ReasonRequiredCaseFailed,
-				fmt.Sprintf("genuine domain failure persists for identical effective input digest (originating run %q)", origRunID),
+				fmt.Sprintf("genuine domain failure persists for identical effective input digest (originating run %q)", pfRec.OriginatingRunID),
+				false,
+				nil,
+			)
+			return nil
+		}
+		if legacyRec, failed := s.unresolvedLegacyFailures[pk]; failed {
+			retRunID, retDup = legacyRec.OriginatingRunID, true
+			retErr = oath.NewGateError(
+				oath.StatusFailed,
+				oath.ReasonRequiredCaseFailed,
+				fmt.Sprintf("legacy v1 domain failure persists for effective input digest (originating run %q)", legacyRec.OriginatingRunID),
+				false,
+				nil,
+			)
+			return nil
+		}
+		if unres, hasUnres := s.firstUnresolvedLegacyLocked(key.ProjectID); hasUnres {
+			retRunID, retDup = unres.OriginatingRunID, true
+			retErr = oath.NewGateError(
+				oath.StatusInconclusive,
+				oath.ReasonIncompleteExecution,
+				fmt.Sprintf("unresolved legacy v1 persistent failure (originating run %q) requires reconciliation before scheduling new runs", unres.OriginatingRunID),
 				false,
 				nil,
 			)
@@ -818,6 +1128,8 @@ func (s *GroupScheduler) Plan(key GroupKey, runID, owner string) (string, bool, 
 			RunID:         runID,
 			AttemptNumber: len(rec.Attempts) + 1,
 			Owner:         owner,
+			HostID:        hostID,
+			HasOwnerLock:  hasOwnerLock,
 			State:         AttemptPlanned,
 			Events:        make(map[string]string),
 			CaseEvents:    make(map[string]string),
@@ -938,6 +1250,13 @@ func (s *GroupScheduler) RecordEvent(key GroupKey, runID, eventID, caseID string
 // Timeouts and unknown causes become AttemptInconclusive (never relabeled as infra faults).
 // Late/superseded workers and post-seal mutations are strictly rejected.
 func (s *GroupScheduler) CompleteAttempt(key GroupKey, runID string, result *oath.RunResult) error {
+	return s.CompleteAttemptWithFailureMeta(key, runID, result, nil)
+}
+
+// CompleteAttemptWithFailureMeta finalizes an active execution attempt and attaches
+// V2 persistent-failure metadata (tree content digest, originating commit, policy/spec
+// digests, platform, profile, purpose, verifier) when result.DomainVerdict == VerdictFail.
+func (s *GroupScheduler) CompleteAttemptWithFailureMeta(key GroupKey, runID string, result *oath.RunResult, failMeta *PersistentFailureRecord) error {
 	if result == nil {
 		return oath.NewGateError(oath.StatusInconclusive, oath.ReasonIncompleteExecution, "nil run result", false, nil)
 	}
@@ -994,7 +1313,29 @@ func (s *GroupScheduler) CompleteAttempt(key GroupKey, runID string, result *oat
 			// Genuine domain failure: never retry as infra fault; persist across identical effective inputs.
 			attempt.State = AttemptDomainFailed
 			rec.PersistentDomainFail = true
-			s.persistentFailures[persistKey(key.ProjectID, key.EffectiveInputDigest)] = runID
+			pfRec := PersistentFailureRecord{
+				ProjectID:            key.ProjectID,
+				EffectiveInputDigest: key.EffectiveInputDigest,
+				OriginatingRunID:     runID,
+				DigestVersion:        2,
+				Profile:              key.Profile,
+				Purpose:              key.Purpose,
+			}
+			if failMeta != nil {
+				pfRec.TreeContentDigest = failMeta.TreeContentDigest
+				pfRec.OriginatingCommit = failMeta.OriginatingCommit
+				pfRec.PolicyDigest = failMeta.PolicyDigest
+				pfRec.SpecIdentity = failMeta.SpecIdentity
+				pfRec.Platform = failMeta.Platform
+				if failMeta.Profile != "" {
+					pfRec.Profile = failMeta.Profile
+				}
+				if failMeta.Purpose != "" {
+					pfRec.Purpose = failMeta.Purpose
+				}
+				pfRec.VerifierID = failMeta.VerifierID
+			}
+			s.persistentFailures[persistKey(key.ProjectID, key.EffectiveInputDigest)] = pfRec
 		case result.TimedOut:
 			// Timeouts are NEVER relabeled as infrastructure faults.
 			attempt.State = AttemptInconclusive
@@ -1105,15 +1446,95 @@ func (s *GroupScheduler) applyAuthoritativeLocked(rec *GroupRecord, attempt *Exe
 		if attempt != nil {
 			runID = attempt.RunID
 		}
-		s.persistentFailures[persistKey(rec.Key.ProjectID, rec.Key.EffectiveInputDigest)] = runID
+		pk := persistKey(rec.Key.ProjectID, rec.Key.EffectiveInputDigest)
+		if _, exists := s.persistentFailures[pk]; !exists {
+			s.persistentFailures[pk] = PersistentFailureRecord{
+				ProjectID:            rec.Key.ProjectID,
+				EffectiveInputDigest: rec.Key.EffectiveInputDigest,
+				OriginatingRunID:     runID,
+				DigestVersion:        2,
+				Profile:              rec.Key.Profile,
+				Purpose:              rec.Key.Purpose,
+			}
+		}
 	}
 	return nil
+}
+
+// ReconcileConfirmedDeadOwner atomically transitions an active non-terminal attempt
+// whose owner has been definitively proven stopped (confirmedStopped == true) to
+// AttemptInfraFailed, releasing its active worker slot so GlobalWorkerBudget is not
+// permanently exhausted and allowing a single bounded RetryInfraFault.
+// Returns (true, nil) if this call transitioned the attempt, or (false, nil) if the
+// attempt was already terminal, superseded, or reconciled by another waiter.
+// NEVER transitions an attempt unless confirmedStopped is true.
+func (s *GroupScheduler) ReconcileConfirmedDeadOwner(key GroupKey, deadRunID string, confirmedStopped bool, reason string) (bool, error) {
+	if !confirmedStopped {
+		return false, oath.NewGateError(
+			oath.StatusInconclusive,
+			oath.ReasonIncompleteExecution,
+			"refusing dead-owner reconciliation without confirmed execution-stop evidence",
+			false,
+			nil,
+		)
+	}
+	if strings.TrimSpace(deadRunID) == "" {
+		return false, oath.NewGateError(
+			oath.StatusInconclusive,
+			oath.ReasonIncompleteExecution,
+			"deadRunID is required for reconciliation",
+			false,
+			nil,
+		)
+	}
+
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	reconciled := false
+	lockErr := s.withFileLock(true, func() error {
+		if err := s.loadLocked(); err != nil {
+			return err
+		}
+		rec, ok := s.groups[key]
+		if !ok || rec.Frozen || rec.PersistentDomainFail || rec.ActiveRunID != deadRunID {
+			return nil
+		}
+		attempt := findAttempt(rec, deadRunID)
+		if attempt == nil || isTerminalAttemptState(attempt.State) {
+			return nil
+		}
+		safeReason := safeOptionalReason(reason)
+		if safeReason == "" {
+			safeReason = oath.ReasonInfraFault
+		}
+		attempt.State = AttemptInfraFailed
+		attempt.Result = &oath.RunResult{
+			RunID:            deadRunID,
+			InfraFault:       true,
+			InfraFaultReason: safeReason,
+			ExecutionError:   oath.SomeExecutionError(oath.ReasonInfraFault),
+			DomainVerdict:    oath.VerdictUnknown,
+		}
+		reconciled = true
+		return s.saveLocked()
+	})
+	if lockErr != nil {
+		return false, lockErr
+	}
+	return reconciled, nil
 }
 
 // RetryInfraFault closes a proven transient infrastructure failure, supersedes failedRunID,
 // and schedules a fresh WHOLE-GROUP attempt under the shared retry and worker budgets.
 // Never stitches partial results across attempts and never retries domain failures or timeouts.
 func (s *GroupScheduler) RetryInfraFault(key GroupKey, failedRunID, newRunID, owner string) error {
+	return s.RetryInfraFaultWithOwnerMeta(key, failedRunID, newRunID, owner, "", false)
+}
+
+// RetryInfraFaultWithOwnerMeta supersedes failedRunID and registers a fresh whole-group
+// attempt together with host/lock liveness metadata.
+func (s *GroupScheduler) RetryInfraFaultWithOwnerMeta(key GroupKey, failedRunID, newRunID, owner, hostID string, hasOwnerLock bool) error {
 	if newRunID == "" || newRunID == failedRunID {
 		return oath.NewGateError(oath.StatusInconclusive, oath.ReasonIncompleteExecution, "new unique runID is required for retry", false, nil)
 	}
@@ -1140,8 +1561,13 @@ func (s *GroupScheduler) RetryInfraFault(key GroupKey, failedRunID, newRunID, ow
 			retErr = oath.NewGateError(oath.StatusFailed, oath.ReasonRequiredCaseFailed, "cannot retry genuine domain failure as infrastructure fault", false, nil)
 			return nil
 		}
-		if pk := persistKey(key.ProjectID, key.EffectiveInputDigest); s.persistentFailures[pk] != "" {
+		pk := persistKey(key.ProjectID, key.EffectiveInputDigest)
+		if _, failed := s.persistentFailures[pk]; failed {
 			retErr = oath.NewGateError(oath.StatusFailed, oath.ReasonRequiredCaseFailed, "cannot retry persistent domain failure", false, nil)
+			return nil
+		}
+		if _, failed := s.unresolvedLegacyFailures[pk]; failed {
+			retErr = oath.NewGateError(oath.StatusFailed, oath.ReasonRequiredCaseFailed, "cannot retry legacy persistent domain failure", false, nil)
 			return nil
 		}
 		if rec.ActiveRunID != failedRunID {
@@ -1171,6 +1597,8 @@ func (s *GroupScheduler) RetryInfraFault(key GroupKey, failedRunID, newRunID, ow
 			RunID:         newRunID,
 			AttemptNumber: len(rec.Attempts) + 1,
 			Owner:         owner,
+			HostID:        hostID,
+			HasOwnerLock:  hasOwnerLock,
 			State:         AttemptPlanned,
 			Events:        make(map[string]string),
 			CaseEvents:    make(map[string]string),
@@ -1180,6 +1608,151 @@ func (s *GroupScheduler) RetryInfraFault(key GroupKey, failedRunID, newRunID, ow
 		rec.ActiveRunID = newRunID
 		rec.InfraRetriesUsed++
 		s.totalWorkersUsed++
+		return s.saveLocked()
+	})
+	if lockErr != nil {
+		return lockErr
+	}
+	return retErr
+}
+
+func (s *GroupScheduler) firstUnresolvedLegacyLocked(projectID string) (PersistentFailureRecord, bool) {
+	var best PersistentFailureRecord
+	found := false
+	for _, rec := range s.unresolvedLegacyFailures {
+		if rec.ProjectID != projectID {
+			continue
+		}
+		if !found || rec.EffectiveInputDigest < best.EffectiveInputDigest ||
+			(rec.EffectiveInputDigest == best.EffectiveInputDigest && rec.OriginatingRunID < best.OriginatingRunID) {
+			best = rec
+			found = true
+		}
+	}
+	return best, found
+}
+
+// CheckOrMigratePersistentFailure checks V2 persistent failures for (projectID, v2Digest),
+// atomically migrates a matching legacy V1 (b27f332 / schema_version 1) failure to V2 with
+// provenance when legacyV1Digest (or v2Digest) matches, and otherwise reports whether any
+// unresolved legacy V1 failure still exists for projectID (requiring fail-closed blocking).
+func (s *GroupScheduler) CheckOrMigratePersistentFailure(
+	projectID, v2Digest, legacyV1Digest string,
+	meta PersistentFailureRecord,
+) (matchedRunID string, unresolvedLegacy bool, unresolvedRunID string, err error) {
+	if strings.TrimSpace(projectID) == "" || strings.TrimSpace(v2Digest) == "" {
+		return "", false, "", nil
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	lockErr := s.withFileLock(true, func() error {
+		if err := s.loadLocked(); err != nil {
+			return err
+		}
+		v2PK := persistKey(projectID, v2Digest)
+		if pfRec, ok := s.persistentFailures[v2PK]; ok {
+			matchedRunID = pfRec.OriginatingRunID
+			return nil
+		}
+		// Check if an upgraded schema_version 1 file already stored v2Digest directly.
+		if legRec, ok := s.unresolvedLegacyFailures[v2PK]; ok {
+			promoted := PersistentFailureRecord{
+				ProjectID:            projectID,
+				EffectiveInputDigest: v2Digest,
+				OriginatingRunID:     legRec.OriginatingRunID,
+				DigestVersion:        2,
+				MigratedFromDigest:   legRec.EffectiveInputDigest,
+				TreeContentDigest:    meta.TreeContentDigest,
+				OriginatingCommit:    meta.OriginatingCommit,
+				PolicyDigest:         meta.PolicyDigest,
+				SpecIdentity:         meta.SpecIdentity,
+				Platform:             meta.Platform,
+				Profile:              meta.Profile,
+				Purpose:              meta.Purpose,
+				VerifierID:           meta.VerifierID,
+			}
+			s.persistentFailures[v2PK] = promoted
+			delete(s.unresolvedLegacyFailures, v2PK)
+			matchedRunID = legRec.OriginatingRunID
+			return s.saveLocked()
+		}
+		// Check exact legacy V1 (b27f332) commit-bound digest match -> promote to V2 with provenance!
+		if strings.TrimSpace(legacyV1Digest) != "" {
+			v1PK := persistKey(projectID, legacyV1Digest)
+			if legRec, ok := s.unresolvedLegacyFailures[v1PK]; ok {
+				promoted := PersistentFailureRecord{
+					ProjectID:            projectID,
+					EffectiveInputDigest: v2Digest,
+					OriginatingRunID:     legRec.OriginatingRunID,
+					DigestVersion:        2,
+					MigratedFromDigest:   legacyV1Digest,
+					TreeContentDigest:    meta.TreeContentDigest,
+					OriginatingCommit:    meta.OriginatingCommit,
+					PolicyDigest:         meta.PolicyDigest,
+					SpecIdentity:         meta.SpecIdentity,
+					Platform:             meta.Platform,
+					Profile:              meta.Profile,
+					Purpose:              meta.Purpose,
+					VerifierID:           meta.VerifierID,
+				}
+				s.persistentFailures[v2PK] = promoted
+				delete(s.unresolvedLegacyFailures, v1PK)
+				matchedRunID = legRec.OriginatingRunID
+				return s.saveLocked()
+			}
+		}
+		// If ANY unresolved legacy V1 failure remains for this project (e.g., first post-upgrade
+		// request is already amended C' so V1(C') cannot match V1(C)), keep blocked fail-closed!
+		if unres, hasUnres := s.firstUnresolvedLegacyLocked(projectID); hasUnres {
+			unresolvedLegacy = true
+			unresolvedRunID = unres.OriginatingRunID
+		}
+		return nil
+	})
+	if lockErr != nil {
+		return "", false, "", lockErr
+	}
+	return matchedRunID, unresolvedLegacy, unresolvedRunID, nil
+}
+
+// ReconcileLegacyFailure explicitly migrates an unresolved legacy V1 failure record
+// (projectID, legacyV1Digest) to a V2 record (v2Digest) with provenance and metadata.
+func (s *GroupScheduler) ReconcileLegacyFailure(projectID, legacyV1Digest, v2Digest string, meta PersistentFailureRecord) error {
+	if strings.TrimSpace(projectID) == "" || strings.TrimSpace(legacyV1Digest) == "" || strings.TrimSpace(v2Digest) == "" {
+		return oath.NewGateError(oath.StatusInconclusive, oath.ReasonInvalidSignatureOrSchema, "projectID, legacyV1Digest, and v2Digest are required", false, nil)
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	var retErr error
+	lockErr := s.withFileLock(true, func() error {
+		if err := s.loadLocked(); err != nil {
+			return err
+		}
+		v1PK := persistKey(projectID, legacyV1Digest)
+		legRec, ok := s.unresolvedLegacyFailures[v1PK]
+		if !ok {
+			retErr = oath.NewGateError(oath.StatusInconclusive, oath.ReasonIncompleteExecution, fmt.Sprintf("unresolved legacy failure %q not found for project %q", legacyV1Digest, projectID), false, nil)
+			return nil
+		}
+		v2PK := persistKey(projectID, v2Digest)
+		s.persistentFailures[v2PK] = PersistentFailureRecord{
+			ProjectID:            projectID,
+			EffectiveInputDigest: v2Digest,
+			OriginatingRunID:     legRec.OriginatingRunID,
+			DigestVersion:        2,
+			MigratedFromDigest:   legacyV1Digest,
+			TreeContentDigest:    meta.TreeContentDigest,
+			OriginatingCommit:    meta.OriginatingCommit,
+			PolicyDigest:         meta.PolicyDigest,
+			SpecIdentity:         meta.SpecIdentity,
+			Platform:             meta.Platform,
+			Profile:              meta.Profile,
+			Purpose:              meta.Purpose,
+			VerifierID:           meta.VerifierID,
+		}
+		delete(s.unresolvedLegacyFailures, v1PK)
 		return s.saveLocked()
 	})
 	if lockErr != nil {
@@ -1200,14 +1773,41 @@ func (s *GroupScheduler) IsFrozen(key GroupKey) (bool, string) {
 	return rec.Frozen, rec.FreezeReason
 }
 
+// IsFrozenForInput reports whether ANY group for projectID with matching V2 effDigest
+// (e.g., amended C' sharing the same tree after a pass/fail contradiction) OR matching
+// legacy V1 digest (e.g., b27f332 "grp-main") is frozen.
+func (s *GroupScheduler) IsFrozenForInput(projectID, effDigest, legacyV1Digest string) (bool, string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	_ = s.withFileLock(false, s.loadLocked)
+	for _, rec := range s.groups {
+		if rec == nil || !rec.Frozen || rec.Key.ProjectID != projectID {
+			continue
+		}
+		if effDigest != "" && rec.Key.EffectiveInputDigest == effDigest {
+			return true, rec.FreezeReason
+		}
+		if legacyV1Digest != "" && rec.Key.EffectiveInputDigest == legacyV1Digest {
+			return true, rec.FreezeReason
+		}
+	}
+	return false, ""
+}
+
 // HasPersistentFailure reports whether a genuine domain failure has been recorded for
-// (projectID, effectiveInputDigest).
+// (projectID, effectiveInputDigest) in either V2 or unresolved legacy V1 state.
 func (s *GroupScheduler) HasPersistentFailure(projectID, effectiveInputDigest string) (bool, string) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	_ = s.withFileLock(false, s.loadLocked)
-	orig, ok := s.persistentFailures[persistKey(projectID, effectiveInputDigest)]
-	return ok, orig
+	pk := persistKey(projectID, effectiveInputDigest)
+	if rec, ok := s.persistentFailures[pk]; ok {
+		return true, rec.OriginatingRunID
+	}
+	if rec, ok := s.unresolvedLegacyFailures[pk]; ok {
+		return true, rec.OriginatingRunID
+	}
+	return false, ""
 }
 
 // PersistentFailures returns a cloned map of persistent domain failures keyed by
@@ -1216,13 +1816,12 @@ func (s *GroupScheduler) PersistentFailures() map[string]string {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	_ = s.withFileLock(false, s.loadLocked)
-	out := make(map[string]string, len(s.persistentFailures))
-	for pk, runID := range s.persistentFailures {
-		proj, dig, ok := splitPersistKey(pk)
-		if !ok {
-			continue
-		}
-		out[proj+":"+dig] = runID
+	out := make(map[string]string, len(s.persistentFailures)+len(s.unresolvedLegacyFailures))
+	for _, rec := range s.persistentFailures {
+		out[rec.ProjectID+":"+rec.EffectiveInputDigest] = rec.OriginatingRunID
+	}
+	for _, rec := range s.unresolvedLegacyFailures {
+		out[rec.ProjectID+":"+rec.EffectiveInputDigest] = rec.OriginatingRunID
 	}
 	return out
 }
@@ -1259,6 +1858,8 @@ func (s *GroupScheduler) AllRecords() []*GroupRecord {
 				RunID:         a.RunID,
 				AttemptNumber: a.AttemptNumber,
 				Owner:         a.Owner,
+				HostID:        a.HostID,
+				HasOwnerLock:  a.HasOwnerLock,
 				State:         a.State,
 				Result:        a.Result,
 				Events:        make(map[string]string, len(a.Events)),
@@ -1344,6 +1945,8 @@ func (s *GroupScheduler) Snapshot(key GroupKey) (*GroupRecord, bool) {
 			RunID:         a.RunID,
 			AttemptNumber: a.AttemptNumber,
 			Owner:         a.Owner,
+			HostID:        a.HostID,
+			HasOwnerLock:  a.HasOwnerLock,
 			State:         a.State,
 			Result:        a.Result,
 			Events:        make(map[string]string, len(a.Events)),

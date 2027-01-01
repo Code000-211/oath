@@ -363,6 +363,7 @@ jobs:
             --out-assignments .oath-run/assignments.json \
             --outcomes-dir .oath-run/outcomes \
             --binding-store "${STATE_DIR}/binding-store.json" \
+            --scheduler-state "${STATE_DIR}/scheduler.json" \
             "${AUDIT_ARGS[@]}" \
             --no-cache \
             "${RECEIPT_ARGS[@]}" \
