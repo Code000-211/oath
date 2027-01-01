@@ -692,6 +692,53 @@ func TestSpecAuditRegressions_P0_26_P1_13(t *testing.T) {
 	inEmptyList.ReconstructedFormulaBytes = []byte("()")
 	inEmptyList.PremiseFormulaBytes = []byte("(> x 0)")
 	assertGateErr(t, errOf(GenerateRoundtripQueries(inEmptyList)), oath.StatusPolicyViolation, oath.ReasonInvalidSignatureOrSchema)
+
+	// Neon Round 2 P0-1 Regressions: ALL 11 vacuous implication rewrites + 5 constant tautologies
+	// + unrelated dummy premise rejected, AND PremiseNonTautologyQuery emitted for solver-level soundness!
+	r2VacuousRewrites := map[string]string{
+		"let_or_not":         "(let ((na (not (and (> x 0) (< x 0))))) (or na (>= y 0)))",
+		"let_not_and_not":    "(let ((nb (not (>= y 0)))) (not (and (and (> x 0) (< x 0)) nb)))",
+		"ite_not_false":      "(ite (and (> x 0) (< x 0)) (>= y 0) (not false))",
+		"let_ite_true":       "(let ((t true)) (ite (and (> x 0) (< x 0)) (>= y 0) t))",
+		"or_eq_false":        "(or (= (and (> x 0) (< x 0)) false) (>= y 0))",
+		"or_distinct_true":   "(or (distinct (and (> x 0) (< x 0)) true) (>= y 0))",
+		"eq_and_absorption":  "(= (and (and (> x 0) (< x 0)) (>= y 0)) (and (> x 0) (< x 0)))",
+		"eq_or_absorption":   "(= (or (and (> x 0) (< x 0)) (>= y 0)) (>= y 0))",
+		"xor_true_and":       "(xor true (and (and (> x 0) (< x 0)) (not (>= y 0))))",
+		"not_and_eq_false":   "(not (and (and (> x 0) (< x 0)) (= (>= y 0) false)))",
+		"arith_demorgan_or":  "(or (<= x 0) (>= x 0) (>= y 0))",
+	}
+	for name, formula := range r2VacuousRewrites {
+		in := implicationInput
+		in.OriginalFormulaBytes = []byte(formula)
+		in.ReconstructedFormulaBytes = []byte(formula)
+		in.PremiseFreeRule = true
+		if _, err := GenerateRoundtripQueries(in); err == nil {
+			t.Fatalf("R2-P0-1 REGRESSION: vacuous implication rewrite %q bypassed PremiseFreeRule!", name)
+		}
+	}
+	for _, taut := range []string{
+		"(not (not (not false)))",
+		"(let ((t true)) t)",
+		"(distinct true false)",
+		"(xor true false)",
+		"(= (not false) true)",
+	} {
+		in := implicationInput
+		in.PremiseFormulaBytes = []byte(taut)
+		if _, err := GenerateRoundtripQueries(in); err == nil {
+			t.Fatalf("R2-P0-1 REGRESSION: constant tautology %q bypassed premise_formula_bytes!", taut)
+		}
+	}
+	// Unrelated dummy premise (shares no symbol with antecedent x) MUST be rejected!
+	inDummyPrem := implicationInput
+	inDummyPrem.SharedSignature = "(declare-const x Int)\n(declare-const y Int)\n(declare-const z Int)"
+	inDummyPrem.PremiseFormulaBytes = []byte("(> z 0)")
+	assertGateErr(t, errOf(GenerateRoundtripQueries(inDummyPrem)), oath.StatusPolicyViolation, oath.ReasonPolicyViolation)
+	// Verify PremiseNonTautologyQuery is emitted cleanly for solver-level soundness.
+	if rqImp.PremiseNonTautologyType != "premise_non_tautology" || rqImp.PremiseNonTautologyExpect != "sat" || !strings.Contains(rqImp.PremiseNonTautologyQuery, "(assert (not") || rqImp.PremiseNonTautologySHA == "" {
+		t.Fatalf("expected PremiseNonTautologyQuery emitted, got %+v", rqImp)
+	}
 }
 
 func errOf(_ any, err error) error { return err }

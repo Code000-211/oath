@@ -509,7 +509,10 @@ func cmdPublish(args []string, stdout, stderr io.Writer) int {
 				Owner:   strings.TrimSpace(*ghOwner),
 				Repo:    strings.TrimSpace(*ghRepo),
 			}
-			fetched, fetchErr := ghClient.FetchPullRequestAssignmentsForTransition(ctx, *ghPR, targetRef, rec.BaseCommit, rec.CandidateCommit, allowedSigners)
+			fetched, fetchErr := ghClient.FetchPullRequestAssignmentsForTransition(ctx, *ghPR, targetRef, rec.BaseCommit, rec.CandidateCommit, allowedSigners, forge.TransitionAssignmentOptions{
+				ProjectID:        rec.ProjectID,
+				ParentSpecDigest: rec.ExpectedSpecDigest,
+			})
 			if fetchErr != nil {
 				st, rc, retry := gateErrDetails(fetchErr, oath.StatusInconclusive, oath.ReasonAssignmentMissing)
 				logDiag(stderr, *quiet, "re-verify GitHub PR #%d assignments: %v", *ghPR, fetchErr)

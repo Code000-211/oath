@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"encoding/base64"
 	"encoding/json"
@@ -428,7 +429,7 @@ func cmdAttest(args []string, stdout, stderr io.Writer) int {
 			NoCache:    *noCache,
 		})
 	}
-	if baseInvErr == nil && len(baseInvRaw) > 0 {
+	if baseInvErr == nil {
 		if strings.TrimSpace(*inventoryPath) != "" {
 			logDiag(stderr, *quiet, "--inventory override rejected because protected base %s commits .oath/inventory.json (P0-4)", baseOID)
 			return emitAttestResult(*jsonOut, *quiet, stdout, stderr, attestSummary{
@@ -436,6 +437,19 @@ func cmdAttest(args []string, stdout, stderr io.Writer) int {
 				Mode:       oath.ModeEnforced,
 				Status:     oath.StatusPolicyViolation,
 				Reason:     oath.ReasonPolicyViolation,
+				ProjectID:  pol.ProjectID,
+				BaseCommit: baseOID,
+				Candidate:  candOID,
+				NoCache:    *noCache,
+			})
+		}
+		if len(bytes.TrimSpace(baseInvRaw)) == 0 {
+			logDiag(stderr, *quiet, "protected .oath/inventory.json on base %s is empty (R2-P2-1)", baseOID)
+			return emitAttestResult(*jsonOut, *quiet, stdout, stderr, attestSummary{
+				Scope:      "attest",
+				Mode:       oath.ModeEnforced,
+				Status:     oath.StatusPolicyViolation,
+				Reason:     oath.ReasonInvalidSignatureOrSchema,
 				ProjectID:  pol.ProjectID,
 				BaseCommit: baseOID,
 				Candidate:  candOID,
@@ -551,8 +565,8 @@ func cmdAttest(args []string, stdout, stderr io.Writer) int {
 			PreDeclaredPlatforms: pol.PreDeclaredPlatformMap,
 			ClaimMappings:        claimMappings,
 		},
-		PrecomputedManifest: candManifest,
-		AllowSubmodules:     pol.AllowSubmodules,
+		Git:                gp,
+		AllowSubmodules:    pol.AllowSubmodules,
 		AllowLFS:           pol.AllowLFS,
 		PolicyDigest:       pol.Digest,
 		SpecIdentity:       specIdentity,

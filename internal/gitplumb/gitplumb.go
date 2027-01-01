@@ -16,6 +16,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
 
 	"github.com/Code000-211/oath/internal/receipt"
 	"github.com/Code000-211/oath/pkg/oath"
@@ -29,11 +30,19 @@ const (
 	lfsHeaderLine = "version https://git-lfs.github.com/spec/v1"
 )
 
+type manifestCacheKey struct {
+	commitOID       string
+	allowSubmodules bool
+	allowLFS        bool
+}
+
 // Client provides hardened, NUL-safe Git >= 2.38 plumbing operations.
 type Client struct {
-	repoRoot string
-	gitBin   string
-	pathEnv  string
+	repoRoot      string
+	gitBin        string
+	pathEnv       string
+	manifestMu    sync.Mutex
+	manifestCache map[manifestCacheKey]*oath.SourceManifest
 }
 
 // New constructs a hardened GitPlumbing client bound to repoRoot.
@@ -58,9 +67,10 @@ func New(repoRoot string) (*Client, error) {
 		return nil, fmt.Errorf("gitplumb: git binary not found: %w", err)
 	}
 	return &Client{
-		repoRoot: abs,
-		gitBin:   gitBin,
-		pathEnv:  pathEnv,
+		repoRoot:      abs,
+		gitBin:        gitBin,
+		pathEnv:       pathEnv,
+		manifestCache: make(map[manifestCacheKey]*oath.SourceManifest),
 	}, nil
 }
 
@@ -627,9 +637,33 @@ func (c *Client) readTreeRaw(ctx context.Context, commitOID string) (resolvedCom
 }
 
 func (c *Client) BuildSourceManifest(ctx context.Context, commitOID string, allowSubmodules, allowLFS bool) (*oath.SourceManifest, error) {
+	// Immutable commit-OID memoization within a trusted Client instance eliminates duplicate
+	// tree/blob reads across callers (e.g., cmd/oath/attest -> sandbox.AttestRun) without
+	// trusting any caller-constructed SourceManifest (R2-P1-4).
+	if isLowerHexCommitOID(commitOID) {
+		key := manifestCacheKey{commitOID: commitOID, allowSubmodules: allowSubmodules, allowLFS: allowLFS}
+		c.manifestMu.Lock()
+		if cached, ok := c.manifestCache[key]; ok {
+			cp := cloneSourceManifest(cached)
+			c.manifestMu.Unlock()
+			return cp, nil
+		}
+		c.manifestMu.Unlock()
+	}
+
 	resolvedCommit, treeOID, rawEntries, blobs, err := c.readTreeRaw(ctx, commitOID)
 	if err != nil {
 		return nil, err
+	}
+	if resolvedCommit != commitOID && isLowerHexCommitOID(resolvedCommit) {
+		key := manifestCacheKey{commitOID: resolvedCommit, allowSubmodules: allowSubmodules, allowLFS: allowLFS}
+		c.manifestMu.Lock()
+		if cached, ok := c.manifestCache[key]; ok {
+			cp := cloneSourceManifest(cached)
+			c.manifestMu.Unlock()
+			return cp, nil
+		}
+		c.manifestMu.Unlock()
 	}
 	entries := make([]oath.SourceManifestEntry, 0, len(rawEntries))
 	for _, ent := range rawEntries {
@@ -699,7 +733,40 @@ func (c *Client) BuildSourceManifest(ctx context.Context, commitOID string, allo
 		return nil, err
 	}
 	manifest.Digest = digest
+	if isLowerHexCommitOID(resolvedCommit) {
+		key := manifestCacheKey{commitOID: resolvedCommit, allowSubmodules: allowSubmodules, allowLFS: allowLFS}
+		c.manifestMu.Lock()
+		if c.manifestCache == nil {
+			c.manifestCache = make(map[manifestCacheKey]*oath.SourceManifest)
+		}
+		c.manifestCache[key] = cloneSourceManifest(manifest)
+		c.manifestMu.Unlock()
+	}
 	return manifest, nil
+}
+
+func isLowerHexCommitOID(s string) bool {
+	if len(s) != 40 && len(s) != 64 {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if !((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f')) {
+			return false
+		}
+	}
+	return true
+}
+
+func cloneSourceManifest(m *oath.SourceManifest) *oath.SourceManifest {
+	if m == nil {
+		return nil
+	}
+	cp := *m
+	if m.Entries != nil {
+		cp.Entries = append([]oath.SourceManifestEntry(nil), m.Entries...)
+	}
+	return &cp
 }
 
 // ComputeSourceManifestDigest produces a deterministic SHA-256 over schema_version,

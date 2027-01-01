@@ -154,7 +154,7 @@ type RunConfig struct {
 // out-of-sandbox DSSE attestation of the resulting VerifierOutcome.
 type AttestConfig struct {
 	Run                      RunConfig
-	PrecomputedManifest      *oath.SourceManifest // optional: reuses verified immutable manifest for Run.CommitOID within same process
+	Git                      *gitplumb.Client // optional: reuses trusted memoized gitplumb.Client bound to Run.RepoDir (R2-P1-4)
 	AllowSubmodules          bool
 	AllowLFS                 bool
 	ObligationRevision       string
@@ -898,21 +898,22 @@ func (l *Tier2Launcher) AttestRun(ctx context.Context, cfg AttestConfig) (*oath.
 		return nil, nil, err
 	}
 
-	gp, err := gitplumb.New(cfg.Run.RepoDir)
-	if err != nil {
-		return nil, nil, fmt.Errorf("sandbox: open repo for manifest: %w", err)
+	var gp *gitplumb.Client
+	if cfg.Git != nil {
+		absRunRepo, absErr := filepath.Abs(cfg.Run.RepoDir)
+		if absErr == nil && cfg.Git.RepoRoot() == absRunRepo {
+			gp = cfg.Git
+		}
 	}
-	var manifest *oath.SourceManifest
-	if cfg.PrecomputedManifest != nil {
-		if err := validatePrecomputedManifest(ctx, gp, cfg.PrecomputedManifest, cfg.Run.CommitOID, cfg.AllowSubmodules, cfg.AllowLFS); err != nil {
-			return nil, nil, err
-		}
-		manifest = cfg.PrecomputedManifest
-	} else {
-		manifest, err = gp.BuildSourceManifest(ctx, cfg.Run.CommitOID, cfg.AllowSubmodules, cfg.AllowLFS)
+	if gp == nil {
+		gp, err = gitplumb.New(cfg.Run.RepoDir)
 		if err != nil {
-			return nil, nil, fmt.Errorf("sandbox: build source manifest: %w", err)
+			return nil, nil, fmt.Errorf("sandbox: open repo for manifest: %w", err)
 		}
+	}
+	manifest, err := gp.BuildSourceManifest(ctx, cfg.Run.CommitOID, cfg.AllowSubmodules, cfg.AllowLFS)
+	if err != nil {
+		return nil, nil, fmt.Errorf("sandbox: build source manifest: %w", err)
 	}
 
 	runRes, props, err := l.RunSandboxed(ctx, cfg.Run)
@@ -1540,42 +1541,4 @@ func (b *boundedBuffer) Truncated() bool {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	return b.truncated
-}
-
-// validatePrecomputedManifest strictly verifies a caller-supplied PrecomputedManifest
-// against the repository's Git tree OID, schema version, submodule/LFS policy, and
-// canonical SHA-256 digest before AttestRun signs it into a DSSE VerifierOutcome (P1-4).
-func validatePrecomputedManifest(ctx context.Context, gp *gitplumb.Client, m *oath.SourceManifest, commitOID string, allowSubmodules, allowLFS bool) error {
-	if m == nil {
-		return oath.NewGateError(oath.StatusPolicyViolation, oath.ReasonInvalidSignatureOrSchema, "precomputed manifest is nil", false, nil)
-	}
-	if m.SchemaVersion != oath.SchemaVersionSourceManifest {
-		return oath.NewGateError(oath.StatusPolicyViolation, oath.ReasonInvalidSignatureOrSchema, fmt.Sprintf("precomputed manifest schema_version %q invalid", m.SchemaVersion), false, nil)
-	}
-	if m.CommitOID != commitOID {
-		return oath.NewGateError(oath.StatusPolicyViolation, oath.ReasonObservableInputsMismatch, fmt.Sprintf("precomputed manifest commit_oid %q != %q", m.CommitOID, commitOID), false, nil)
-	}
-	actualTreeOID, err := gp.CommitTree(ctx, commitOID)
-	if err != nil {
-		return oath.NewGateError(oath.StatusInconclusive, oath.ReasonInfraFault, fmt.Sprintf("resolve commit tree for precomputed manifest: %v", err), true, err)
-	}
-	if m.TreeOID == "" || m.TreeOID != actualTreeOID {
-		return oath.NewGateError(oath.StatusPolicyViolation, oath.ReasonObservableInputsMismatch, fmt.Sprintf("precomputed manifest tree_oid %q != actual %q", m.TreeOID, actualTreeOID), false, nil)
-	}
-	for _, ent := range m.Entries {
-		if ent.GitMode == "160000" && !allowSubmodules {
-			return oath.NewGateError(oath.StatusPolicyViolation, oath.ReasonProhibitedControlMutation, "precomputed manifest contains disallowed submodule entry", false, nil)
-		}
-		if ent.LFSPointer && !allowLFS {
-			return oath.NewGateError(oath.StatusPolicyViolation, oath.ReasonPolicyViolation, "precomputed manifest contains disallowed Git LFS pointer", false, nil)
-		}
-	}
-	computed, err := gitplumb.ComputeSourceManifestDigest(m)
-	if err != nil {
-		return oath.NewGateError(oath.StatusPolicyViolation, oath.ReasonInvalidSignatureOrSchema, fmt.Sprintf("canonicalize precomputed manifest: %v", err), false, err)
-	}
-	if m.Digest == "" || m.Digest != computed {
-		return oath.NewGateError(oath.StatusPolicyViolation, oath.ReasonObservableInputsMismatch, fmt.Sprintf("precomputed manifest digest mismatch: got %q, computed %q", m.Digest, computed), false, nil)
-	}
-	return nil
 }

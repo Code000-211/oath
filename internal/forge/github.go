@@ -487,6 +487,10 @@ func parseSpecAssignmentBlock(body string) (*ghSpecAssignmentBlock, bool, error)
 	if end < 0 {
 		return nil, true, oath.NewGateError(oath.StatusPolicyViolation, oath.ReasonAssignmentInvalid, "unterminated oath-spec-assignment block in GitHub PR review", false, nil)
 	}
+	// Reject multiple oath-spec-assignment blocks in one review body fail-closed (R2-P2-3).
+	if strings.Contains(rest[end+len(specAssignmentEndMarker):], specAssignmentStartMarker) {
+		return nil, true, oath.NewGateError(oath.StatusPolicyViolation, oath.ReasonAssignmentInvalid, "multiple oath-spec-assignment blocks in a single GitHub PR review are forbidden", false, nil)
+	}
 	payload := strings.TrimSpace(rest[:end])
 	var blk ghSpecAssignmentBlock
 	if err := rejectDuplicateJSONAndDecode([]byte(payload), &blk); err != nil {
@@ -706,13 +710,23 @@ func (c *GitHubClient) FetchPullRequestAssignments(
 	}, nil
 }
 
+// TransitionAssignmentOptions binds PR assignment resolution to the active
+// policy's project_id and protected base B's parentSpecDigest (R2-P1-3).
+type TransitionAssignmentOptions struct {
+	ProjectID        string
+	ParentSpecDigest string
+}
+
 // FetchPullRequestAssignmentsForTransition fetches PR metadata and paginated reviews
-// from GitHub REST API for a concrete (baseOID -> candOID) gate/publish transition (P1-1, R37-R42):
+// from GitHub REST API for a concrete (baseOID -> candOID) gate/publish transition (P1-1, R2-P1-2, R2-P1-3, R37-R42):
 //   - Verifies PR is open, targets targetRef, and binds pr.Base.SHA == expectedBaseOID and pr.Head.SHA == expectedCandOID.
-//   - Distinguishes ordinary GitHub code reviews (AuthoritativeAbsent: true with deterministic
-//     review-state SnapshotID so routine approved PRs follow the ordinary path R38 while ANY
-//     review change between gate and publish still triggers R42 drift fencing) from active
-//     CHANGES_REQUESTED blocks and explicit signed `<!-- oath-spec-assignment ... -->` reviews.
+//   - Ignores reviews from unauthorized / drive-by accounts not present with an allowlisted human
+//     reviewer role in protected base B's allowed_signers (preventing public-repo DoS, R2-P1-2).
+//   - Distinguishes ordinary authorized GitHub code reviews (AuthoritativeAbsent: true with deterministic
+//     review-state SnapshotID so routine approved PRs follow ordinary path R38 while ANY authorized
+//     review change between gate and publish triggers R42 drift fencing) from active authorized
+//     CHANGES_REQUESTED blocks (StatusReviewRequired / ReasonAssignmentPending, exit 3, R2-P1-3) and
+//     explicit signed `<!-- oath-spec-assignment ... -->` reviews.
 func (c *GitHubClient) FetchPullRequestAssignmentsForTransition(
 	ctx context.Context,
 	prNumber int,
@@ -720,6 +734,7 @@ func (c *GitHubClient) FetchPullRequestAssignmentsForTransition(
 	expectedBaseOID string,
 	expectedCandOID string,
 	allowedSigners []oath.SignerIdentity,
+	opts TransitionAssignmentOptions,
 ) (oath.AssignmentSnapshot, error) {
 	failClosed := oath.AssignmentSnapshot{
 		AuthoritativeLookup: false,
@@ -840,6 +855,18 @@ func (c *GitHubClient) FetchPullRequestAssignmentsForTransition(
 		}
 		signerByPrincipal[strings.ToLower(strings.TrimSpace(s.Principal))] = s
 	}
+	isAllowedReviewer := func(login string) (oath.SignerIdentity, bool) {
+		s, ok := signerByPrincipal[login]
+		if !ok {
+			return oath.SignerIdentity{}, false
+		}
+		switch s.Role {
+		case "maintainer", "owner", "publisher", "security":
+			return s, true
+		default:
+			return oath.SignerIdentity{}, false
+		}
+	}
 
 	latest := make(map[string]ghReviewResp)
 	revCounts := make(map[string]oath.Counter)
@@ -857,6 +884,11 @@ func (c *GitHubClient) FetchPullRequestAssignmentsForTransition(
 		}
 		login := strings.ToLower(strings.TrimSpace(r.User.Login))
 		if login == "" {
+			continue
+		}
+		// R2-P1-2: Strictly ignore reviews from unauthorized/drive-by users not in
+		// protected base B's allowed_signers human reviewer roles!
+		if _, authorized := isAllowedReviewer(login); !authorized {
 			continue
 		}
 		bh := sha256.Sum256([]byte(r.Body))
@@ -886,16 +918,28 @@ func (c *GitHubClient) FetchPullRequestAssignmentsForTransition(
 	}
 	sort.Strings(logins)
 
-	projectID := fmt.Sprintf("github.com/%s/%s", c.Owner, c.Repo)
+	projectID := strings.TrimSpace(opts.ProjectID)
+	if projectID == "" {
+		projectID = fmt.Sprintf("github.com/%s/%s", c.Owner, c.Repo)
+	}
+	parentSpec := strings.TrimSpace(opts.ParentSpecDigest)
+	if parentSpec == "" {
+		parentSpec = pr.Base.SHA
+	}
 	prAuthor := strings.ToLower(strings.TrimSpace(pr.User.Login))
 	var records []oath.AssignmentRecord
 
 	for _, login := range logins {
 		r := latest[login]
-		signer, authorized := signerByPrincipal[login]
-		role := "unknown"
-		if authorized {
-			role = signer.Role
+		signer, authorized := isAllowedReviewer(login)
+		if !authorized {
+			continue
+		}
+		role := signer.Role
+		// Use canonical principal from protected allowed_signers to match SSHSIG verification (R2-P2-3).
+		actor := signer.Principal
+		if strings.TrimSpace(actor) == "" {
+			actor = r.User.Login
 		}
 
 		blk, hasSpecBlk, blkErr := parseSpecAssignmentBlock(r.Body)
@@ -907,7 +951,7 @@ func (c *GitHubClient) FetchPullRequestAssignmentsForTransition(
 			switch r.State {
 			case "APPROVED":
 				commitMatchesHead := r.CommitID != "" && strings.EqualFold(r.CommitID, pr.Head.SHA)
-				if commitMatchesHead && authorized && login != prAuthor && (role == "maintainer" || role == "owner" || role == "publisher" || role == "security") {
+				if commitMatchesHead && login != prAuthor {
 					state = oath.AssignmentApproved
 				}
 			case "CHANGES_REQUESTED", "DISMISSED":
@@ -934,7 +978,7 @@ func (c *GitHubClient) FetchPullRequestAssignmentsForTransition(
 				Revision:             revNum,
 				PredecessorRevision:  pred,
 				State:                state,
-				Actor:                r.User.Login,
+				Actor:                actor,
 				ActorRole:            role,
 				EventID:              fmt.Sprintf("gh-review-%d-%d", prNumber, r.ID),
 				ParentSpecDigest:     strings.TrimSpace(blk.ParentSpecDigest),
@@ -966,10 +1010,10 @@ func (c *GitHubClient) FetchPullRequestAssignmentsForTransition(
 				Revision:            revNum,
 				PredecessorRevision: pred,
 				State:               oath.AssignmentPending,
-				Actor:               r.User.Login,
+				Actor:               actor,
 				ActorRole:           role,
 				EventID:             fmt.Sprintf("gh-review-%d-%d", prNumber, r.ID),
-				ParentSpecDigest:    pr.Base.SHA,
+				ParentSpecDigest:    parentSpec,
 				ProposalDigest:      pr.Head.SHA,
 				RecordedAt:          r.SubmittedAt,
 			})

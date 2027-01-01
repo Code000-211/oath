@@ -1710,8 +1710,8 @@ func TestExternalReviewRemediationsCLI(t *testing.T) {
 				_, _ = fmt.Fprintf(w, `{"number":42,"state":"open","merged":false,"html_url":"https://github.com/acme/demo/pull/42","user":{"login":"dev"},"head":{"sha":%q,"ref":"feat-c"},"base":{"sha":%q,"ref":"main"},"updated_at":"2027-01-01T12:00:00Z"}`, candOID, baseOID)
 			case r.Method == http.MethodGet && strings.HasSuffix(r.URL.Path, "/repos/acme/demo/pulls/42/reviews"):
 				if reviewDrifted.Load() {
-					// Simulate maintainer submitting a changes-requested/new review event between gate and publish!
-					_, _ = fmt.Fprintf(w, `[{"id":9001,"state":"CHANGES_REQUESTED","commit_id":%q,"submitted_at":"2027-01-01T12:05:00Z","user":{"login":"reviewer"}}]`, candOID)
+					// Simulate authorized maintainer submitting a changes-requested review event between gate and publish!
+					_, _ = fmt.Fprintf(w, `[{"id":9001,"state":"CHANGES_REQUESTED","commit_id":%q,"submitted_at":"2027-01-01T12:05:00Z","user":{"login":"publisher@acme.dev"}}]`, candOID)
 				} else {
 					// Authoritative absence of spec-change assignment for ordinary fix.
 					_, _ = w.Write([]byte(`[]`))
@@ -1845,20 +1845,31 @@ func TestExternalReviewRemediationsCLI(t *testing.T) {
 			}
 		}
 
-		// P1-1: Real GitHub APPROVED review by authorized maintainer passes gate --mode B2 --github-pr cleanly!
+		// P1-1 + R2-P1-2 + R2-P1-3:
+		// (a) Real GitHub APPROVED review by authorized maintainer + drive-by stranger CHANGES_REQUESTED/malformed block ignored -> exit 0!
+		// (b) Authorized maintainer CHANGES_REQUESTED -> exit 3 (review_required / assignment_pending), NOT exit 4 stale!
+		var authChangesReq atomic.Bool
 		approvedSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			w.Header().Set("Content-Type", "application/json")
 			switch {
 			case r.Method == http.MethodGet && strings.HasSuffix(r.URL.Path, "/repos/acme/demo/pulls/42"):
 				_, _ = fmt.Fprintf(w, `{"number":42,"state":"open","merged":false,"user":{"login":"dev"},"head":{"sha":%q,"ref":"feat-c"},"base":{"sha":%q,"ref":"main"},"updated_at":"2027-01-01T12:00:00Z"}`, candOID, baseOID)
 			case r.Method == http.MethodGet && strings.HasSuffix(r.URL.Path, "/repos/acme/demo/pulls/42/reviews"):
-				_, _ = fmt.Fprintf(w, `[{"id":77,"state":"APPROVED","body":"LGTM","commit_id":%q,"submitted_at":"2027-01-01T12:01:00Z","user":{"login":"publisher@acme.dev"}}]`, candOID)
+				if authChangesReq.Load() {
+					_, _ = fmt.Fprintf(w, `[{"id":88,"state":"CHANGES_REQUESTED","body":"Needs fix","commit_id":%q,"submitted_at":"2027-01-01T12:02:00Z","user":{"login":"publisher@acme.dev"}}]`, candOID)
+					return
+				}
+				_, _ = fmt.Fprintf(w, `[
+					{"id":77,"state":"APPROVED","body":"LGTM","commit_id":%q,"submitted_at":"2027-01-01T12:01:00Z","user":{"login":"PUBLISHER@ACME.DEV"}},
+					{"id":78,"state":"CHANGES_REQUESTED","body":"<!-- oath-spec-assignment {bad json -->","commit_id":%q,"submitted_at":"2027-01-01T12:01:30Z","user":{"login":"random-driveby-stranger"}}
+				]`, candOID, candOID)
 			default:
 				w.WriteHeader(http.StatusNotFound)
 			}
 		}))
 		defer approvedSrv.Close()
 		{
+			authChangesReq.Store(false)
 			var out, errBuf bytes.Buffer
 			code := run([]string{
 				"gate", "--mode", "B2", "--json", "--repo", repoDir, "--base", baseOID, "--candidate", candOID,
@@ -1866,7 +1877,24 @@ func TestExternalReviewRemediationsCLI(t *testing.T) {
 				"--github-owner", "acme", "--github-repo", "demo", "--github-pr", "42", "--github-api-url", approvedSrv.URL,
 			}, nil, &out, &errBuf)
 			if code != int(oath.ExitSuccess) {
-				t.Fatalf("P1-1 GitHub APPROVED routine PR expected exit 0, got %d out=%s err=%s", code, out.String(), errBuf.String())
+				t.Fatalf("P1-1 / R2-P1-2 GitHub APPROVED routine PR with stranger DoS review expected exit 0, got %d out=%s err=%s", code, out.String(), errBuf.String())
+			}
+		}
+		{
+			authChangesReq.Store(true)
+			var out, errBuf bytes.Buffer
+			code := run([]string{
+				"gate", "--mode", "B2", "--json", "--repo", repoDir, "--base", baseOID, "--candidate", candOID,
+				"--outcomes-dir", outcomesDir,
+				"--github-owner", "acme", "--github-repo", "demo", "--github-pr", "42", "--github-api-url", approvedSrv.URL,
+			}, nil, &out, &errBuf)
+			if code != int(oath.ExitReviewRequired) {
+				t.Fatalf("R2-P1-3 authorized CHANGES_REQUESTED expected exit 3 (review_required), got %d out=%s err=%s", code, out.String(), errBuf.String())
+			}
+			var sum oath.CLISummary
+			mustDecodeSingleJSON(t, out.Bytes(), &sum)
+			if sum.Reason != oath.ReasonAssignmentPending || sum.Retryable {
+				t.Fatalf("R2-P1-3 expected reason=assignment_pending retryable=false, got %+v", sum)
 			}
 		}
 
@@ -2010,6 +2038,15 @@ func TestExternalReviewRemediationsCLI(t *testing.T) {
 			code := run([]string{"check", "--spec", "-", "--json", "--repo", repoDir}, strings.NewReader(`{"project_id":"p","packages":["errors"]}`), &out, &errBuf)
 			if code != int(oath.ExitPolicyViolation) {
 				t.Fatalf("P1-5b --spec - stdlib package 'errors' expected exit 5, got %d out=%s", code, out.String())
+			}
+		}
+
+		// 6. R2-P2-2: --spec - with invalid --candidate MUST fail closed (exit 2) and NEVER fall back to working tree!
+		{
+			var out, errBuf bytes.Buffer
+			code := run([]string{"check", "--spec", "-", "--candidate", "nonexistent-ref-xyz", "--json", "--repo", repoDir}, strings.NewReader(`{"project_id":"p","packages":["./..."]}`), &out, &errBuf)
+			if code != int(oath.ExitIncomplete) {
+				t.Fatalf("R2-P2-2 --spec - with invalid --candidate expected exit 2, got %d out=%s", code, out.String())
 			}
 		}
 	})

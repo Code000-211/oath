@@ -476,17 +476,29 @@ func runCheckSpec(
 
 	var gp *gitplumb.Client
 	var baseOID, candOID string
-	if opened, gpErr := gitplumb.New(repoDir); gpErr == nil {
+	explicitCand := strings.TrimSpace(candRev) != ""
+	explicitBase := strings.TrimSpace(baseRev) != ""
+	opened, gpErr := gitplumb.New(repoDir)
+	if gpErr != nil {
+		if explicitCand || explicitBase {
+			return emitCheckError(jsonOut, quiet, stdout, stderr, oath.StatusInconclusive, oath.ReasonBaselineUnavailable, "", "", nil, fmt.Sprintf("open repo for explicit --base/--candidate: %v", gpErr))
+		}
+	} else {
 		gp = opened
-		if candRev == "" {
-			candRev = "HEAD"
+		resolveCand := candRev
+		if resolveCand == "" {
+			resolveCand = "HEAD"
 		}
-		if oid, err := gp.RevParse(ctx, candRev); err == nil {
+		if oid, err := gp.RevParse(ctx, resolveCand); err == nil {
 			candOID = oid
+		} else if explicitCand {
+			return emitCheckError(jsonOut, quiet, stdout, stderr, oath.StatusInconclusive, oath.ReasonBaselineUnavailable, "", "", nil, fmt.Sprintf("resolve --candidate %q: %v", candRev, err))
 		}
-		if baseRev != "" {
+		if explicitBase {
 			if oid, err := gp.RevParse(ctx, baseRev); err == nil {
 				baseOID = oid
+			} else {
+				return emitCheckError(jsonOut, quiet, stdout, stderr, oath.StatusInconclusive, oath.ReasonBaselineUnavailable, "", candOID, nil, fmt.Sprintf("resolve --base %q: %v", baseRev, err))
 			}
 		} else {
 			baseOID = candOID

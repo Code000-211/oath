@@ -716,3 +716,41 @@ func TestSiblingSubtestWithSlashPreserved(t *testing.T) {
 		t.Fatalf("expected nested leaf TestBar/a/b preserved, got %+v", res.ObservedCases)
 	}
 }
+
+func TestTestlessPackageSkipVsExpectedPackageDeletion_R2_P1_1(t *testing.T) {
+	stream := strings.Join([]string{
+		`{"Action":"start","Package":"example.com/tested"}`,
+		`{"Action":"run","Package":"example.com/tested","Test":"TestOK"}`,
+		`{"Action":"pass","Package":"example.com/tested","Test":"TestOK","Elapsed":0.01}`,
+		`{"Action":"pass","Package":"example.com/tested","Elapsed":0.02}`,
+		`{"Action":"start","Package":"example.com/notests"}`,
+		`{"Action":"output","Package":"example.com/notests","Output":"?   \texample.com/notests\t[no test files]\n"}`,
+		`{"Action":"skip","Package":"example.com/notests","Elapsed":0}`,
+	}, "\n") + "\n"
+
+	// 1. Legitimate testless package NOT in ExpectedPackages passes without spurious CaseSkip!
+	resOK, err := NewAdapter().ParseStream(strings.NewReader(stream), oath.GoTestParseOptions{
+		Platform:            "linux/amd64",
+		IndependentObserver: true,
+		ExpectedPackages:    []string{"example.com/tested"},
+	})
+	if err != nil {
+		t.Fatalf("unexpected parse error: %v", err)
+	}
+	if len(resOK.EarlyExitPkgs) != 0 || len(resOK.ObservedCases) != 1 || resOK.ObservedCases[0].Status != oath.CasePass {
+		t.Fatalf("R2-P1-1: testless package outside ExpectedPackages should not fail: early=%v cases=%+v", resOK.EarlyExitPkgs, resOK.ObservedCases)
+	}
+
+	// 2. If example.com/notests WAS in ExpectedPackages (candidate deleted all *_test.go!), MUST fail closed!
+	resDeleted, err := NewAdapter().ParseStream(strings.NewReader(stream), oath.GoTestParseOptions{
+		Platform:            "linux/amd64",
+		IndependentObserver: true,
+		ExpectedPackages:    []string{"example.com/tested", "example.com/notests"},
+	})
+	if err != nil {
+		t.Fatalf("unexpected parse error: %v", err)
+	}
+	if len(resDeleted.EarlyExitPkgs) == 0 {
+		t.Fatalf("R2-P1-1: deleting all tests from an ExpectedPackage MUST fail closed")
+	}
+}

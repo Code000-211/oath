@@ -60,22 +60,27 @@ type RoundtripInput struct {
 	ReportedPass   bool   `json:"reported_pass,omitempty"`
 }
 
-// RoundtripQueries contains deterministically generated SMT-LIB equivalence and premise-SAT queries.
+// RoundtripQueries contains deterministically generated SMT-LIB equivalence,
+// premise-SAT, and premise-non-tautology (falsifiability) queries.
 type RoundtripQueries struct {
-	GeneratorVersion      string `json:"generator_version"`
-	LeafID                string `json:"leaf_id"`
-	EquivalenceQueryType  string `json:"equivalence_query_type"`
-	EquivalenceExpected   string `json:"equivalence_expected"`
-	EquivalenceQuery      string `json:"equivalence_query"`
-	EquivalenceQuerySHA   string `json:"equivalence_query_sha256"`
-	PremiseSATQueryType   string `json:"premise_sat_query_type"`
-	PremiseSATExpected    string `json:"premise_sat_expected"`
-	PremiseSATQuery       string `json:"premise_sat_query"`
-	PremiseSATQuerySHA    string `json:"premise_sat_query_sha256"`
-	OriginalFormulaSHA    string `json:"original_formula_sha256"`
-	ReconstructedSHA      string `json:"reconstructed_formula_sha256"`
-	InputDigest           string `json:"input_digest"`
-	UsedTranslationLLM    bool   `json:"used_translation_llm"`
+	GeneratorVersion           string `json:"generator_version"`
+	LeafID                     string `json:"leaf_id"`
+	EquivalenceQueryType       string `json:"equivalence_query_type"`
+	EquivalenceExpected        string `json:"equivalence_expected"`
+	EquivalenceQuery           string `json:"equivalence_query"`
+	EquivalenceQuerySHA        string `json:"equivalence_query_sha256"`
+	PremiseSATQueryType        string `json:"premise_sat_query_type"`
+	PremiseSATExpected         string `json:"premise_sat_expected"`
+	PremiseSATQuery            string `json:"premise_sat_query"`
+	PremiseSATQuerySHA         string `json:"premise_sat_query_sha256"`
+	PremiseNonTautologyType    string `json:"premise_non_tautology_query_type"`
+	PremiseNonTautologyExpect  string `json:"premise_non_tautology_expected"`
+	PremiseNonTautologyQuery   string `json:"premise_non_tautology_query"`
+	PremiseNonTautologySHA     string `json:"premise_non_tautology_query_sha256"`
+	OriginalFormulaSHA         string `json:"original_formula_sha256"`
+	ReconstructedSHA           string `json:"reconstructed_formula_sha256"`
+	InputDigest                string `json:"input_digest"`
+	UsedTranslationLLM         bool   `json:"used_translation_llm"`
 }
 
 // forbiddenFormulaCommands rejects SMT-LIB command heads embedded inside terms/subexpressions.
@@ -189,11 +194,19 @@ func GenerateRoundtripQueries(in RoundtripInput) (*RoundtripQueries, error) {
 		return nil, err
 	}
 	// R03/R06/R16: Never fall back silently to OriginalFormulaBytes for premise_sat,
-	// because an implication `(=> A B)` (or any boolean rewrite thereof) with an unsatisfiable
-	// precondition A is vacuously true (sat) and would falsely pass premise satisfiability!
-	// Require explicit non-implication, non-tautological premise_formula_bytes OR explicit
-	// premise_free_rule=true on a genuinely unconditional non-implication rule with no
-	// declared "premise" statement mappings.
+	// because an implication `(=> A B)` (or any boolean/arithmetic rewrite thereof) with an
+	// unsatisfiable precondition A is vacuously true (sat) and would falsely pass premise
+	// satisfiability! Normalize via bounded let-expansion + Boolean constant folding before
+	// checking implications/tautologies, AND emit a companion PremiseNonTautologyQuery
+	// asserting `(not premise)` expecting `sat` for solver-level soundness (R2-P0-1).
+	origNorm, err := normalizeSMTForSoundness("original_formula_bytes", origExpr)
+	if err != nil {
+		return nil, err
+	}
+	reconNorm, err := normalizeSMTForSoundness("reconstructed_formula_bytes", reconExpr)
+	if err != nil {
+		return nil, err
+	}
 	var premiseStr string
 	if len(in.PremiseFormulaBytes) > 0 {
 		var premExpr smtExpr
@@ -201,16 +214,20 @@ func GenerateRoundtripQueries(in RoundtripInput) (*RoundtripQueries, error) {
 		if err != nil {
 			return nil, err
 		}
-		if isTrivialTautology(premExpr) {
+		premNorm, normErr := normalizeSMTForSoundness("premise_formula_bytes", premExpr)
+		if normErr != nil {
+			return nil, normErr
+		}
+		if isTrivialTautology(premNorm) {
 			return nil, oath.NewGateError(
 				oath.StatusPolicyViolation,
 				oath.ReasonPolicyViolation,
-				"premise_formula_bytes must not be a trivial tautology (e.g. true or (= x x))",
+				"premise_formula_bytes must not be a trivial tautology (e.g. true, (not false), (let ((t true)) t), or (= x x))",
 				false,
 				nil,
 			)
 		}
-		if containsImplicationOrEquivalent(premExpr) {
+		if containsImplicationOrEquivalent(premNorm) {
 			return nil, oath.NewGateError(
 				oath.StatusPolicyViolation,
 				oath.ReasonPolicyViolation,
@@ -218,6 +235,31 @@ func GenerateRoundtripQueries(in RoundtripInput) (*RoundtripQueries, error) {
 				false,
 				nil,
 			)
+		}
+		// When original_formula_bytes is an explicit implication (=> P Q), ensure
+		// premise_formula_bytes references at least one free symbol from P (prevents
+		// supplying an unrelated dummy variable to bypass vacuity detection).
+		if implPrem, isImpl := extractTopImplicationPremise(origNorm); isImpl {
+			pSyms := collectFreeSymbols(implPrem, nil)
+			if len(pSyms) > 0 {
+				premSyms := collectFreeSymbols(premNorm, nil)
+				shared := false
+				for sym := range premSyms {
+					if pSyms[sym] {
+						shared = true
+						break
+					}
+				}
+				if !shared {
+					return nil, oath.NewGateError(
+						oath.StatusPolicyViolation,
+						oath.ReasonPolicyViolation,
+						"premise_formula_bytes shares no free symbols with the implication antecedent in original_formula_bytes",
+						false,
+						nil,
+					)
+				}
+			}
 		}
 	} else if in.PremiseFreeRule {
 		for _, m := range in.StatementMappings {
@@ -231,11 +273,20 @@ func GenerateRoundtripQueries(in RoundtripInput) (*RoundtripQueries, error) {
 				)
 			}
 		}
-		if containsImplicationOrEquivalent(origExpr) || containsImplicationOrEquivalent(reconExpr) {
+		if isTrivialTautology(origNorm) || isTrivialTautology(reconNorm) {
 			return nil, oath.NewGateError(
 				oath.StatusPolicyViolation,
 				oath.ReasonPolicyViolation,
-				"premise_free_rule=true is forbidden on an implication formula or boolean implication rewrite; supply explicit premise_formula_bytes to test precondition satisfiability",
+				"premise_free_rule=true is forbidden on a trivial tautology",
+				false,
+				nil,
+			)
+		}
+		if containsImplicationOrEquivalent(origNorm) || containsImplicationOrEquivalent(reconNorm) {
+			return nil, oath.NewGateError(
+				oath.StatusPolicyViolation,
+				oath.ReasonPolicyViolation,
+				"premise_free_rule=true is forbidden on an implication formula or boolean/arithmetic implication rewrite; supply explicit premise_formula_bytes to test precondition satisfiability",
 				false,
 				nil,
 			)
@@ -340,6 +391,32 @@ func GenerateRoundtripQueries(in RoundtripInput) (*RoundtripQueries, error) {
 	satBuf.WriteString("(check-sat)\n")
 	satQuery := satBuf.String()
 
+	// Synthesize deterministic premise non-tautology (falsifiability) query -> SAT (R2-P0-1).
+	// Any vacuous implication rewrite or theory tautology makes (not premise) UNSAT,
+	// providing solver-level soundness independent of syntactic encodings!
+	var nonTautBuf strings.Builder
+	nonTautBuf.WriteString("; ")
+	nonTautBuf.WriteString(RoundtripGeneratorVersion)
+	nonTautBuf.WriteString(" premise_non_tautology query\n")
+	nonTautBuf.WriteString("; leaf: ")
+	nonTautBuf.WriteString(sanitizeComment(in.LeafID))
+	nonTautBuf.WriteString("\n")
+	if logicStmt != "" {
+		nonTautBuf.WriteString(logicStmt)
+		nonTautBuf.WriteString("\n")
+	}
+	nonTautBuf.WriteString(sigStr)
+	nonTautBuf.WriteString("\n")
+	if domBody != "" {
+		nonTautBuf.WriteString(domBody)
+		nonTautBuf.WriteString("\n")
+	}
+	nonTautBuf.WriteString("(assert (not\n  ")
+	nonTautBuf.WriteString(premiseStr)
+	nonTautBuf.WriteString("\n))\n")
+	nonTautBuf.WriteString("(check-sat)\n")
+	nonTautQuery := nonTautBuf.String()
+
 	// Compute canonical input digest (excluding legacy bare-flag noise).
 	mappingsCopy := append([]StatementMapping(nil), in.StatementMappings...)
 	sort.Slice(mappingsCopy, func(i, j int) bool {
@@ -376,20 +453,24 @@ func GenerateRoundtripQueries(in RoundtripInput) (*RoundtripQueries, error) {
 	}
 
 	return &RoundtripQueries{
-		GeneratorVersion:     RoundtripGeneratorVersion,
-		LeafID:               in.LeafID,
-		EquivalenceQueryType: "equivalence",
-		EquivalenceExpected:  "unsat",
-		EquivalenceQuery:     eqQuery,
-		EquivalenceQuerySHA:  sha256Hex([]byte(eqQuery)),
-		PremiseSATQueryType:  "premise_sat",
-		PremiseSATExpected:   "sat",
-		PremiseSATQuery:      satQuery,
-		PremiseSATQuerySHA:   sha256Hex([]byte(satQuery)),
-		OriginalFormulaSHA:   sha256Hex(in.OriginalFormulaBytes),
-		ReconstructedSHA:     sha256Hex(in.ReconstructedFormulaBytes),
-		InputDigest:          inputDigest,
-		UsedTranslationLLM:   false,
+		GeneratorVersion:          RoundtripGeneratorVersion,
+		LeafID:                    in.LeafID,
+		EquivalenceQueryType:      "equivalence",
+		EquivalenceExpected:       "unsat",
+		EquivalenceQuery:          eqQuery,
+		EquivalenceQuerySHA:       sha256Hex([]byte(eqQuery)),
+		PremiseSATQueryType:       "premise_sat",
+		PremiseSATExpected:        "sat",
+		PremiseSATQuery:           satQuery,
+		PremiseSATQuerySHA:        sha256Hex([]byte(satQuery)),
+		PremiseNonTautologyType:   "premise_non_tautology",
+		PremiseNonTautologyExpect: "sat",
+		PremiseNonTautologyQuery:  nonTautQuery,
+		PremiseNonTautologySHA:    sha256Hex([]byte(nonTautQuery)),
+		OriginalFormulaSHA:        sha256Hex(in.OriginalFormulaBytes),
+		ReconstructedSHA:          sha256Hex(in.ReconstructedFormulaBytes),
+		InputDigest:               inputDigest,
+		UsedTranslationLLM:        false,
 	}, nil
 }
 
@@ -560,11 +641,303 @@ func isBoolConst(e smtExpr, val string) bool {
 	return !e.isList && !e.isStr && canonicalSMTSymbol(e.atom) == val
 }
 
-// containsImplicationOrEquivalent recursively inspects the entire SMT-LIB AST
-// (including let bindings, quantifiers, annotations, negations, disjunctions,
-// and conditionals) for any implication `(=> ...)` or semantically equivalent
-// boolean rewrite: `(or ... (not ...) ...)`, `(ite A B true)`, `(ite A true B)`,
-// or `(not (and ... (not ...) ...))`.
+const (
+	maxSMTNormDepth  = 32
+	maxSMTNormBudget = 8192
+)
+
+// normalizeSMTForSoundness performs bounded let-expansion and Boolean constant folding
+// before implication/tautology analysis so let-bound negations, constant wrappers
+// ((not false), (distinct true false), (xor true false)), and double negations cannot
+// hide vacuous implications or trivial tautologies (R2-P0-1).
+func normalizeSMTForSoundness(field string, e smtExpr) (smtExpr, error) {
+	budget := maxSMTNormBudget
+	out, err := expandAndFoldSMT(e, nil, 0, &budget)
+	if err != nil {
+		return smtExpr{}, oath.NewGateError(oath.StatusPolicyViolation, oath.ReasonPolicyViolation, fmt.Sprintf("%s failed soundness normalization: %v", field, err), false, err)
+	}
+	return out, nil
+}
+
+func expandAndFoldSMT(e smtExpr, env map[string]smtExpr, depth int, budget *int) (smtExpr, error) {
+	if depth > maxSMTNormDepth {
+		return smtExpr{}, fmt.Errorf("exceeded max let/AST normalization depth (%d)", maxSMTNormDepth)
+	}
+	*budget--
+	if *budget <= 0 {
+		return smtExpr{}, fmt.Errorf("exceeded max AST normalization node budget (%d)", maxSMTNormBudget)
+	}
+	if !e.isList {
+		if !e.isStr && env != nil {
+			if bound, ok := env[canonicalSMTSymbol(e.atom)]; ok {
+				return bound, nil
+			}
+		}
+		return e, nil
+	}
+	if len(e.list) == 0 {
+		return e, nil
+	}
+	if !e.list[0].isList && !e.list[0].isStr {
+		head := canonicalSMTSymbol(e.list[0].atom)
+		switch head {
+		case "let":
+			// (let ((v1 e1) (v2 e2) ...) body) — SMT-LIB 2.7 parallel bindings evaluated in outer env!
+			if len(e.list) == 3 && e.list[1].isList {
+				nextEnv := make(map[string]smtExpr, len(env)+len(e.list[1].list))
+				for k, v := range env {
+					nextEnv[k] = v
+				}
+				for _, b := range e.list[1].list {
+					if b.isList && len(b.list) == 2 && !b.list[0].isList && !b.list[0].isStr {
+						val, err := expandAndFoldSMT(b.list[1], env, depth+1, budget)
+						if err != nil {
+							return smtExpr{}, err
+						}
+						nextEnv[canonicalSMTSymbol(b.list[0].atom)] = val
+					}
+				}
+				return expandAndFoldSMT(e.list[2], nextEnv, depth+1, budget)
+			}
+		case "forall", "exists":
+			// Shadow bound variables when expanding inside quantifier bodies.
+			if len(e.list) == 3 && e.list[1].isList {
+				nextEnv := make(map[string]smtExpr, len(env))
+				for k, v := range env {
+					nextEnv[k] = v
+				}
+				for _, b := range e.list[1].list {
+					if b.isList && len(b.list) == 2 && !b.list[0].isList && !b.list[0].isStr {
+						delete(nextEnv, canonicalSMTSymbol(b.list[0].atom))
+					}
+				}
+				body, err := expandAndFoldSMT(e.list[2], nextEnv, depth+1, budget)
+				if err != nil {
+					return smtExpr{}, err
+				}
+				return smtExpr{isList: true, list: []smtExpr{e.list[0], e.list[1], body}}, nil
+			}
+		case "!":
+			// Strip SMT-LIB term annotations (! term :named foo) during semantic normalization.
+			if len(e.list) >= 2 {
+				return expandAndFoldSMT(e.list[1], env, depth+1, budget)
+			}
+		}
+	}
+
+	folded := make([]smtExpr, len(e.list))
+	folded[0] = e.list[0]
+	for i := 1; i < len(e.list); i++ {
+		ch, err := expandAndFoldSMT(e.list[i], env, depth+1, budget)
+		if err != nil {
+			return smtExpr{}, err
+		}
+		folded[i] = ch
+	}
+	res := smtExpr{isList: true, list: folded}
+	return foldBooleanConstants(res), nil
+}
+
+func foldBooleanConstants(e smtExpr) smtExpr {
+	if !e.isList || len(e.list) == 0 || e.list[0].isList || e.list[0].isStr {
+		return e
+	}
+	head := canonicalSMTSymbol(e.list[0].atom)
+	switch head {
+	case "not":
+		if len(e.list) == 2 {
+			if isBoolConst(e.list[1], "true") {
+				return smtExpr{atom: "false"}
+			}
+			if isBoolConst(e.list[1], "false") {
+				return smtExpr{atom: "true"}
+			}
+			if isNegationExpr(e.list[1]) {
+				return e.list[1].list[1]
+			}
+		}
+	case "and":
+		if len(e.list) >= 2 {
+			kept := make([]smtExpr, 0, len(e.list))
+			kept = append(kept, e.list[0])
+			for _, arg := range e.list[1:] {
+				if isBoolConst(arg, "false") {
+					return smtExpr{atom: "false"}
+				}
+				if isBoolConst(arg, "true") {
+					continue
+				}
+				kept = append(kept, arg)
+			}
+			if len(kept) == 1 {
+				return smtExpr{atom: "true"}
+			}
+			if len(kept) == 2 {
+				return kept[1]
+			}
+			return smtExpr{isList: true, list: kept}
+		}
+	case "or":
+		if len(e.list) >= 2 {
+			kept := make([]smtExpr, 0, len(e.list))
+			kept = append(kept, e.list[0])
+			for _, arg := range e.list[1:] {
+				if isBoolConst(arg, "true") {
+					return smtExpr{atom: "true"}
+				}
+				if isBoolConst(arg, "false") {
+					continue
+				}
+				kept = append(kept, arg)
+			}
+			if len(kept) == 1 {
+				return smtExpr{atom: "false"}
+			}
+			if len(kept) == 2 {
+				return kept[1]
+			}
+			return smtExpr{isList: true, list: kept}
+		}
+	case "=":
+		if len(e.list) == 3 {
+			if renderSMTExpr(e.list[1]) == renderSMTExpr(e.list[2]) {
+				return smtExpr{atom: "true"}
+			}
+			if (isBoolConst(e.list[1], "true") && isBoolConst(e.list[2], "false")) ||
+				(isBoolConst(e.list[1], "false") && isBoolConst(e.list[2], "true")) {
+				return smtExpr{atom: "false"}
+			}
+			if isBoolConst(e.list[1], "true") {
+				return e.list[2]
+			}
+			if isBoolConst(e.list[2], "true") {
+				return e.list[1]
+			}
+		}
+	case "distinct":
+		if len(e.list) == 3 {
+			if renderSMTExpr(e.list[1]) == renderSMTExpr(e.list[2]) {
+				return smtExpr{atom: "false"}
+			}
+			if (isBoolConst(e.list[1], "true") && isBoolConst(e.list[2], "false")) ||
+				(isBoolConst(e.list[1], "false") && isBoolConst(e.list[2], "true")) {
+				return smtExpr{atom: "true"}
+			}
+			if isBoolConst(e.list[1], "false") {
+				return e.list[2]
+			}
+			if isBoolConst(e.list[2], "false") {
+				return e.list[1]
+			}
+		}
+	case "xor":
+		if len(e.list) == 3 {
+			if renderSMTExpr(e.list[1]) == renderSMTExpr(e.list[2]) {
+				return smtExpr{atom: "false"}
+			}
+			if (isBoolConst(e.list[1], "true") && isBoolConst(e.list[2], "false")) ||
+				(isBoolConst(e.list[1], "false") && isBoolConst(e.list[2], "true")) {
+				return smtExpr{atom: "true"}
+			}
+			if isBoolConst(e.list[1], "false") {
+				return e.list[2]
+			}
+			if isBoolConst(e.list[2], "false") {
+				return e.list[1]
+			}
+		}
+	case "ite":
+		if len(e.list) == 4 {
+			if isBoolConst(e.list[1], "true") {
+				return e.list[2]
+			}
+			if isBoolConst(e.list[1], "false") {
+				return e.list[3]
+			}
+			if renderSMTExpr(e.list[2]) == renderSMTExpr(e.list[3]) {
+				return e.list[2]
+			}
+		}
+	}
+	return e
+}
+
+// isBoolNegatedAtom reports whether e is a Boolean negation encoded as
+// (not X), (= X false), (= false X), (distinct X true), (distinct true X),
+// (xor X true), or (xor true X).
+func isBoolNegatedAtom(e smtExpr) bool {
+	if isNegationExpr(e) {
+		return true
+	}
+	if !e.isList || len(e.list) != 3 || e.list[0].isList || e.list[0].isStr {
+		return false
+	}
+	head := canonicalSMTSymbol(e.list[0].atom)
+	switch head {
+	case "=":
+		return isBoolConst(e.list[1], "false") || isBoolConst(e.list[2], "false")
+	case "distinct", "xor":
+		return isBoolConst(e.list[1], "true") || isBoolConst(e.list[2], "true")
+	}
+	return false
+}
+
+// areComplementaryDisjuncts detects statically complementary pairs inside `(or ...)`
+// that cover the domain vacuously, including arithmetic De Morgan rewrites such as
+// `(<= x 0)` + `(>= x 0)`, `(< x 0)` + `(>= x 0)`, `(<= x 0)` + `(> x 0)`,
+// `(= a b)` + `(distinct a b)`, or `P` + `(not P)` (R2-P0-1).
+func areComplementaryDisjuncts(a, b smtExpr) bool {
+	if isNegationExpr(a) && renderSMTExpr(a.list[1]) == renderSMTExpr(b) {
+		return true
+	}
+	if isNegationExpr(b) && renderSMTExpr(b.list[1]) == renderSMTExpr(a) {
+		return true
+	}
+	if !a.isList || !b.isList || len(a.list) != 3 || len(b.list) != 3 {
+		return false
+	}
+	if a.list[0].isList || a.list[0].isStr || b.list[0].isList || b.list[0].isStr {
+		return false
+	}
+	ha := canonicalSMTSymbol(a.list[0].atom)
+	hb := canonicalSMTSymbol(b.list[0].atom)
+	a1, a2 := renderSMTExpr(a.list[1]), renderSMTExpr(a.list[2])
+	b1, b2 := renderSMTExpr(b.list[1]), renderSMTExpr(b.list[2])
+
+	sameOrder := a1 == b1 && a2 == b2
+	swappedOrder := a1 == b2 && a2 == b1
+	if !sameOrder && !swappedOrder {
+		return false
+	}
+	if swappedOrder {
+		// Flip hb direction so both compare (a1 op a2).
+		switch hb {
+		case "<":
+			hb = ">"
+		case "<=":
+			hb = ">="
+		case ">":
+			hb = "<"
+		case ">=":
+			hb = "<="
+		}
+	}
+	pair := ha + "|" + hb
+	switch pair {
+	case "<=|>= ", "<=|>=", ">=<=", ">=<", ">=|<=", "<|>=", ">=|<", "<=|>", ">|<=", "=|distinct", "distinct|=":
+		return true
+	}
+	return false
+}
+
+// containsImplicationOrEquivalent recursively inspects a normalized SMT-LIB AST
+// for any implication `(=> ...)` or semantically equivalent Boolean/arithmetic rewrite:
+//   - `(or ... (not ...) ...)`, `(or ... (= A false) ...)`, `(or ... (distinct A true) ...)`, `(or ... (xor A true) ...)`
+//   - `(or ...)` containing complementary arithmetic/equality pairs (e.g. `(or (<= x 0) (>= x 0) Q)`)
+//   - `(ite A B true)` / `(ite A true B)` (after constant folding `(not false) -> true` & let expansion)
+//   - `(not (and ... <negated> ...))`
+//   - `(= (and A B) A)` / `(= (or A B) B)` (algebraic absorption encodings of `A => B`)
+//   - `(xor true (and ...))` / `(xor (and ...) true)`
 func containsImplicationOrEquivalent(e smtExpr) bool {
 	if !e.isList || len(e.list) == 0 {
 		return false
@@ -575,31 +948,47 @@ func containsImplicationOrEquivalent(e smtExpr) bool {
 		case "=>":
 			return true
 		case "or":
-			// (or (not A) B) or (or B (not A)) is semantically equivalent to (=> A B).
 			if len(e.list) >= 3 {
-				for _, arg := range e.list[1:] {
-					if isNegationExpr(arg) {
+				for i, arg := range e.list[1:] {
+					if isBoolNegatedAtom(arg) {
 						return true
+					}
+					for j := i + 1; j < len(e.list[1:]); j++ {
+						if areComplementaryDisjuncts(arg, e.list[1+j]) {
+							return true
+						}
 					}
 				}
 			}
 		case "ite":
-			// (ite A B true) == (=> A B) and (ite A true B) == (=> (not A) B).
 			if len(e.list) == 4 && (isBoolConst(e.list[2], "true") || isBoolConst(e.list[3], "true")) {
 				return true
 			}
 		case "not":
-			// (not (and A (not B))) == (=> A B).
 			if len(e.list) == 2 && isListWithHead(e.list[1], "and") && len(e.list[1].list) >= 3 {
 				for _, arg := range e.list[1].list[1:] {
-					if isNegationExpr(arg) {
+					if isBoolNegatedAtom(arg) {
 						return true
 					}
 				}
 			}
+		case "=":
+			// (= (and A B) A) == (=> A B); (= (or A B) B) == (=> A B).
+			if len(e.list) == 3 {
+				if isAbsorptionImplication(e.list[1], e.list[2]) || isAbsorptionImplication(e.list[2], e.list[1]) {
+					return true
+				}
+			}
+		case "xor":
+			// (xor true (and A (not B))) == (=> A B).
+			if len(e.list) == 3 {
+				if (isBoolConst(e.list[1], "true") && isListWithHead(e.list[2], "and")) ||
+					(isBoolConst(e.list[2], "true") && isListWithHead(e.list[1], "and")) {
+					return true
+				}
+			}
 		}
 	}
-	// Recurse into EVERY child (including let bindings e.list[1], body e.list[2], wrapper args, etc.).
 	for _, child := range e.list {
 		if containsImplicationOrEquivalent(child) {
 			return true
@@ -608,10 +997,110 @@ func containsImplicationOrEquivalent(e smtExpr) bool {
 	return false
 }
 
+func isAbsorptionImplication(compound, single smtExpr) bool {
+	if !isListWithHead(compound, "and") && !isListWithHead(compound, "or") {
+		return false
+	}
+	if len(compound.list) < 3 {
+		return false
+	}
+	target := renderSMTExpr(single)
+	for _, arg := range compound.list[1:] {
+		if renderSMTExpr(arg) == target {
+			return true
+		}
+	}
+	return false
+}
+
+func extractTopImplicationPremise(e smtExpr) (smtExpr, bool) {
+	if !e.isList || len(e.list) == 0 || e.list[0].isList || e.list[0].isStr {
+		return smtExpr{}, false
+	}
+	head := canonicalSMTSymbol(e.list[0].atom)
+	switch head {
+	case "=>":
+		if len(e.list) >= 3 {
+			if len(e.list) == 3 {
+				return e.list[1], true
+			}
+			// Right-associative (=> P1 P2 ... Q) has antecedent (and P1 P2 ...).
+			conj := append([]smtExpr{{atom: "and"}}, e.list[1:len(e.list)-1]...)
+			return smtExpr{isList: true, list: conj}, true
+		}
+	case "forall", "exists":
+		if len(e.list) == 3 {
+			return extractTopImplicationPremise(e.list[2])
+		}
+	}
+	return smtExpr{}, false
+}
+
+var smtBuiltinSymbols = map[string]bool{
+	"true": true, "false": true, "not": true, "and": true, "or": true, "xor": true,
+	"=>": true, "=": true, "distinct": true, "ite": true, "forall": true, "exists": true,
+	"let": true, "!": true, "+": true, "-": true, "*": true, "/": true, "div": true, "mod": true,
+	"abs": true, "<": true, "<=": true, ">": true, ">=": true, "Int": true, "Bool": true, "Real": true,
+}
+
+func collectFreeSymbols(e smtExpr, bound map[string]bool) map[string]bool {
+	out := make(map[string]bool)
+	var walk func(node smtExpr, b map[string]bool)
+	walk = func(node smtExpr, b map[string]bool) {
+		if !node.isList {
+			if node.isStr {
+				return
+			}
+			sym := canonicalSMTSymbol(node.atom)
+			if sym == "" || smtBuiltinSymbols[sym] || b[sym] {
+				return
+			}
+			// Skip numeric literals.
+			if sym[0] >= '0' && sym[0] <= '9' {
+				return
+			}
+			out[sym] = true
+			return
+		}
+		if len(node.list) == 0 {
+			return
+		}
+		start := 0
+		if !node.list[0].isList && !node.list[0].isStr {
+			head := canonicalSMTSymbol(node.list[0].atom)
+			if (head == "forall" || head == "exists") && len(node.list) == 3 && node.list[1].isList {
+				nb := make(map[string]bool, len(b)+len(node.list[1].list))
+				for k, v := range b {
+					nb[k] = v
+				}
+				for _, decl := range node.list[1].list {
+					if decl.isList && len(decl.list) == 2 && !decl.list[0].isList && !decl.list[0].isStr {
+						nb[canonicalSMTSymbol(decl.list[0].atom)] = true
+					}
+				}
+				walk(node.list[2], nb)
+				return
+			}
+			if smtBuiltinSymbols[head] {
+				start = 1
+			}
+		}
+		for _, ch := range node.list[start:] {
+			walk(ch, b)
+		}
+	}
+	walk(e, bound)
+	return out
+}
+
 // isImplicationFormula retains compatibility with internal callers and delegates
-// to the full recursive AST detector containsImplicationOrEquivalent.
+// to bounded let-expansion/folding + containsImplicationOrEquivalent.
 func isImplicationFormula(e smtExpr) bool {
-	return containsImplicationOrEquivalent(e)
+	norm, err := normalizeSMTForSoundness("formula", e)
+	if err != nil {
+		return true
+	}
+	return containsImplicationOrEquivalent(norm)
 }
 
 func isListWithHead(e smtExpr, want string) bool {
@@ -623,6 +1112,9 @@ func isNegationExpr(e smtExpr) bool {
 }
 
 func isTrivialTautology(e smtExpr) bool {
+	if norm, err := normalizeSMTForSoundness("tautology", e); err == nil {
+		e = norm
+	}
 	if isBoolConst(e, "true") {
 		return true
 	}
@@ -634,9 +1126,14 @@ func isTrivialTautology(e smtExpr) bool {
 	case "not":
 		return len(e.list) == 2 && isTrivialContradiction(e.list[1])
 	case "or":
-		for _, arg := range e.list[1:] {
+		for i, arg := range e.list[1:] {
 			if isTrivialTautology(arg) {
 				return true
+			}
+			for j := i + 1; j < len(e.list[1:]); j++ {
+				if areComplementaryDisjuncts(arg, e.list[1+j]) {
+					return true
+				}
 			}
 		}
 	case "and":
@@ -653,14 +1150,6 @@ func isTrivialTautology(e smtExpr) bool {
 	case "=":
 		if len(e.list) == 3 && renderSMTExpr(e.list[1]) == renderSMTExpr(e.list[2]) {
 			return true
-		}
-	case "let":
-		if len(e.list) == 3 {
-			return isTrivialTautology(e.list[2])
-		}
-	case "!":
-		if len(e.list) >= 2 {
-			return isTrivialTautology(e.list[1])
 		}
 	}
 	return false

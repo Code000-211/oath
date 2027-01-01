@@ -178,11 +178,13 @@ jobs:
 
   # Protected Tier-2 verification, DSSE attestation, fail-closed B2 gate evaluation,
   # and opt-in qualified exact-C publication.
+  # Note: Enabling OATH_ENABLE_B2_PUBLISH=true requires running on a persistent runner
+  # (configure vars.OATH_B2_RUNNER) with a durable mounted vars.OATH_DURABLE_STATE_DIR.
   verify-and-publish:
     name: oath-verify-and-publish (protected B2)
     needs: [preflight]
     if: ${{ success() && github.ref == 'refs/heads/main' && needs.preflight.outputs.base_ref == 'main' }}
-    runs-on: ubuntu-latest
+    runs-on: ${{ vars.OATH_B2_RUNNER || 'ubuntu-latest' }}
     environment: oath-b2-publisher
     concurrency:
       group: oath-gate-publish-${{ needs.preflight.outputs.base_ref }}

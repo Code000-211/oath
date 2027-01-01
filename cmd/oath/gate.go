@@ -374,7 +374,7 @@ func cmdGate(args []string, stdout, stderr io.Writer) int {
 			fmt.Sprintf("read protected .oath/inventory.json on base %s failed: %v", baseOID, baseInvErr),
 		)
 	}
-	if baseInvErr == nil && len(baseInvRaw) > 0 {
+	if baseInvErr == nil {
 		hasBaseInventory = true
 		if *inventoryPath != "" && mode == oath.ModeEnforced {
 			return emitGateEarly(
@@ -539,7 +539,10 @@ func cmdGate(args []string, stdout, stderr io.Writer) int {
 			Owner:   strings.TrimSpace(*ghOwner),
 			Repo:    strings.TrimSpace(*ghRepo),
 		}
-		ghSnap, ghErr := ghClient.FetchPullRequestAssignmentsForTransition(ctx, *ghPR, targetRef, baseOID, candOID, allowedSigners)
+		ghSnap, ghErr := ghClient.FetchPullRequestAssignmentsForTransition(ctx, *ghPR, targetRef, baseOID, candOID, allowedSigners, forge.TransitionAssignmentOptions{
+			ProjectID:        pol.ProjectID,
+			ParentSpecDigest: parentSpecDigest,
+		})
 		if ghErr != nil {
 			st, rc, retry := gateErrDetails(ghErr, oath.StatusInconclusive, oath.ReasonAssignmentMissing)
 			return emitGateEarly(

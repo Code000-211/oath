@@ -72,13 +72,14 @@ type testState struct {
 }
 
 type pkgState struct {
-	pkg          string
-	started      bool
-	terminalSeen bool
-	terminalAct  string
-	sawNoTests   bool
-	sawBuildFail bool
-	failedBuild  string
+	pkg            string
+	started        bool
+	terminalSeen   bool
+	terminalAct    string
+	sawNoTests     bool
+	sawNoTestFiles bool
+	sawBuildFail   bool
+	failedBuild    string
 }
 
 func (a *Adapter) ParseStream(r io.Reader, opts oath.GoTestParseOptions) (*oath.GoTestParseResult, error) {
@@ -201,7 +202,10 @@ func (a *Adapter) ParseStream(r io.Reader, opts oath.GoTestParseOptions) (*oath.
 						appendBounded(&ts.outputBuf, ev.Output, maxDiagnosticBytes)
 					} else if pkgName != "" {
 						ps := getPkg(pkgName)
-						if strings.Contains(ev.Output, "[no test files]") || strings.Contains(ev.Output, "testing: warning: no tests to run") {
+						if ev.Output == "?   \t"+pkgName+"\t[no test files]\n" {
+							ps.sawNoTestFiles = true
+							ps.sawNoTests = true
+						} else if strings.Contains(ev.Output, "[no test files]") || strings.Contains(ev.Output, "testing: warning: no tests to run") {
 							ps.sawNoTests = true
 						}
 					}
@@ -358,6 +362,13 @@ func finalizeResult(res *oath.GoTestParseResult, tests map[testKey]*testState, p
 		res.ObservedCases = append(res.ObservedCases, obs)
 	}
 
+	expectedPkgSet := make(map[string]bool, len(opts.ExpectedPackages))
+	for _, ep := range opts.ExpectedPackages {
+		if trimmed := strings.TrimSpace(ep); trimmed != "" {
+			expectedPkgSet[trimmed] = true
+		}
+	}
+
 	// Detect early-exit packages (R21).
 	earlyExitSet := make(map[string]bool)
 	for pkg, ps := range pkgs {
@@ -377,8 +388,12 @@ func finalizeResult(res *oath.GoTestParseResult, tests map[testKey]*testState, p
 			continue
 		}
 		// Package-level skip with zero terminal test cases must be flagged unless
-		// explicitly pre-declared platform-exempt (P1-03).
+		// explicitly pre-declared platform-exempt (P1-03) OR legitimately "[no test files]"
+		// on a package NOT declared in ExpectedPackages (R2-P1-1 / P1-7).
 		if ps.terminalSeen && ps.terminalAct == "skip" && pkgTerminalTests[pkg] == 0 {
+			if ps.sawNoTestFiles && !expectedPkgSet[pkg] {
+				continue
+			}
 			if !IsCasePlatformExempt(pkg, opts.Platform, opts.PreDeclaredPlatforms) {
 				earlyExitSet[pkg] = true
 				obs := oath.ObservedCase{
