@@ -159,8 +159,60 @@ func cmdPublish(args []string, stdout, stderr io.Writer) int {
 		})
 	}
 	cleanLedgerRef := strings.TrimSpace(*ledgerRef)
-	if cleanLedgerRef != "" && (!strings.HasPrefix(cleanLedgerRef, "refs/heads/") || !gitplumb.IsValidGitRefName(cleanLedgerRef)) {
-		logDiag(stderr, *quiet, "--ledger-ref %q must be a valid refs/heads/* branch name", cleanLedgerRef)
+	cleanLedgerPrev := strings.TrimSpace(*ledgerPrev)
+	cleanLedgerNext := strings.TrimSpace(*ledgerNext)
+	if cleanLedgerRef != "" {
+		if !strings.HasPrefix(cleanLedgerRef, "refs/heads/") || !gitplumb.IsValidGitRefName(cleanLedgerRef) {
+			logDiag(stderr, *quiet, "--ledger-ref %q must be a valid refs/heads/* branch name", cleanLedgerRef)
+			return emitPublishResult(*jsonOut, *quiet, stdout, stderr, publishSummary{
+				Scope:      "publish",
+				Mode:       oath.ModeEnforced,
+				Status:     oath.StatusPolicyViolation,
+				Reason:     oath.ReasonPolicyViolation,
+				TargetRef:  targetRef,
+				AtomicPush: *atomicPush,
+				LedgerRef:  cleanLedgerRef,
+			})
+		}
+		// NEW-P2-01: Validate ledger ref semantic constraints before creating any binding or consuming waivers.
+		if cleanLedgerRef == targetRef {
+			logDiag(stderr, *quiet, "--ledger-ref %q must be distinct from target ref %q", cleanLedgerRef, targetRef)
+			return emitPublishResult(*jsonOut, *quiet, stdout, stderr, publishSummary{
+				Scope:      "publish",
+				Mode:       oath.ModeEnforced,
+				Status:     oath.StatusPolicyViolation,
+				Reason:     oath.ReasonPolicyViolation,
+				TargetRef:  targetRef,
+				AtomicPush: *atomicPush,
+				LedgerRef:  cleanLedgerRef,
+			})
+		}
+		if !isLowerHexOID(cleanLedgerNext) || isZeroHexOID(cleanLedgerNext) {
+			logDiag(stderr, *quiet, "--ledger-next %q must be a non-zero 40/64-hex commit OID when --ledger-ref is set", cleanLedgerNext)
+			return emitPublishResult(*jsonOut, *quiet, stdout, stderr, publishSummary{
+				Scope:      "publish",
+				Mode:       oath.ModeEnforced,
+				Status:     oath.StatusPolicyViolation,
+				Reason:     oath.ReasonPolicyViolation,
+				TargetRef:  targetRef,
+				AtomicPush: *atomicPush,
+				LedgerRef:  cleanLedgerRef,
+			})
+		}
+		if cleanLedgerPrev != "" && (!isLowerHexOID(cleanLedgerPrev) || cleanLedgerPrev == cleanLedgerNext) {
+			logDiag(stderr, *quiet, "--ledger-prev %q must be a valid 40/64-hex OID distinct from --ledger-next", cleanLedgerPrev)
+			return emitPublishResult(*jsonOut, *quiet, stdout, stderr, publishSummary{
+				Scope:      "publish",
+				Mode:       oath.ModeEnforced,
+				Status:     oath.StatusPolicyViolation,
+				Reason:     oath.ReasonPolicyViolation,
+				TargetRef:  targetRef,
+				AtomicPush: *atomicPush,
+				LedgerRef:  cleanLedgerRef,
+			})
+		}
+	} else if cleanLedgerPrev != "" || cleanLedgerNext != "" {
+		logDiag(stderr, *quiet, "--ledger-prev/--ledger-next require --ledger-ref")
 		return emitPublishResult(*jsonOut, *quiet, stdout, stderr, publishSummary{
 			Scope:      "publish",
 			Mode:       oath.ModeEnforced,
@@ -168,7 +220,6 @@ func cmdPublish(args []string, stdout, stderr io.Writer) int {
 			Reason:     oath.ReasonPolicyViolation,
 			TargetRef:  targetRef,
 			AtomicPush: *atomicPush,
-			LedgerRef:  cleanLedgerRef,
 		})
 	}
 
@@ -503,6 +554,19 @@ func isZeroHexOID(oid string) bool {
 	}
 	for _, c := range oid {
 		if c != '0' {
+			return false
+		}
+	}
+	return true
+}
+
+func isLowerHexOID(oid string) bool {
+	if len(oid) != 40 && len(oid) != 64 {
+		return false
+	}
+	for i := 0; i < len(oid); i++ {
+		c := oid[i]
+		if !((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f')) {
 			return false
 		}
 	}

@@ -478,6 +478,9 @@ func (c *ResultCache) Lookup(key ResultCacheKey, opts LookupOptions) (*LookupRes
 		if strings.TrimSpace(opts.ExpectedManifestDigest) == "" {
 			return &LookupResult{Hit: false, KeyDigest: keyDigest, MissReason: oath.ReasonObservableInputsMismatch}, nil
 		}
+		if opts.ExpectedTrustEpoch == 0 {
+			return &LookupResult{Hit: false, KeyDigest: keyDigest, MissReason: oath.ReasonPolicyViolation}, nil
+		}
 	}
 	if key.Salt != opts.ExpectedSalt {
 		return &LookupResult{Hit: false, KeyDigest: keyDigest, MissReason: oath.ReasonSaltMismatch}, nil
@@ -756,8 +759,8 @@ func checkOutcomeMatchesKey(out *oath.VerifierOutcome, key ResultCacheKey, opts 
 		return oath.NewGateError(oath.StatusPolicyViolation, oath.ReasonObservableInputsMismatch,
 			"signed verifier outcome fields do not match canonical cache key", false, nil)
 	}
-	// Enforce TrustEpoch match when non-zero in key or expected in opts.
-	if (key.TrustEpoch != 0 && out.TrustEpoch != key.TrustEpoch) ||
+	// NEW-P2-03: Unconditionally enforce exact TrustEpoch match between outcome and cache key.
+	if out.TrustEpoch != key.TrustEpoch ||
 		(opts.ExpectedTrustEpoch != 0 && out.TrustEpoch != opts.ExpectedTrustEpoch) {
 		return oath.NewGateError(oath.StatusPolicyViolation, oath.ReasonPolicyViolation,
 			"signed verifier outcome trust_epoch does not match cache key/expected trust_epoch", false, nil)

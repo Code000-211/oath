@@ -341,15 +341,24 @@ func ReloadSession(path string) (*FormalWorkflowSession, error) {
 	if err != nil {
 		return nil, err
 	}
+	if s.ActiveGraph.GraphID != s.GraphID {
+		return nil, oath.NewGateError(oath.StatusPolicyViolation, oath.ReasonSpecMismatch, fmt.Sprintf("reloaded active_graph graph_id %q != session graph_id %q", s.ActiveGraph.GraphID, s.GraphID), false, nil)
+	}
 	if s.ActiveGraph.Revision != s.FrozenRevision {
 		return nil, oath.NewGateError(oath.StatusPolicyViolation, oath.ReasonSpecMismatch, fmt.Sprintf("reloaded active_graph revision %q != frozen_revision %q", s.ActiveGraph.Revision, s.FrozenRevision), false, nil)
 	}
 	if activeDigest != s.FrozenDependentDigest {
 		return nil, oath.NewGateError(oath.StatusPolicyViolation, oath.ReasonSpecMismatch, "reloaded active_graph digest does not match frozen_dependent_digest", false, nil)
 	}
+	if s.DraftGraph == nil && strings.TrimSpace(s.DraftRevision) != "" {
+		return nil, oath.NewGateError(oath.StatusPolicyViolation, oath.ReasonSpecMismatch, "reloaded session has draft_revision set without draft_graph", false, nil)
+	}
 	if s.DraftGraph != nil {
 		if err := spec.ValidateGraph(s.DraftGraph); err != nil {
 			return nil, err
+		}
+		if s.DraftGraph.GraphID != s.GraphID {
+			return nil, oath.NewGateError(oath.StatusPolicyViolation, oath.ReasonSpecMismatch, fmt.Sprintf("reloaded draft_graph graph_id %q != session graph_id %q", s.DraftGraph.GraphID, s.GraphID), false, nil)
 		}
 		draftDigest, err := spec.ComputeGraphDigest(s.DraftGraph)
 		if err != nil {

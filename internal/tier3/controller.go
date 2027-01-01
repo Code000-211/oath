@@ -431,6 +431,14 @@ func resolveDeepestExisting(absPath string) (string, error) {
 		if !errors.Is(err, os.ErrNotExist) {
 			return "", err
 		}
+		// P0-R2-02: Fail closed on dangling symlinks (EvalSymlinks returns ErrNotExist
+		// when the symlink target does not yet exist, even if cur itself is a symlink).
+		if info, lerr := os.Lstat(cur); lerr == nil && info.Mode()&os.ModeSymlink != 0 {
+			return "", oath.NewGateError(oath.StatusPolicyViolation, oath.ReasonEscapingSymlinkOrCollision,
+				fmt.Sprintf("refusing dangling symlink component %q in tier3 path", cur), false, nil)
+		} else if lerr != nil && !errors.Is(lerr, os.ErrNotExist) {
+			return "", lerr
+		}
 		parent := filepath.Dir(cur)
 		if parent == cur {
 			return clean, nil

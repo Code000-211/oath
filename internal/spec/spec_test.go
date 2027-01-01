@@ -535,6 +535,38 @@ func TestSpecAuditRegressions_P0_26_P1_13(t *testing.T) {
 	gStrict := baseValidGraph()
 	gStrict.Strict = &StrictConfig{Enabled: false}
 	assertGateErr(t, ValidateGraph(gStrict), oath.StatusPolicyViolation, oath.ReasonInvalidSignatureOrSchema)
+
+	// P1-R2-02: Bare logic Domain emits valid `(set-logic QF_LIA)` and trailing `;` comments
+	// never comment out closing parentheses in define-fun / assert.
+	rq, err := GenerateRoundtripQueries(RoundtripInput{
+		LeafID:                               "leaf-a",
+		SharedSignature:                      "(declare-const x Int)",
+		Domain:                               "QF_LIA",
+		OriginalFormulaBytes:                 []byte("(> x 0) ; orig trailing comment"),
+		BlindBacktranslation:                 "x is strictly greater than zero",
+		OriginalExcludedFromReconstruction:   true,
+		ReconstructedFormulaBytes:            []byte("(> x 0) ; recon trailing comment"),
+		PremiseFormulaBytes:                  []byte("(> x 0) ; premise trailing comment"),
+		RequiredStatementIDs:                 []string{"stmt-1"},
+		StatementMappings: []StatementMapping{
+			{StatementID: "stmt-1", NodeID: "leaf-a", FormulaTerm: "(> x 0)", Kind: "guarantee"},
+		},
+	})
+	if err != nil {
+		t.Fatalf("P1-R2-02 roundtrip with bare logic and trailing comments failed: %v", err)
+	}
+	if !strings.Contains(rq.EquivalenceQuery, "(set-logic QF_LIA)") {
+		t.Fatalf("expected (set-logic QF_LIA) in EquivalenceQuery, got:\n%s", rq.EquivalenceQuery)
+	}
+	if !strings.Contains(rq.PremiseSATQuery, "(set-logic QF_LIA)") {
+		t.Fatalf("expected (set-logic QF_LIA) in PremiseSATQuery, got:\n%s", rq.PremiseSATQuery)
+	}
+	if _, err := parseSMTLibExprs("eq_query", rq.EquivalenceQuery); err != nil {
+		t.Fatalf("EquivalenceQuery is not valid SMT-LIB 2.7: %v\n%s", err, rq.EquivalenceQuery)
+	}
+	if _, err := parseSMTLibExprs("sat_query", rq.PremiseSATQuery); err != nil {
+		t.Fatalf("PremiseSATQuery is not valid SMT-LIB 2.7: %v\n%s", err, rq.PremiseSATQuery)
+	}
 }
 
 func errOf(_ any, err error) error { return err }

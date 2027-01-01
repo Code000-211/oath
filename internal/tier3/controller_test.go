@@ -268,4 +268,31 @@ func TestHeldOutController_R03_R52(t *testing.T) {
 	if !ctrlTrim.IsExposed("ht1") || !ctrlTrim.IsExposed(" ht1 ") {
 		t.Fatalf("caseID trimming must be consistent across MarkExposedToAgent/IsExposed")
 	}
+
+	// P0-R2-02 Regressions: dangling symlinks (direct or parent) pointing into CandidateWorkspace
+	// or out of SuiteDir MUST be rejected fail-closed!
+	dangleRoot := t.TempDir()
+	danglingSuite := filepath.Join(dangleRoot, "dangling_suite")
+	if err := os.Symlink(filepath.Join(candDir, "future_secret"), danglingSuite); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := NewHeldOutController(ControllerConfig{
+		SuiteDir: danglingSuite, CandidateWorkspace: candDir, ColdStart: true, ImmutableBaseDigest: validDigest(),
+	}, cases); err == nil {
+		t.Fatalf("direct dangling symlink SuiteDir -> candDir/future_secret MUST be rejected")
+	}
+	if _, err := NewHeldOutController(ControllerConfig{
+		SuiteDir: filepath.Join(danglingSuite, "nested"), CandidateWorkspace: candDir, ColdStart: true, ImmutableBaseDigest: validDigest(),
+	}, cases); err == nil {
+		t.Fatalf("dangling symlink parent SuiteDir/nested MUST be rejected")
+	}
+	danglingCand := filepath.Join(dangleRoot, "dangling_cand")
+	if err := os.Symlink(filepath.Join(suiteDir, "future_work"), danglingCand); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := NewHeldOutController(ControllerConfig{
+		SuiteDir: suiteDir, CandidateWorkspace: danglingCand, ColdStart: true, ImmutableBaseDigest: validDigest(),
+	}, cases); err == nil {
+		t.Fatalf("direct dangling symlink CandidateWorkspace MUST be rejected")
+	}
 }

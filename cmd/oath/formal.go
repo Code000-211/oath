@@ -9,6 +9,7 @@ import (
 	"io"
 	"math/big"
 	"strings"
+	"time"
 
 	"github.com/Code000-211/oath/internal/formal/lean"
 	"github.com/Code000-211/oath/internal/formal/smt"
@@ -119,6 +120,18 @@ func cmdFormal(args []string, stdout, stderr io.Writer) int {
 				Reason: oath.ReasonPolicyViolation,
 			})
 		}
+		// NEW-P0-02: Unconditionally reject caller-supplied challenge_auth.now inside untrusted
+		// --lean JSON so expired/not-yet-valid keys cannot be backdated past valid-before/valid-after.
+		if !auditSpec.ChallengeAuth.Now.IsZero() {
+			logDiag(stderr, *quiet, "embedded challenge_auth.now inside --lean JSON is forbidden; verifier wall clock is enforced")
+			return emitFormalResult(*jsonOut, *quiet, stdout, stderr, formalSummary{
+				Scope:  "formal",
+				Action: "lean",
+				Status: oath.StatusPolicyViolation,
+				Reason: oath.ReasonPolicyViolation,
+			})
+		}
+		auditSpec.ChallengeAuth.Now = time.Now().UTC()
 		// P0-12: Reject weakened/non-default policy inside untrusted --lean JSON and unconditionally
 		// enforce strict default Lean policy.
 		if err := rejectUntrustedLeanPolicy(raw, auditSpec.Policy); err != nil {

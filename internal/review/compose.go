@@ -18,6 +18,8 @@ import (
 // multiple contributing assignments when pol.AllowMultiAssignment is true (R40).
 type CompositionRule struct {
 	AllowDisjointParallel        bool
+	ProjectID                    string
+	TargetRef                    string
 	ExpectedAssignmentIDs        []string
 	OrderedChangeIDs             []string
 	AuthorizedCombinedSpecDigest string
@@ -33,12 +35,16 @@ type CompositionRule struct {
 // by a human approver authorizing an overlapping multi-assignment composition rule.
 func CompositionRulePayload(parentSpecDigest string, rule CompositionRule) ([]byte, error) {
 	payload := struct {
+		ProjectID                    string   `json:"project_id,omitempty"`
+		TargetRef                    string   `json:"target_ref,omitempty"`
 		ParentSpecDigest             string   `json:"parent_spec_digest"`
 		OrderedChangeIDs             []string `json:"ordered_change_ids"`
 		AuthorizedCombinedSpecDigest string   `json:"authorized_combined_spec_digest"`
 		Actor                        string   `json:"actor"`
 		ActorRole                    string   `json:"actor_role"`
 	}{
+		ProjectID:                    rule.ProjectID,
+		TargetRef:                    rule.TargetRef,
 		ParentSpecDigest:             parentSpecDigest,
 		OrderedChangeIDs:             rule.OrderedChangeIDs,
 		AuthorizedCombinedSpecDigest: rule.AuthorizedCombinedSpecDigest,
@@ -236,14 +242,44 @@ func ComposeAssignments(
 		}
 	}
 
-	// Single-assignment or empty snapshot delegates to single-assignment Core resolver.
-	if len(snap.Assignments) <= 1 {
-		return NewResolver(nil).ResolveHandoff(pol, snap, parentSpecDigest, candidateSpecDigest, detachedSpecDigest, now)
-	}
-
 	// Cryptographic verification is required in Mode B2, when RequirePersonalSig is set,
 	// or whenever AllowedSigners is provided.
 	requireCrypto := len(rule.AllowedSigners) > 0 || (pol != nil && (pol.Mode == oath.ModeEnforced || pol.RequirePersonalSig))
+
+	// Single-assignment or empty snapshot delegates to single-assignment Core resolver
+	// and enforces cryptographic AuthorizationProof when requireCrypto is active (NEW-P2-04).
+	if len(snap.Assignments) <= 1 {
+		singleRes, err := NewResolver(nil).ResolveHandoff(pol, snap, parentSpecDigest, candidateSpecDigest, detachedSpecDigest, now)
+		if err != nil || singleRes == nil || len(snap.Assignments) == 0 || !requireCrypto {
+			return singleRes, err
+		}
+		if singleRes.Status == oath.StatusEligible || singleRes.Status == oath.StatusReviewRequired {
+			if len(rule.AllowedSigners) == 0 {
+				singleRes.Status = oath.StatusPolicyViolation
+				singleRes.ReasonCode = oath.ReasonAssignmentInvalid
+				return singleRes, nil
+			}
+			rec := snap.Assignments[0]
+			if rec.State == oath.AssignmentApproved {
+				if err := VerifyAssignmentApprovalProof(rec, rule.AllowedSigners, now); err != nil {
+					singleRes.Status = oath.StatusPolicyViolation
+					singleRes.ReasonCode = oath.ReasonAssignmentInvalid
+					return singleRes, nil
+				}
+			}
+		}
+		return singleRes, nil
+	}
+	if pol != nil && rule.ProjectID != "" && rule.ProjectID != pol.ProjectID {
+		res.Status = oath.StatusPolicyViolation
+		res.ReasonCode = oath.ReasonAssignmentInvalid
+		return res, nil
+	}
+	if pol != nil && pol.TargetRef != "" && rule.TargetRef != "" && rule.TargetRef != pol.TargetRef {
+		res.Status = oath.StatusPolicyViolation
+		res.ReasonCode = oath.ReasonAssignmentInvalid
+		return res, nil
+	}
 	if requireCrypto && len(rule.AllowedSigners) == 0 {
 		res.Status = oath.StatusPolicyViolation
 		res.ReasonCode = oath.ReasonAssignmentInvalid

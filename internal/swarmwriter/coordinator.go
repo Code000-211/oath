@@ -9,6 +9,7 @@ import (
 	"bytes"
 	"context"
 	"crypto/rand"
+	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -672,6 +673,20 @@ func (c *Coordinator) Finalize(ctx context.Context, req FinalizeRequest) (*Publi
 		return nil, oath.NewGateError(oath.StatusPolicyViolation, oath.ReasonInvalidSignatureOrSchema,
 			fmt.Sprintf("expected predicateType %q, got %q", oath.PredicateTypeAdmission, stmt.PredicateType), false, nil)
 	}
+	// NEW-P2-02: Bind statement subject sha256 to the signed predicate digest.
+	predSum := sha256.Sum256(stmt.Predicate)
+	predHex := hex.EncodeToString(predSum[:])
+	subjectMatched := false
+	for _, subj := range stmt.Subject {
+		if strings.EqualFold(subj.Digest["sha256"], predHex) {
+			subjectMatched = true
+			break
+		}
+	}
+	if !subjectMatched {
+		return nil, oath.NewGateError(oath.StatusPolicyViolation, oath.ReasonInvalidSignatureOrSchema,
+			"admission envelope subject sha256 does not bind receipt predicate digest", false, nil)
+	}
 
 	// Strict AdmissionReceipt validation before touching state or refs.
 	rec, err := receipt.ValidateAdmissionReceipt(stmt.Predicate)
@@ -686,7 +701,7 @@ func (c *Coordinator) Finalize(ctx context.Context, req FinalizeRequest) (*Publi
 		return nil, oath.NewGateError(oath.StatusPolicyViolation, oath.ReasonInvalidSignatureOrSchema,
 			"finalize requires admission receipt with explicit expires_at", false, nil)
 	}
-	if req.Now.After(*rec.ExpiresAt) {
+	if !req.Now.Before(*rec.ExpiresAt) {
 		return nil, oath.NewGateError(oath.StatusStale, oath.ReasonAuthoritativeConflict,
 			"admission receipt has expired", false, nil)
 	}

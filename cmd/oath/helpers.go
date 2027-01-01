@@ -19,6 +19,7 @@ import (
 	"runtime"
 	"sort"
 	"strings"
+	"time"
 
 	"github.com/Code000-211/oath/internal/gitplumb"
 	"github.com/Code000-211/oath/internal/policy"
@@ -251,28 +252,40 @@ func verifyAdmissionReceiptEnvelope(env *oath.DSSEEnvelope, allowedSigners []oat
 	return rec, signer, nil
 }
 
-// formatAllowedSignersLines formats SignerIdentity entries back to OpenSSH allowed_signers
-// lines, preserving explicit "revoked" markers for entries loaded from .oath/revocations.
+// formatAllowedSignersLines formats SignerIdentity entries back to canonical OpenSSH
+// allowed_signers lines (<principal> [<opt1,opt2,...>] <pubkey>\n), preserving
+// role, revoked, namespaces, valid-after, and valid-before options cleanly (NEW-P0-01).
 func formatAllowedSignersLines(signers []oath.SignerIdentity) []byte {
 	var buf bytes.Buffer
 	for _, s := range signers {
-		if strings.TrimSpace(s.Principal) == "" || strings.TrimSpace(s.PublicKey) == "" {
+		principal := strings.TrimSpace(s.Principal)
+		pubKey := strings.TrimSpace(s.PublicKey)
+		if principal == "" || pubKey == "" {
 			continue
 		}
-		var parts []string
-		parts = append(parts, s.Principal)
-		if s.Role != "" {
-			parts = append(parts, "role="+s.Role)
+		var opts []string
+		if role := strings.TrimSpace(s.Role); role != "" {
+			opts = append(opts, "role="+role)
 		}
 		if s.Revoked {
-			parts = append(parts, "revoked")
+			opts = append(opts, "revoked")
 		}
 		if len(s.Namespaces) > 0 {
-			parts = append(parts, fmt.Sprintf(`namespaces="%s"`, strings.Join(s.Namespaces, ",")))
+			opts = append(opts, fmt.Sprintf(`namespaces="%s"`, strings.Join(s.Namespaces, ",")))
 		}
-		buf.WriteString(strings.Join(parts, ","))
+		if s.ValidAfter != nil {
+			opts = append(opts, fmt.Sprintf(`valid-after="%s"`, s.ValidAfter.UTC().Format(time.RFC3339)))
+		}
+		if s.ValidBefore != nil {
+			opts = append(opts, fmt.Sprintf(`valid-before="%s"`, s.ValidBefore.UTC().Format(time.RFC3339)))
+		}
+		buf.WriteString(principal)
+		if len(opts) > 0 {
+			buf.WriteByte(' ')
+			buf.WriteString(strings.Join(opts, ","))
+		}
 		buf.WriteByte(' ')
-		buf.WriteString(s.PublicKey)
+		buf.WriteString(pubKey)
 		buf.WriteByte('\n')
 	}
 	return buf.Bytes()

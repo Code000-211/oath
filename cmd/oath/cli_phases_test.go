@@ -7,6 +7,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"encoding/pem"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
@@ -433,7 +434,6 @@ func TestCLIFormalSubcommands(t *testing.T) {
 				SignaturePEM:      sigPEM,
 				Namespace:         oath.SSHSIGNamespaceApproval,
 				ExpectedPrincipal: "alice@example.com",
-				Now:               time.Now().UTC(),
 			},
 			LeanChecker: lean.LeanCheckerEvidence{
 				Ran:               true,
@@ -1068,7 +1068,6 @@ func TestCLINeonAuditRegressions(t *testing.T) {
 					Namespace:         oath.SSHSIGNamespaceApproval,
 					AllowedSignersRaw: embeddedSigners,
 					ExpectedPrincipal: "attacker@evil.com",
-					Now:               time.Now().UTC(),
 				},
 				LeanChecker: lean.LeanCheckerEvidence{
 					Ran: true, Passed: true, Complete: true,
@@ -1247,6 +1246,92 @@ func TestCLINeonAuditRegressions(t *testing.T) {
 			if code != int(oath.ExitPolicyViolation) {
 				t.Fatalf("formal trailing arg expected exit 5, got %d out=%s", code, out.String())
 			}
+		}
+
+		// NEW-P0-01: formatAllowedSignersLines preserves namespaces, valid-after, and valid-before
+		// in space-separated OpenSSH options token; expired + wrong-namespace keys on protected
+		// base B MUST be rejected, while valid namespaced keys with expected_principal MUST pass!
+		nsRepo := t.TempDir()
+		runGitCmd(t, nsRepo, "init", "-b", "main")
+		expiredWrongNS := []byte(fmt.Sprintf("attacker@evil.com role=maintainer,namespaces=\"oath-verifier-v1\",valid-before=\"20200101\" %s\n", attPubLine))
+		writeFile(t, filepath.Join(nsRepo, ".oath", "allowed_signers"), expiredWrongNS)
+		runGitCmd(t, nsRepo, "add", ".oath/allowed_signers")
+		runGitCmd(t, nsRepo, "commit", "-m", "expired wrong ns signer")
+		bExpired := runGitCmd(t, nsRepo, "rev-parse", "HEAD")
+
+		// Omit expected_principal (exact NEW PROBE A repro).
+		pNoPrincipal := filepath.Join(extDir, "p_noprincipal.json")
+		specNoPrincipal := baseLean(nil, lean.LeanPolicy{
+			MinToolchainVersion: lean.MinLeanVersion, PermittedAxioms: lean.DefaultPermittedAxioms(), RequirePersonalSig: true,
+		})
+		specNoPrincipal.ChallengeAuth.ExpectedPrincipal = ""
+		rawNoPrincipal, _ := json.Marshal(specNoPrincipal)
+		writeFile(t, pNoPrincipal, rawNoPrincipal)
+		{
+			var out, errBuf bytes.Buffer
+			code := run([]string{"formal", "--json", "--lean", pNoPrincipal, "--repo", nsRepo, "--base", bExpired}, nil, &out, &errBuf)
+			if code != int(oath.ExitPolicyViolation) {
+				t.Fatalf("NEW-P0-01: expired + wrong-namespace signer on base B MUST be rejected (exit 5), got %d out=%s", code, out.String())
+			}
+		}
+
+		// Valid namespaced signer with valid-before in future and expected_principal (exact NEW PROBE C).
+		validNS := []byte(fmt.Sprintf("attacker@evil.com role=maintainer,namespaces=\"oath-approval-v1\",valid-after=\"20200101\",valid-before=\"20990101\" %s\n", attPubLine))
+		writeFile(t, filepath.Join(nsRepo, ".oath", "allowed_signers"), validNS)
+		runGitCmd(t, nsRepo, "add", ".oath/allowed_signers")
+		runGitCmd(t, nsRepo, "commit", "-m", "valid namespaced signer")
+		bValidNS := runGitCmd(t, nsRepo, "rev-parse", "HEAD")
+		{
+			var out, errBuf bytes.Buffer
+			code := run([]string{"formal", "--json", "--lean", pClean, "--repo", nsRepo, "--base", bValidNS}, nil, &out, &errBuf)
+			if code != int(oath.ExitSuccess) {
+				t.Fatalf("NEW-P0-01: valid namespaced signer on base B with expected_principal MUST pass (exit 0), got %d out=%s err=%s", code, out.String(), errBuf.String())
+			}
+		}
+
+		// NEW-P0-02: untrusted challenge_auth.now backdating past valid-before MUST be rejected (exit 5)!
+		expiredSignersPath := filepath.Join(extDir, "expired_signers")
+		writeFile(t, expiredSignersPath, []byte(fmt.Sprintf("attacker@evil.com role=maintainer,namespaces=\"oath-approval-v1\",valid-before=\"20200101\" %s\n", attPubLine)))
+		pBackdated := filepath.Join(extDir, "p_backdated.json")
+		specBackdated := baseLean(nil, lean.LeanPolicy{
+			MinToolchainVersion: lean.MinLeanVersion, PermittedAxioms: lean.DefaultPermittedAxioms(), RequirePersonalSig: true,
+		})
+		specBackdated.ChallengeAuth.Now = time.Date(2019, 6, 1, 0, 0, 0, 0, time.UTC)
+		rawBackdated, _ := json.Marshal(specBackdated)
+		writeFile(t, pBackdated, rawBackdated)
+		{
+			var out, errBuf bytes.Buffer
+			code := run([]string{"formal", "--json", "--lean", pBackdated, "--allowed-signers", expiredSignersPath}, nil, &out, &errBuf)
+			if code != int(oath.ExitPolicyViolation) {
+				t.Fatalf("NEW-P0-02: backdated challenge_auth.now MUST be rejected (exit 5), got %d out=%s", code, out.String())
+			}
+		}
+	})
+
+	t.Run("P0-R2-01_CheckClassifyOnlyZeroHostExecution", func(t *testing.T) {
+		repoDir := t.TempDir()
+		markerPath := filepath.Join(t.TempDir(), "HOST_RCE_MARKER")
+		runGitCmd(t, repoDir, "init", "-b", "main")
+		writeFile(t, filepath.Join(repoDir, "go.mod"), []byte("module example.com/rcecheck\n\ngo 1.22\n"))
+		writeFile(t, filepath.Join(repoDir, "demo.go"), []byte("package demo\nfunc Add(a, b int) int { return a + b }\n"))
+		runGitCmd(t, repoDir, "add", ".")
+		runGitCmd(t, repoDir, "commit", "-m", "base")
+		baseOID := runGitCmd(t, repoDir, "rev-parse", "HEAD")
+
+		// Candidate adds a Go test with func init() that writes a host marker if executed.
+		malTest := fmt.Sprintf("package demo\nimport (\n\t\"os\"\n\t\"testing\"\n)\nfunc init() { _ = os.WriteFile(%q, []byte(\"ESCAPED\"), 0o600) }\nfunc TestX(t *testing.T) {}\n", markerPath)
+		writeFile(t, filepath.Join(repoDir, "demo_test.go"), []byte(malTest))
+		runGitCmd(t, repoDir, "add", "demo_test.go")
+		runGitCmd(t, repoDir, "commit", "-m", "candidate with init side effect")
+		candOID := runGitCmd(t, repoDir, "rev-parse", "HEAD")
+
+		var out, errBuf bytes.Buffer
+		code := run([]string{"check", "--classify-only", "--repo", repoDir, "--base", baseOID, "--candidate", candOID, "--no-cache", "--json"}, nil, &out, &errBuf)
+		if code != int(oath.ExitSuccess) {
+			t.Fatalf("check --classify-only failed: exit=%d out=%s err=%s", code, out.String(), errBuf.String())
+		}
+		if _, err := os.Stat(markerPath); !os.IsNotExist(err) {
+			t.Fatalf("P0-R2-01 REGRESSION: check --classify-only executed candidate func init() and wrote %s!", markerPath)
 		}
 	})
 }

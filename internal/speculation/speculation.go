@@ -7,6 +7,8 @@ package speculation
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"strings"
@@ -555,6 +557,22 @@ func (e *Engine) PublishOrdered(
 			return pub, oath.NewGateError(oath.StatusPolicyViolation, oath.ReasonInvalidSignatureOrSchema,
 				fmt.Sprintf("transition %q expected predicateType %q, got %q", tr.ID, oath.PredicateTypeAdmission, stmt.PredicateType), false, nil)
 		}
+		// NEW-P2-02: Bind statement subject sha256 to signed predicate digest.
+		predSum := sha256.Sum256(stmt.Predicate)
+		predHex := hex.EncodeToString(predSum[:])
+		subjectMatched := false
+		for _, subj := range stmt.Subject {
+			if strings.EqualFold(subj.Digest["sha256"], predHex) {
+				subjectMatched = true
+				break
+			}
+		}
+		if !subjectMatched {
+			pub.FailedID = tr.ID
+			pub.ReasonCode = oath.ReasonInvalidSignatureOrSchema
+			return pub, oath.NewGateError(oath.StatusPolicyViolation, oath.ReasonInvalidSignatureOrSchema,
+				fmt.Sprintf("transition %q admission envelope subject sha256 does not bind predicate digest", tr.ID), false, nil)
+		}
 		rec, err := receipt.ValidateAdmissionReceipt(stmt.Predicate)
 		if err != nil {
 			pub.FailedID = tr.ID
@@ -567,7 +585,7 @@ func (e *Engine) PublishOrdered(
 			return pub, oath.NewGateError(oath.StatusPolicyViolation, oath.ReasonInvalidSignatureOrSchema,
 				fmt.Sprintf("transition %q admission receipt missing expires_at", tr.ID), false, nil)
 		}
-		if now.After(*rec.ExpiresAt) {
+		if !now.Before(*rec.ExpiresAt) {
 			pub.FailedID = tr.ID
 			pub.ReasonCode = oath.ReasonAuthoritativeConflict
 			return pub, oath.NewGateError(oath.StatusStale, oath.ReasonAuthoritativeConflict,

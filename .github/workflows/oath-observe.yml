@@ -36,10 +36,19 @@ jobs:
           fetch-depth: 0
           persist-credentials: false
 
-      - name: Fetch candidate commit object (never checked out into trusted tree)
+      - name: Fetch candidate commit object (full history for ancestry, never checked out)
         env:
+          EVENT_NAME: ${{ github.event_name }}
+          PR_NUM: ${{ github.event.pull_request.number }}
           CAND_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
-        run: git fetch --no-tags --depth=2 origin "$CAND_SHA"
+        run: |
+          set -euo pipefail
+          if [ "$EVENT_NAME" = "pull_request" ]; then
+            git fetch --no-tags origin "refs/pull/${PR_NUM}/head"
+            test "$(git rev-parse FETCH_HEAD)" = "$CAND_SHA"
+          else
+            git fetch --no-tags origin "$CAND_SHA"
+          fi
 
       - name: Setup pinned Go toolchain (no default cache)
         uses: actions/setup-go@f111f3307d8850f501ac008e886eec1fd1932a34 # v5.3.0
@@ -62,7 +71,7 @@ jobs:
             exit 0
           fi
           ./bin/oath probe --repo . --ref "refs/heads/${BASE_REF}" --json
-          ./bin/oath check --repo . --base "$BASE_SHA" --candidate "$CAND_SHA" --no-cache --json
+          ./bin/oath check --classify-only --repo . --base "$BASE_SHA" --candidate "$CAND_SHA" --no-cache --json
 
   # Isolated B1 observation run (ZERO id-token: write, ZERO signing/publish creds).
   observe:
@@ -82,10 +91,19 @@ jobs:
           fetch-depth: 0
           persist-credentials: false
 
-      - name: Fetch candidate commit object (never checked out into trusted tree)
+      - name: Fetch candidate commit object (full history for ancestry, never checked out)
         env:
+          EVENT_NAME: ${{ github.event_name }}
+          PR_NUM: ${{ github.event.pull_request.number }}
           CAND_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
-        run: git fetch --no-tags --depth=2 origin "$CAND_SHA"
+        run: |
+          set -euo pipefail
+          if [ "$EVENT_NAME" = "pull_request" ]; then
+            git fetch --no-tags origin "refs/pull/${PR_NUM}/head"
+            test "$(git rev-parse FETCH_HEAD)" = "$CAND_SHA"
+          else
+            git fetch --no-tags origin "$CAND_SHA"
+          fi
 
       - name: Setup pinned Go toolchain (cache disabled per R62)
         uses: actions/setup-go@f111f3307d8850f501ac008e886eec1fd1932a34 # v5.3.0
@@ -96,14 +114,7 @@ jobs:
       - name: Build static oath binary from protected base
         run: CGO_ENABLED=0 GOTOOLCHAIN=local go build -trimpath -o bin/oath ./cmd/oath
 
-      - name: Verify bubblewrap Tier-2 availability
-        run: |
-          if [ ! -x /usr/bin/bwrap ] && [ ! -x /bin/bwrap ]; then
-            echo "error: pinned bwrap (/usr/bin/bwrap or /bin/bwrap) required for sandboxed B1 observation" >&2
-            exit 2
-          fi
-
-      - name: Run sandboxed B1 observation report (no signing/write creds)
+      - name: Run B1 policy/diff observation gate (no candidate code execution, no signing/write creds)
         env:
           BASE_SHA: ${{ github.event.pull_request.base.sha || github.event.before }}
           CAND_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
@@ -115,6 +126,7 @@ jobs:
             exit 0
           fi
           mkdir -p .oath-run
+          set +e
           ./bin/oath gate \
             --mode B1 \
             --repo . \
@@ -123,7 +135,14 @@ jobs:
             --candidate "$CAND_SHA" \
             --no-cache \
             --out-eval .oath-run/observe-eval.json \
-            --json || true
+            --json
+          rc=$?
+          set -e
+          # Exit codes 0..5 are normative oath B1 observation outcomes; fail on unexpected crashes.
+          if [ "$rc" -gt 5 ]; then
+            echo "error: unexpected oath gate crash exit code $rc" >&2
+            exit "$rc"
+          fi
 
       - name: Upload B1 observation report
         if: always()

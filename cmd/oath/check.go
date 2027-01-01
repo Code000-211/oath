@@ -65,6 +65,7 @@ func cmdCheck(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 	baseRev := fs.String("base", "", "base commit/rev (defaults to candidate or HEAD)")
 	candRev := fs.String("candidate", "", "candidate commit/rev (defaults to HEAD)")
 	specSrc := fs.String("spec", "", "spec proposal input ('-' for stdin)")
+	classifyOnly := fs.Bool("classify-only", false, "run non-cancellable manifest + diff classification only without materializing or executing candidate code")
 
 	if err := fs.Parse(args); err != nil {
 		return int(oath.ExitIncomplete)
@@ -160,6 +161,33 @@ func cmdCheck(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 		})
 	}
 
+	if diffRes.Class == oath.ChangeClassInconclusive {
+		status = oath.StatusInconclusive
+		reason = oath.ReasonZoneAmbiguous
+		if len(diffRes.ReviewReasons) > 0 && diffRes.ReviewReasons[0].ReasonCode != "" {
+			reason = oath.SafeReasonCode(diffRes.ReviewReasons[0].ReasonCode)
+		}
+		for _, d := range diffRes.ReviewReasons {
+			findings = append(findings, oath.DiagnosticFinding{
+				ReasonCode: oath.SafeReasonCode(d.ReasonCode),
+				Path:       d.Scope,
+			})
+		}
+		if len(findings) == 0 {
+			findings = append(findings, oath.DiagnosticFinding{ReasonCode: reason})
+		}
+		return emitCheckSummary(*jsonOut, *quiet, stdout, stderr, oath.CLISummary{
+			Scope:      "check",
+			Mode:       oath.ModeLocal,
+			Status:     status,
+			Reason:     reason,
+			Retryable:  false,
+			BaseCommit: baseOID,
+			Candidate:  candOID,
+			Findings:   findings,
+		})
+	}
+
 	if diffRes.Class == oath.ChangeClassReviewRequired {
 		status = oath.StatusReviewRequired
 		reason = oath.ReasonControlChangeUnapproved
@@ -172,6 +200,21 @@ func cmdCheck(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 				Path:       d.Scope,
 			})
 		}
+	}
+
+	// P0-R2-01: In --classify-only mode (used by CI preflight), stop immediately after
+	// manifest + diff classification so ZERO candidate code is ever materialized or executed.
+	if *classifyOnly {
+		return emitCheckSummary(*jsonOut, *quiet, stdout, stderr, oath.CLISummary{
+			Scope:      "check",
+			Mode:       oath.ModeLocal,
+			Status:     status,
+			Reason:     reason,
+			Retryable:  false,
+			BaseCommit: baseOID,
+			Candidate:  candOID,
+			Findings:   findings,
+		})
 	}
 
 	// Determine Go packages to execute (voluntary local advisory Tier 1).

@@ -242,12 +242,12 @@ func GenerateRoundtripQueries(in RoundtripInput) (*RoundtripQueries, error) {
 	eqBuf.WriteString("\n")
 	eqBuf.WriteString(domStr)
 	eqBuf.WriteString("\n")
-	eqBuf.WriteString("(define-fun _oath_orig () Bool ")
+	eqBuf.WriteString("(define-fun _oath_orig () Bool\n  ")
 	eqBuf.WriteString(origStr)
-	eqBuf.WriteString(")\n")
-	eqBuf.WriteString("(define-fun _oath_recon () Bool ")
+	eqBuf.WriteString("\n)\n")
+	eqBuf.WriteString("(define-fun _oath_recon () Bool\n  ")
 	eqBuf.WriteString(reconStr)
-	eqBuf.WriteString(")\n")
+	eqBuf.WriteString("\n)\n")
 	eqBuf.WriteString("(assert (not (= _oath_orig _oath_recon)))\n")
 	eqBuf.WriteString("(check-sat)\n")
 	eqQuery := eqBuf.String()
@@ -264,9 +264,9 @@ func GenerateRoundtripQueries(in RoundtripInput) (*RoundtripQueries, error) {
 	satBuf.WriteString("\n")
 	satBuf.WriteString(domStr)
 	satBuf.WriteString("\n")
-	satBuf.WriteString("(assert ")
+	satBuf.WriteString("(assert\n  ")
 	satBuf.WriteString(premiseStr)
-	satBuf.WriteString(")\n")
+	satBuf.WriteString("\n)\n")
 	satBuf.WriteString("(check-sat)\n")
 	satQuery := satBuf.String()
 
@@ -384,15 +384,22 @@ func validateDomain(raw string) (string, error) {
 	if len(exprs) == 0 {
 		return "", oath.NewGateError(oath.StatusPolicyViolation, oath.ReasonInvalidSignatureOrSchema, "domain must contain at least one declaration, assertion, or logic identifier", false, nil)
 	}
-	// Permit a single bare SMT-LIB logic identifier symbol (e.g., "QF_LIA").
+	// Permit a single bare SMT-LIB logic identifier symbol (e.g., "QF_LIA") and
+	// normalize it to valid SMT-LIB 2.7 `(set-logic <ident>)` syntax (P1-R2-02).
 	if len(exprs) == 1 && !exprs[0].isList && !exprs[0].isStr && isBareLogicIdent(exprs[0].atom) {
-		return s, nil
+		return "(set-logic " + exprs[0].atom + ")", nil
 	}
 	for _, expr := range exprs {
 		if !expr.isList || len(expr.list) < 2 || expr.list[0].isList || expr.list[0].isStr {
-			return "", oath.NewGateError(oath.StatusPolicyViolation, oath.ReasonPolicyViolation, "domain entries must be safe SMT-LIB declaration or assert commands", false, nil)
+			return "", oath.NewGateError(oath.StatusPolicyViolation, oath.ReasonPolicyViolation, "domain entries must be safe SMT-LIB declaration, set-logic, or assert commands", false, nil)
 		}
 		head := canonicalSMTSymbol(expr.list[0].atom)
+		if head == "set-logic" {
+			if len(expr.list) != 2 || expr.list[1].isList || expr.list[1].isStr || !isBareLogicIdent(expr.list[1].atom) {
+				return "", oath.NewGateError(oath.StatusPolicyViolation, oath.ReasonInvalidSignatureOrSchema, "domain (set-logic ...) must take a single valid SMT-LIB logic identifier", false, nil)
+			}
+			continue
+		}
 		if !allowedDomainHeads[head] {
 			return "", oath.NewGateError(oath.StatusPolicyViolation, oath.ReasonPolicyViolation, fmt.Sprintf("domain contains disallowed command %q", head), false, nil)
 		}

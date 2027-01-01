@@ -447,4 +447,53 @@ func TestFormalDesignAuditRegressions_P0_27_P1_14(t *testing.T) {
 	if d1 == "" || d1 != d2 {
 		t.Fatalf("R17: unrelated fact f1 change must NOT change leaf-2 DomainDigest (%s vs %s)", d1, d2)
 	}
+
+	// 9. P1-R2-03: Removing a MutualDependencyGroup (making ob.TransitiveDeps empty while
+	// stale design outcome still carries mutual_group:M1) MUST reject the stale design outcome!
+	gMutualOld := &spec.ContractGraph{
+		SchemaVersion: spec.SchemaVersionSpecChange,
+		ProjectID:     "p",
+		GraphID:       "g",
+		Revision:      "r1",
+		Nodes: []spec.Node{
+			{ID: "leaf-m1", Type: spec.NodeFormalLeaf, Statement: "m1"},
+			{ID: "leaf-m2", Type: spec.NodeFormalLeaf, Statement: "m2"},
+		},
+		MutualGroups: []spec.MutualDependencyGroup{
+			{ID: "M1", NodeIDs: []string{"leaf-m1", "leaf-m2"}, CompositionRule: "induct", Justification: "mutual"},
+		},
+	}
+	gMutualNew := &spec.ContractGraph{
+		SchemaVersion: spec.SchemaVersionSpecChange,
+		ProjectID:     "p",
+		GraphID:       "g",
+		Revision:      "r2",
+		Nodes: []spec.Node{
+			{ID: "leaf-m1", Type: spec.NodeFormalLeaf, Statement: "m1"},
+			{ID: "leaf-m2", Type: spec.NodeFormalLeaf, Statement: "m2"},
+		},
+	}
+	obsOldM, err := DeriveObligations(gMutualOld)
+	if err != nil {
+		t.Fatal(err)
+	}
+	obsNewM, err := DeriveObligations(gMutualNew)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var staleDesignM []*oath.VerifierOutcome
+	for _, ob := range obsOldM {
+		if ob.SubjectKind == oath.SubjectKindDesign {
+			staleDesignM = append(staleDesignM, makeDesignOutcome(ob))
+		}
+	}
+	implNewM := []*oath.VerifierOutcome{
+		makeImplOutcome(CheckFormalFixtures, "cand-1", "linux/amd64", []oath.ObservedCase{
+			{ID: "leaf-m1/fx", Status: oath.CasePass, Independent: true, TerminalCount: 1},
+			{ID: "leaf-m2/fx", Status: oath.CasePass, Independent: true, TerminalCount: 1},
+		}),
+	}
+	if ev, err := EvaluateProfileEvidence(obsNewM, staleDesignM, implNewM, "cand-1"); err != nil || ev.Passed {
+		t.Fatalf("P1-R2-03: removing MutualDependencyGroup must reject stale design outcome with non-empty TransitiveDeps: ev=%+v err=%v", ev, err)
+	}
 }

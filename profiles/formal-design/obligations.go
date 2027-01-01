@@ -651,8 +651,8 @@ func validateDesignOutcome(ob DerivedObligation, out *oath.VerifierOutcome, poli
 	if ob.DomainDigest != "" && out.Design.DomainDigest != ob.DomainDigest {
 		return fmt.Errorf("design outcome domain_digest stale or mismatched")
 	}
-	// Ensure transitive dependency list has not shifted.
-	if len(ob.TransitiveDeps) > 0 {
+	// Ensure transitive dependency list has not shifted in either direction (P1-R2-03).
+	if len(ob.TransitiveDeps) > 0 || len(out.Design.TransitiveDeps) > 0 {
 		obsDeps := append([]string(nil), out.Design.TransitiveDeps...)
 		sort.Strings(obsDeps)
 		expDeps := append([]string(nil), ob.TransitiveDeps...)
