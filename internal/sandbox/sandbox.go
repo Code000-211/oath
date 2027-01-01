@@ -456,6 +456,71 @@ cat /proc/net/dev`
 	return props, bwrapPath, nil
 }
 
+// ComputeExpectedInvocationDigests deterministically computes the exact
+// InvocationDigest, CheckerDigest, and VerifierBinaryDigest that Tier2Launcher.AttestRun
+// embeds into a signed VerifierOutcome for cfg without launching bwrap.
+// Used by verified outcome reuse (R62) to cryptographically bind requested packages,
+// flags, resource limits, pinned Go/bwrap binaries, and the live oath executable
+// directly against the signed DSSE payload (P3-P0-1).
+func ComputeExpectedInvocationDigests(cfg RunConfig, limits ResourceLimits) (invocationDigest, checkerDigest, verifierBinDigest string, err error) {
+	bwrapPath, err := findPinnedBwrap()
+	if err != nil {
+		return "", "", "", err
+	}
+	goBin, _, err := resolvePinnedGo()
+	if err != nil {
+		return "", "", "", err
+	}
+	goArgs, err := buildProtectedGoTestArgs(cfg.GoTestArgs, cfg.Packages)
+	if err != nil {
+		return "", "", "", err
+	}
+	roMounts, err := canonicalizeAndHashReadOnlyMounts(cfg.ReadOnlyMounts)
+	if err != nil {
+		return "", "", "", err
+	}
+	commandDigest, err := sha256File(goBin)
+	if err != nil {
+		return "", "", "", fmt.Errorf("sandbox: hash go binary: %w", err)
+	}
+	bwrapDigest, err := sha256File(bwrapPath)
+	if err != nil {
+		return "", "", "", fmt.Errorf("sandbox: hash bwrap binary: %w", err)
+	}
+	checkerDigest = sha256Hex([]byte("gotest-adapter-v1|" + bwrapDigest + "|" + commandDigest))
+	verifierBinDigest = commandDigest
+	if exe, exeErr := os.Executable(); exeErr == nil {
+		if d, hashErr := sha256File(exe); hashErr == nil {
+			verifierBinDigest = d
+		}
+	}
+	invDigest, err := receipt.SHA256Canonical(struct {
+		BwrapPath      string             `json:"bwrap_path"`
+		GoBin          string             `json:"go_bin"`
+		Args           []string           `json:"args"`
+		Limits         ResourceLimits     `json:"limits"`
+		Platform       string             `json:"platform"`
+		Profile        string             `json:"profile"`
+		Purpose        string             `json:"purpose"`
+		Group          string             `json:"group"`
+		ReadOnlyMounts []mountDigestEntry `json:"read_only_mounts,omitempty"`
+	}{
+		BwrapPath:      bwrapPath,
+		GoBin:          goBin,
+		Args:           goArgs,
+		Limits:         limits.normalized(),
+		Platform:       cfg.Platform,
+		Profile:        cfg.Profile,
+		Purpose:        cfg.Purpose,
+		Group:          cfg.Group,
+		ReadOnlyMounts: mountDigestSlice(roMounts),
+	})
+	if err != nil {
+		return "", "", "", err
+	}
+	return invDigest, checkerDigest, verifierBinDigest, nil
+}
+
 // RunSandboxed executes `go test -json -count=1` inside an ephemeral bwrap sandbox
 // over a fresh materialized Git checkout and parses stdout via the external adapter.
 func (l *Tier2Launcher) RunSandboxed(ctx context.Context, cfg RunConfig) (*oath.RunResult, oath.IsolationProperties, error) {

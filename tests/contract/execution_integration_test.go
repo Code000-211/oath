@@ -116,7 +116,11 @@ func TestR20_LocalAdvisoryPassCannotAdvanceWhenCIFails(t *testing.T) {
 func TestR21_RealGoTestSubtestSkipEarlyExitDuplicateZeroCaseAndPlatformRule(t *testing.T) {
 	adapter := gotest.NewAdapter()
 	sup := runner.NewSupervisor(adapter)
-	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+	// Share a test-private tier1 Go compiler cache across the 4 real `go test` runs
+	// (Supervisor ALWAYS passes `-count=1`, so tests still run completely fresh while
+	// avoiding 4x redundant Go stdlib recompilations under parallel `make test -race`).
+	r21BuildCache := filepath.Join(t.TempDir(), "tier1", "contract-r21", "gocache")
+	ctx, cancel := context.WithTimeout(context.Background(), 180*time.Second)
 	defer cancel()
 
 	// 1. Real Go module: skipped child under passing parent -> DomainVerdictFail.
@@ -136,10 +140,11 @@ func TestParent(t *testing.T) {
 		Platform:       testPlatform,
 		Profile:        testProfile,
 		Purpose:        "contract",
+		TrustDomain:    "contract-r21",
+		BuildCacheDir:  r21BuildCache,
 		IsolationTier:  oath.Tier1,
 		IsolationProps: oath.IsolationProperties{ExternalSupervisor: true},
-		NoCache:        true,
-		Timeout:        30 * time.Second,
+		Timeout:        60 * time.Second,
 		ExpectedScope:  []string{"example.com/skipmod/TestParent/ok", "example.com/skipmod/TestParent/skipped"},
 	}, []string{"./..."})
 	if err != nil {
@@ -155,10 +160,11 @@ func TestParent(t *testing.T) {
 		Platform:       testPlatform,
 		Profile:        testProfile,
 		Purpose:        "contract",
+		TrustDomain:    "contract-r21",
+		BuildCacheDir:  r21BuildCache,
 		IsolationTier:  oath.Tier1,
 		IsolationProps: oath.IsolationProperties{ExternalSupervisor: true},
-		NoCache:        true,
-		Timeout:        30 * time.Second,
+		Timeout:        60 * time.Second,
 		ExpectedScope:  []string{"example.com/skipmod/TestParent/ok", "example.com/skipmod/TestParent/skipped"},
 		PreDeclaredPlatforms: map[string]oath.PlatformRule{
 			"example.com/skipmod/TestParent/skipped": {ExcludedPlatforms: []string{testPlatform}},
@@ -187,10 +193,11 @@ func TestReal(t *testing.T) {}
 		Platform:       testPlatform,
 		Profile:        testProfile,
 		Purpose:        "contract",
+		TrustDomain:    "contract-r21",
+		BuildCacheDir:  r21BuildCache,
 		IsolationTier:  oath.Tier1,
 		IsolationProps: oath.IsolationProperties{ExternalSupervisor: true},
-		NoCache:        true,
-		Timeout:        30 * time.Second,
+		Timeout:        60 * time.Second,
 	}, []string{"./..."})
 	if err != nil || earlyRes.DomainVerdict != oath.VerdictFail {
 		t.Fatalf("P1-03 regression: TestMain printing PASS + os.Exit(0) must fail, got verdict=%s err=%v", earlyRes.DomainVerdict, err)
@@ -250,10 +257,11 @@ func TestReal(t *testing.T) {}
 		Platform:       testPlatform,
 		Profile:        testProfile,
 		Purpose:        "contract",
+		TrustDomain:    "contract-r21",
+		BuildCacheDir:  r21BuildCache,
 		IsolationTier:  oath.Tier1,
 		IsolationProps: oath.IsolationProperties{ExternalSupervisor: true},
-		NoCache:        true,
-		Timeout:        30 * time.Second,
+		Timeout:        60 * time.Second,
 	}, []string{"./..."})
 	if err != nil || zeroRes.DomainVerdict != oath.VerdictFail {
 		t.Fatalf("zero-case suite must fail, got verdict=%s err=%v", zeroRes.DomainVerdict, err)

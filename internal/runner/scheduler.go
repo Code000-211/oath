@@ -791,12 +791,15 @@ func (s *GroupScheduler) Plan(key GroupKey, runID, owner string) (string, bool, 
 			}
 		}
 
-		if s.globalWorkerBudget > 0 && s.totalWorkersUsed >= s.globalWorkerBudget {
+		// GlobalWorkerBudget bounds concurrently active (in-flight) workers, NOT
+		// lifetime historical completions (so completed jobs never permanently
+		// exhaust the persistent scheduler across subsequent commits).
+		if active := s.activeWorkersLocked(); s.globalWorkerBudget > 0 && active >= s.globalWorkerBudget {
 			retErr = oath.NewGateError(
 				oath.StatusInconclusive,
 				oath.ReasonInfraFault,
-				fmt.Sprintf("global worker budget exhausted (%d/%d)", s.totalWorkersUsed, s.globalWorkerBudget),
-				false,
+				fmt.Sprintf("global worker budget exhausted (%d/%d active)", active, s.globalWorkerBudget),
+				true,
 				nil,
 			)
 			return nil
@@ -1154,8 +1157,8 @@ func (s *GroupScheduler) RetryInfraFault(key GroupKey, failedRunID, newRunID, ow
 			retErr = oath.NewGateError(oath.StatusInconclusive, oath.ReasonInfraFault, fmt.Sprintf("infra retry budget exhausted (%d/%d)", rec.InfraRetriesUsed, s.maxInfraRetries), false, nil)
 			return nil
 		}
-		if s.globalWorkerBudget > 0 && s.totalWorkersUsed >= s.globalWorkerBudget {
-			retErr = oath.NewGateError(oath.StatusInconclusive, oath.ReasonInfraFault, fmt.Sprintf("global worker budget exhausted (%d/%d)", s.totalWorkersUsed, s.globalWorkerBudget), false, nil)
+		if active := s.activeWorkersLocked(); s.globalWorkerBudget > 0 && active >= s.globalWorkerBudget {
+			retErr = oath.NewGateError(oath.StatusInconclusive, oath.ReasonInfraFault, fmt.Sprintf("global worker budget exhausted (%d/%d active)", active, s.globalWorkerBudget), true, nil)
 			return nil
 		}
 
@@ -1279,7 +1282,29 @@ func (s *GroupScheduler) AllRecords() []*GroupRecord {
 	return out
 }
 
-// WorkersUsed returns the total worker invocations consumed against GlobalWorkerBudget.
+func (s *GroupScheduler) activeWorkersLocked() int {
+	active := 0
+	for _, rec := range s.groups {
+		if rec == nil || rec.Frozen || rec.ActiveRunID == "" {
+			continue
+		}
+		if att := findAttempt(rec, rec.ActiveRunID); att != nil && !isTerminalAttemptState(att.State) {
+			active++
+		}
+	}
+	return active
+}
+
+// ActiveWorkers returns the number of currently in-flight (non-terminal) worker
+// attempts consuming GlobalWorkerBudget slots.
+func (s *GroupScheduler) ActiveWorkers() int {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	_ = s.withFileLock(false, s.loadLocked)
+	return s.activeWorkersLocked()
+}
+
+// WorkersUsed returns the cumulative historical worker invocations recorded by this scheduler.
 func (s *GroupScheduler) WorkersUsed() int {
 	s.mu.Lock()
 	defer s.mu.Unlock()

@@ -20,6 +20,9 @@ import (
 
 	"github.com/Code000-211/oath/internal/formal/lean"
 	"github.com/Code000-211/oath/internal/formal/smt"
+	"github.com/Code000-211/oath/internal/gitplumb"
+	"github.com/Code000-211/oath/internal/policy"
+	"github.com/Code000-211/oath/internal/publish"
 	"github.com/Code000-211/oath/internal/receipt"
 	"github.com/Code000-211/oath/internal/review"
 	"github.com/Code000-211/oath/internal/spec"
@@ -2302,8 +2305,12 @@ func TestDurableFailureHistoryAndAuditSeparation_R43_R44_R52(t *testing.T) {
 		if err != nil {
 			t.Fatalf("read bindStorePath: %v", err)
 		}
-		if strings.Contains(string(rawStore), "secret-escape-marker-777") {
-			t.Fatalf("R52 REGRESSION: binding-store.json leaked prohibited symlink path!")
+		rawJournal, err := os.ReadFile(publish.EvaluationJournalPath(bindStorePath))
+		if err != nil {
+			t.Fatalf("read eval journal: %v", err)
+		}
+		if strings.Contains(string(rawStore)+string(rawJournal), "secret-escape-marker-777") {
+			t.Fatalf("R52 REGRESSION: binding-store/journal leaked prohibited symlink path!")
 		}
 		var pvEv oath.GateEvaluation
 		mustDecodeSingleJSON(t, rawPVEval, &pvEv)
@@ -2321,7 +2328,8 @@ func TestDurableFailureHistoryAndAuditSeparation_R43_R44_R52(t *testing.T) {
 	}
 
 	// 4. R43 Reuse of exact candidate C_reuse:
-	//    (a) Attest C_reuse cleanly TWICE with the same --scheduler-state (P2-P1-1 idempotent passing re-run!).
+	//    (a) Attest C_reuse cleanly TWICE with the same --scheduler-state:
+	//        Run 1 executes fresh in bwrap (reused=false); Run 2 reuses verified signed DSSE outcome (reused=true)!
 	reuseOutcomesDir := filepath.Join(extDir, "reuse-outcomes")
 	if err := os.MkdirAll(reuseOutcomesDir, 0o700); err != nil {
 		t.Fatal(err)
@@ -2339,6 +2347,12 @@ func TestDurableFailureHistoryAndAuditSeparation_R43_R44_R52(t *testing.T) {
 		}, nil, &out, &errBuf)
 		if code != int(oath.ExitSuccess) {
 			t.Fatalf("attest C_reuse run #%d expected exit 0 (P2-P1-1), got %d out=%s err=%s", runNum, code, out.String(), errBuf.String())
+		}
+		var sum attestSummary
+		mustDecodeSingleJSON(t, out.Bytes(), &sum)
+		wantReused := runNum == 2
+		if sum.Reused != wantReused {
+			t.Fatalf("attest C_reuse run #%d Reused=%v, want %v (out=%s)", runNum, sum.Reused, wantReused, out.String())
 		}
 	}
 
@@ -2429,11 +2443,16 @@ func TestDurableFailureHistoryAndAuditSeparation_R43_R44_R52(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	journalRaw, err := os.ReadFile(publish.EvaluationJournalPath(bindStorePath))
+	if err != nil {
+		t.Fatal(err)
+	}
 	scRaw, err := os.ReadFile(schedPath)
 	if err != nil {
 		t.Fatal(err)
 	}
 	writeFile(t, roBind, bsRaw)
+	writeFile(t, publish.EvaluationJournalPath(roBind), journalRaw)
 	writeFile(t, roSched, scRaw)
 	if err := os.Chmod(roDir, 0o500); err != nil {
 		t.Fatal(err)
@@ -2609,6 +2628,559 @@ func TestDurableFailureHistoryAndAuditSeparation_R43_R44_R52(t *testing.T) {
 		mustDecodeSingleJSON(t, out.Bytes(), &sum)
 		if sum.Status != oath.StatusPolicyViolation || sum.Reason != oath.ReasonEscapingSymlinkOrCollision {
 			t.Fatalf("P2-P1-4 gate mode=%s unexpected JSON summary: %+v", m, sum)
+		}
+	}
+}
+
+func TestExternalReviewRemediations_Budget_R44CommitDecoupling_VerifiedReuse_ApprovalResume(t *testing.T) {
+	if _, err := os.Stat("/usr/bin/bwrap"); err != nil {
+		if _, err2 := os.Stat("/bin/bwrap"); err2 != nil {
+			t.Skip("bwrap unavailable for Tier-2 end-to-end external review remediation test")
+		}
+	}
+
+	repoDir := t.TempDir()
+	extDir := t.TempDir()
+	schedPath := filepath.Join(extDir, "scheduler.json")
+	bindStorePath := filepath.Join(extDir, "binding-store.json")
+	resultCacheDir := filepath.Join(extDir, "result-cache")
+
+	runGitCmd(t, repoDir, "init", "-b", "main")
+
+	_, verPriv, verPubLine, err := receipt.GenerateEd25519Keypair()
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, verKeyID, _ := receipt.ParseOpenSSHPublicKey(verPubLine)
+	verKeyPath := filepath.Join(extDir, "verifier.pem")
+	writeEd25519KeyPEM(t, verKeyPath, verPriv)
+
+	_, pubPriv, pubPubLine, err := receipt.GenerateEd25519Keypair()
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, pubKeyID, _ := receipt.ParseOpenSSHPublicKey(pubPubLine)
+	pubKeyPath := filepath.Join(extDir, "publisher.pem")
+	writeEd25519KeyPEM(t, pubKeyPath, pubPriv)
+
+	pol := oath.Policy{
+		SchemaVersion:      oath.SchemaVersionPolicy,
+		ProjectID:          "github.com/acme/remediation-check",
+		TargetRef:          "refs/heads/main",
+		Mode:               oath.ModeEnforced,
+		TrustEpoch:         1,
+		Salt:               "rem-v2-salt",
+		DefaultProfile:     "go-core",
+		RequiredProfiles:   []string{"go-core"},
+		RequiredVerifiers:  []string{"gotest-tier2"},
+		GlobalWorkerBudget: 4, // Deliberately 4 to prove 5+ sequential runs succeed!
+		HardFloors: oath.AssuranceDimensions{
+			MinIsolationTier:     oath.Tier2,
+			RequireVerifiedTier2: true,
+			OracleIndependence:   "protected_blackbox",
+			EvidenceKind:         "go_test_json",
+			CoverageMode:         "enumerated",
+			MinBound:             1,
+		},
+		DefaultNewCaseFloor: oath.AssuranceDimensions{
+			MinIsolationTier:     oath.Tier2,
+			RequireVerifiedTier2: true,
+			OracleIndependence:   "protected_blackbox",
+			EvidenceKind:         "go_test_json",
+			CoverageMode:         "enumerated",
+			MinBound:             1,
+		},
+		RequiredReviewQuorum: 1,
+	}
+	polBytes, _ := json.MarshalIndent(pol, "", "  ")
+	invB := oath.Inventory{
+		SchemaVersion: "oath.inventory/v1",
+		Profile:       "go-core",
+		Platform:      defaultPlatform(),
+		Cases: []oath.InventoryCase{{
+			ID:         "example.com/rem2/TestUnit",
+			Suite:      "example.com/rem2",
+			Leaf:       "TestUnit",
+			Purpose:    "contract",
+			Profile:    "go-core",
+			Commitment: pol.HardFloors,
+		}},
+	}
+	invBytes, _ := json.MarshalIndent(invB, "", "  ")
+	signersRaw := []byte(fmt.Sprintf("verifier@acme.dev,role=verifier %s\npublisher@acme.dev,role=publisher %s\n", verPubLine, pubPubLine))
+	oraclesBytes, _ := json.MarshalIndent([]oath.OracleControl{{
+		OracleID:             "orc-rem2",
+		GoodWitnessPassed:    true,
+		BadVariantPassed:     false,
+		BadVariantFailReason: "assertion_failed",
+		ExpectedFailReason:   "assertion_failed",
+		PremisesSatisfiable:  true,
+	}}, "", "  ")
+
+	writeFile(t, filepath.Join(repoDir, ".oath", "policy.json"), polBytes)
+	writeFile(t, filepath.Join(repoDir, ".oath", "inventory.json"), invBytes)
+	writeFile(t, filepath.Join(repoDir, ".oath", "oracles.json"), oraclesBytes)
+	writeFile(t, filepath.Join(repoDir, ".oath", "allowed_signers"), signersRaw)
+	writeFile(t, filepath.Join(repoDir, "go.mod"), []byte("module example.com/rem2\n\ngo 1.21\n"))
+	writeFile(t, filepath.Join(repoDir, "unit_test.go"), []byte("package rem2\nimport \"testing\"\nfunc TestUnit(t *testing.T) {}\n"))
+	runGitCmd(t, repoDir, "add", ".")
+	runGitCmd(t, repoDir, "commit", "-m", "base B")
+	baseOID := runGitCmd(t, repoDir, "rev-parse", "HEAD")
+
+	// 1. Finding #1: Five sequential passing commits with GlobalWorkerBudget=4 MUST ALL SUCCEED!
+	var passCommits []string
+	for i := 1; i <= 5; i++ {
+		runGitCmd(t, repoDir, "checkout", "-b", fmt.Sprintf("pass-%d", i), baseOID)
+		writeFile(t, filepath.Join(repoDir, "unit_test.go"), []byte(fmt.Sprintf("package rem2\nimport \"testing\"\nfunc TestUnit(t *testing.T) { _ = %d }\n", i)))
+		runGitCmd(t, repoDir, "add", "unit_test.go")
+		runGitCmd(t, repoDir, "commit", "-m", fmt.Sprintf("pass commit %d", i))
+		cOID := runGitCmd(t, repoDir, "rev-parse", "HEAD")
+		passCommits = append(passCommits, cOID)
+
+		var out, errBuf bytes.Buffer
+		code := run([]string{
+			"attest", "--json",
+			"--repo", repoDir, "--base", baseOID, "--candidate", cOID,
+			"--key", verKeyPath, "--key-id", verKeyID,
+			"--scheduler-state", schedPath,
+			"--result-cache", resultCacheDir,
+			"--out", filepath.Join(extDir, fmt.Sprintf("pass-%d.dsse.json", i)),
+			"--", "./...",
+		}, nil, &out, &errBuf)
+		if code != int(oath.ExitSuccess) {
+			t.Fatalf("Finding #1 REGRESSION: sequential commit #%d with GlobalWorkerBudget=4 failed: exit=%d out=%s err=%s", i, code, out.String(), errBuf.String())
+		}
+	}
+
+	// 2. Finding #2 (R44 vs R45):
+	//    (a) C_bug1 fails -> C_bug2 (different commit SHA, IDENTICAL tree!) MUST be blocked by R44!
+	runGitCmd(t, repoDir, "checkout", "-b", "bug-branch", baseOID)
+	writeFile(t, filepath.Join(repoDir, "unit_test.go"), []byte("package rem2\nimport \"testing\"\nfunc TestUnit(t *testing.T) { t.Fatal(\"genuine bug\") }\n"))
+	runGitCmd(t, repoDir, "add", "unit_test.go")
+	runGitCmd(t, repoDir, "commit", "-m", "bug attempt 1")
+	bugOID1 := runGitCmd(t, repoDir, "rev-parse", "HEAD")
+
+	// Amend commit message ONLY -> new commit SHA with IDENTICAL tree!
+	runGitCmd(t, repoDir, "commit", "--amend", "-m", "bug attempt 2 different commit SHA identical tree")
+	bugOID2 := runGitCmd(t, repoDir, "rev-parse", "HEAD")
+	if bugOID1 == bugOID2 {
+		t.Fatal("expected distinct commit SHAs for bugOID1 vs bugOID2")
+	}
+
+	var firstBugRunID string
+	{
+		var out, errBuf bytes.Buffer
+		code := run([]string{
+			"attest", "--json",
+			"--repo", repoDir, "--base", baseOID, "--candidate", bugOID1,
+			"--key", verKeyPath, "--key-id", verKeyID,
+			"--scheduler-state", schedPath,
+			"--result-cache", resultCacheDir,
+			"--", "./...",
+		}, nil, &out, &errBuf)
+		if code != int(oath.ExitFailed) {
+			t.Fatalf("attest bugOID1 expected exit 1, got %d out=%s", code, out.String())
+		}
+		var sum attestSummary
+		mustDecodeSingleJSON(t, out.Bytes(), &sum)
+		firstBugRunID = sum.RunID
+	}
+	{
+		var out, errBuf bytes.Buffer
+		code := run([]string{
+			"attest", "--json",
+			"--repo", repoDir, "--base", baseOID, "--candidate", bugOID2,
+			"--key", verKeyPath, "--key-id", verKeyID,
+			"--scheduler-state", schedPath,
+			"--result-cache", resultCacheDir,
+			"--", "./...",
+		}, nil, &out, &errBuf)
+		if code != int(oath.ExitFailed) {
+			t.Fatalf("Finding #2 REGRESSION: identical-tree different-SHA bugOID2 expected exit 1 (R44), got %d out=%s", code, out.String())
+		}
+		var sum attestSummary
+		mustDecodeSingleJSON(t, out.Bytes(), &sum)
+		if sum.RunID != firstBugRunID {
+			t.Fatalf("Finding #2 REGRESSION: bugOID2 should hit R44 persistent failure from %q (without re-running), got new RunID %q", firstBugRunID, sum.RunID)
+		}
+	}
+
+	//    (b) R45 Positive Evidence: amending passCommits[0] into passTwinOID (identical tree, different SHA)
+	//        MUST NOT reuse passCommits[0]'s cached positive outcome AND pass-1.dsse.json MUST be rejected by gate for passTwinOID!
+	runGitCmd(t, repoDir, "checkout", "-b", "pass-twin", passCommits[0])
+	runGitCmd(t, repoDir, "commit", "--amend", "-m", "pass twin different commit SHA identical tree")
+	passTwinOID := runGitCmd(t, repoDir, "rev-parse", "HEAD")
+	if passTwinOID == passCommits[0] {
+		t.Fatal("expected distinct commit SHA for passTwinOID")
+	}
+	{
+		var out, errBuf bytes.Buffer
+		code := run([]string{
+			"attest", "--json",
+			"--repo", repoDir, "--base", baseOID, "--candidate", passTwinOID,
+			"--key", verKeyPath, "--key-id", verKeyID,
+			"--scheduler-state", schedPath,
+			"--result-cache", resultCacheDir,
+			"--out", filepath.Join(extDir, "pass-twin.dsse.json"),
+			"--", "./...",
+		}, nil, &out, &errBuf)
+		if code != int(oath.ExitSuccess) {
+			t.Fatalf("attest passTwinOID expected exit 0, got %d out=%s err=%s", code, out.String(), errBuf.String())
+		}
+		var sum attestSummary
+		mustDecodeSingleJSON(t, out.Bytes(), &sum)
+		if sum.Reused {
+			t.Fatalf("R45 REGRESSION: positive outcome for %s was reused for distinct commit %s!", passCommits[0], passTwinOID)
+		}
+	}
+	{
+		twinBadDir := filepath.Join(extDir, "twin-bad-outcomes")
+		if err := os.MkdirAll(twinBadDir, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		rawP1, err := os.ReadFile(filepath.Join(extDir, "pass-1.dsse.json"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		writeFile(t, filepath.Join(twinBadDir, "pass-1.dsse.json"), rawP1)
+		absentAssign := filepath.Join(extDir, "absent-assign.json")
+		writeFile(t, absentAssign, []byte(`{"snapshot_id":"s1","authoritative_lookup":true,"authoritative_absent":true}`))
+
+		var out, errBuf bytes.Buffer
+		code := run([]string{
+			"gate", "--mode", "B2", "--json",
+			"--repo", repoDir, "--base", baseOID, "--candidate", passTwinOID,
+			"--assignments", absentAssign,
+			"--outcomes-dir", twinBadDir,
+		}, nil, &out, &errBuf)
+		if code != int(oath.ExitPolicyViolation) {
+			t.Fatalf("R45 REGRESSION: gate accepted pass-1 outcome for distinct identical-tree commit passTwinOID (got exit %d out=%s)", code, out.String())
+		}
+	}
+
+	// 3. Finding #4: Approval resumption on EXACT SAME candidate passCommits[0] reuses verified
+	//    signed DSSE outcome (reused=true, zero redundant bwrap/go-test!), admits eligible, and lands!
+	runGitCmd(t, repoDir, "checkout", "main")
+	var approved atomic.Bool
+	ghSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch {
+		case r.Method == http.MethodGet && strings.HasSuffix(r.URL.Path, "/repos/acme/remediation-check/pulls/99"):
+			_, _ = fmt.Fprintf(w, `{"number":99,"state":"open","merged":false,"user":{"login":"dev"},"head":{"sha":%q,"ref":"pass-1"},"base":{"sha":%q,"ref":"main"},"updated_at":"2027-01-01T12:00:00Z"}`, passCommits[0], baseOID)
+		case r.Method == http.MethodGet && strings.HasSuffix(r.URL.Path, "/repos/acme/remediation-check/pulls/99/reviews"):
+			if approved.Load() {
+				_, _ = fmt.Fprintf(w, `[{"id":502,"state":"APPROVED","body":"Ship it","commit_id":%q,"submitted_at":"2027-01-01T12:05:00Z","user":{"login":"publisher@acme.dev"}}]`, passCommits[0])
+				return
+			}
+			_, _ = fmt.Fprintf(w, `[{"id":501,"state":"CHANGES_REQUESTED","body":"Hold","commit_id":%q,"submitted_at":"2027-01-01T12:01:00Z","user":{"login":"publisher@acme.dev"}}]`, passCommits[0])
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer ghSrv.Close()
+
+	// Step A: Gate blocked with review_required on passCommits[0].
+	pass1Outcomes := filepath.Join(extDir, "pass1-outcomes")
+	if err := os.MkdirAll(pass1Outcomes, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	{
+		approved.Store(false)
+		var out, errBuf bytes.Buffer
+		code := run([]string{
+			"attest", "--json",
+			"--repo", repoDir, "--base", baseOID, "--candidate", passCommits[0],
+			"--key", verKeyPath, "--key-id", verKeyID,
+			"--scheduler-state", schedPath,
+			"--result-cache", resultCacheDir,
+			"--out", filepath.Join(pass1Outcomes, "gotest.dsse.json"),
+			"--", "./...",
+		}, nil, &out, &errBuf)
+		if code != int(oath.ExitSuccess) {
+			t.Fatalf("resumed attest expected exit 0, got %d out=%s", code, out.String())
+		}
+		var sum attestSummary
+		mustDecodeSingleJSON(t, out.Bytes(), &sum)
+		if !sum.Reused {
+			t.Fatalf("Finding #4 REGRESSION: attest on already-passed commit did NOT reuse verified signed outcome!")
+		}
+	}
+	{
+		var out, errBuf bytes.Buffer
+		code := run([]string{
+			"gate", "--mode", "B2", "--json",
+			"--repo", repoDir, "--base", baseOID, "--candidate", passCommits[0],
+			"--outcomes-dir", pass1Outcomes,
+			"--github-owner", "acme", "--github-repo", "remediation-check", "--github-pr", "99", "--github-api-url", ghSrv.URL,
+			"--binding-store", bindStorePath,
+		}, nil, &out, &errBuf)
+		if code != int(oath.ExitReviewRequired) {
+			t.Fatalf("gate before approval expected exit 3, got %d out=%s", code, out.String())
+		}
+	}
+
+	// Step B: Approval arrives -> attest reuses verified DSSE outcome (reused=true) -> gate eligible -> publish lands!
+	resumedDir := filepath.Join(extDir, "resumed-outcomes")
+	if err := os.MkdirAll(resumedDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	{
+		approved.Store(true)
+		var out, errBuf bytes.Buffer
+		code := run([]string{
+			"attest", "--json",
+			"--repo", repoDir, "--base", baseOID, "--candidate", passCommits[0],
+			"--key", verKeyPath, "--key-id", verKeyID,
+			"--scheduler-state", schedPath,
+			"--result-cache", resultCacheDir,
+			"--out", filepath.Join(resumedDir, "gotest.dsse.json"),
+			"--", "./...",
+		}, nil, &out, &errBuf)
+		if code != int(oath.ExitSuccess) {
+			t.Fatalf("post-approval attest expected exit 0, got %d out=%s", code, out.String())
+		}
+		var sum attestSummary
+		mustDecodeSingleJSON(t, out.Bytes(), &sum)
+		if !sum.Reused {
+			t.Fatalf("Finding #4 REGRESSION: post-approval attest did NOT reuse verified outcome!")
+		}
+	}
+	receiptPath := filepath.Join(extDir, "resumed-receipt.dsse.json")
+	{
+		var out, errBuf bytes.Buffer
+		code := run([]string{
+			"gate", "--mode", "B2", "--json",
+			"--repo", repoDir, "--base", baseOID, "--candidate", passCommits[0],
+			"--outcomes-dir", resumedDir,
+			"--github-owner", "acme", "--github-repo", "remediation-check", "--github-pr", "99", "--github-api-url", ghSrv.URL,
+			"--binding-store", bindStorePath,
+			"--out-receipt", receiptPath, "--receipt-key", pubKeyPath, "--receipt-key-id", pubKeyID,
+		}, nil, &out, &errBuf)
+		if code != int(oath.ExitSuccess) {
+			t.Fatalf("post-approval gate expected exit 0, got %d out=%s err=%s", code, out.String(), errBuf.String())
+		}
+	}
+	{
+		var out, errBuf bytes.Buffer
+		code := run([]string{
+			"publish", "--json",
+			"--repo", repoDir, "--ref", "refs/heads/main",
+			"--receipt", receiptPath,
+			"--binding-store", bindStorePath,
+		}, nil, &out, &errBuf)
+		if code != int(oath.ExitSuccess) {
+			t.Fatalf("publish resumed commit expected exit 0, got %d out=%s err=%s", code, out.String(), errBuf.String())
+		}
+		if gotHead := runGitCmd(t, repoDir, "rev-parse", "refs/heads/main"); gotHead != passCommits[0] {
+			t.Fatalf("refs/heads/main = %s, want %s", gotHead, passCommits[0])
+		}
+	}
+
+	// Step C: --no-cache MUST bypass reuse (reused=false), AND tampered cache files MUST be rejected and fall back to fresh run!
+	{
+		var out, errBuf bytes.Buffer
+		code := run([]string{
+			"attest", "--json",
+			"--repo", repoDir, "--base", baseOID, "--candidate", passCommits[0],
+			"--key", verKeyPath, "--key-id", verKeyID,
+			"--scheduler-state", schedPath,
+			"--result-cache", resultCacheDir,
+			"--no-cache",
+			"--", "./...",
+		}, nil, &out, &errBuf)
+		if code != int(oath.ExitSuccess) {
+			t.Fatalf("--no-cache attest expected exit 0, got %d out=%s", code, out.String())
+		}
+		var sum attestSummary
+		mustDecodeSingleJSON(t, out.Bytes(), &sum)
+		if sum.Reused {
+			t.Fatal("R62 REGRESSION: --no-cache must bypass verified outcome reuse cache!")
+		}
+	}
+	// Tamper every cached .dsse.json file inside resultCacheDir -> must reject tampered cache and execute fresh (reused=false)!
+	entries, err := os.ReadDir(resultCacheDir)
+	if err != nil || len(entries) == 0 {
+		t.Fatalf("expected cached entries in %s, err=%v", resultCacheDir, err)
+	}
+	for _, ent := range entries {
+		if strings.HasSuffix(ent.Name(), ".dsse.json") {
+			p := filepath.Join(resultCacheDir, ent.Name())
+			raw, _ := os.ReadFile(p)
+			raw = bytes.Replace(raw, []byte("e"), []byte("E"), 1)
+			_ = os.WriteFile(p, raw, 0o600)
+		}
+	}
+	{
+		var out, errBuf bytes.Buffer
+		code := run([]string{
+			"attest", "--json",
+			"--repo", repoDir, "--base", baseOID, "--candidate", passCommits[0],
+			"--key", verKeyPath, "--key-id", verKeyID,
+			"--scheduler-state", schedPath,
+			"--result-cache", resultCacheDir,
+			"--", "./...",
+		}, nil, &out, &errBuf)
+		if code != int(oath.ExitSuccess) {
+			t.Fatalf("tampered cache fallback attest expected exit 0, got %d out=%s", code, out.String())
+		}
+		var sum attestSummary
+		mustDecodeSingleJSON(t, out.Bytes(), &sum)
+		if sum.Reused {
+			t.Fatal("SECURITY REGRESSION: attest reused a tampered DSSE cache entry!")
+		}
+	}
+	// Inside-repo and symlinked --result-cache MUST fail closed with exit 5!
+	{
+		var out, errBuf bytes.Buffer
+		code := run([]string{
+			"attest", "--json",
+			"--repo", repoDir, "--base", baseOID, "--candidate", passCommits[0],
+			"--key", verKeyPath,
+			"--result-cache", filepath.Join(repoDir, ".oath-cache-inside"),
+		}, nil, &out, &errBuf)
+		if code != int(oath.ExitPolicyViolation) {
+			t.Fatalf("inside-repo --result-cache expected exit 5, got %d out=%s", code, out.String())
+		}
+	}
+	{
+		symCache := filepath.Join(extDir, "sym-result-cache")
+		if err := os.Symlink(resultCacheDir, symCache); err != nil {
+			t.Fatal(err)
+		}
+		var out, errBuf bytes.Buffer
+		code := run([]string{
+			"attest", "--json",
+			"--repo", repoDir, "--base", baseOID, "--candidate", passCommits[0],
+			"--key", verKeyPath,
+			"--result-cache", symCache,
+		}, nil, &out, &errBuf)
+		if code != int(oath.ExitPolicyViolation) {
+			t.Fatalf("symlink --result-cache expected exit 5, got %d out=%s", code, out.String())
+		}
+	}
+
+	// P3-P0-1 Regression: Copying a signed passing DSSE outcome from subset package `./pkg_pass`
+	// onto the cache filename for `./...` on a MIXED commit (where `./pkg_fail` FAILS!)
+	// MUST BE REJECTED by InvocationDigest inside the signed DSSE payload (exit 1, never reused=true)!
+	// And copying a no-claim-map DSSE outcome onto a --claim-map cache filename MUST BE REJECTED
+	// by CaseClaimLinks verification inside the signed DSSE payload!
+	{
+		mixRepo := t.TempDir()
+		mixExt := t.TempDir()
+		mixCache := filepath.Join(mixExt, "mix-cache")
+		runGitCmd(t, mixRepo, "init", "-b", "main")
+		polMix := pol
+		polMix.ProjectID = "github.com/acme/p3-p0-1"
+		polMixBytes, _ := json.MarshalIndent(polMix, "", "  ")
+		writeFile(t, filepath.Join(mixRepo, ".oath", "policy.json"), polMixBytes)
+		writeFile(t, filepath.Join(mixRepo, ".oath", "allowed_signers"), signersRaw)
+		writeFile(t, filepath.Join(mixRepo, "go.mod"), []byte("module example.com/mix\n\ngo 1.21\n"))
+		writeFile(t, filepath.Join(mixRepo, "pkg_pass", "pass_test.go"), []byte("package pkg_pass\nimport \"testing\"\nfunc TestPassOnly(t *testing.T) {}\n"))
+		writeFile(t, filepath.Join(mixRepo, "pkg_fail", "fail_test.go"), []byte("package pkg_fail\nimport \"testing\"\nfunc TestFailHere(t *testing.T) { t.Fatal(\"boom\") }\n"))
+		runGitCmd(t, mixRepo, "add", ".")
+		runGitCmd(t, mixRepo, "commit", "-m", "mixed base")
+		mixOID := runGitCmd(t, mixRepo, "rev-parse", "HEAD")
+
+		// 1. Run attest on `./pkg_pass` only -> produces valid signed passing DSSE in mixCache (omitting --key-id so canonical derivedKeyID is used, P3-P1-1!).
+		{
+			var out, errBuf bytes.Buffer
+			code := run([]string{
+				"attest", "--json",
+				"--repo", mixRepo, "--base", mixOID, "--candidate", mixOID,
+				"--key", verKeyPath,
+				"--result-cache", mixCache,
+				"--", "./pkg_pass",
+			}, nil, &out, &errBuf)
+			if code != int(oath.ExitSuccess) {
+				t.Fatalf("P3-P0-1 setup attest ./pkg_pass expected exit 0, got %d out=%s err=%s", code, out.String(), errBuf.String())
+			}
+		}
+		// Copy the cached ./pkg_pass DSSE file onto the deterministic reuse filename for `./...` AND for `--claim-map`!
+		cachedEnts, err := os.ReadDir(mixCache)
+		if err != nil || len(cachedEnts) != 1 {
+			t.Fatalf("expected 1 cached DSSE file in mixCache, got %d err=%v", len(cachedEnts), err)
+		}
+		signedPassDSSE, err := os.ReadFile(filepath.Join(mixCache, cachedEnts[0].Name()))
+		if err != nil {
+			t.Fatal(err)
+		}
+		// Compute target cache key for `./...` and plant the ./pkg_pass DSSE there!
+		gpMix, err := gitplumb.New(mixRepo)
+		if err != nil {
+			t.Fatal(err)
+		}
+		polLoaded, _, err := loadProtectedPolicy(t.Context(), gpMix, policy.NewEngine(), mixOID, "", oath.ModeEnforced)
+		if err != nil {
+			t.Fatal(err)
+		}
+		mixMan, err := gpMix.BuildSourceManifest(t.Context(), mixOID, false, false)
+		if err != nil {
+			t.Fatal(err)
+		}
+		mixSpec := computeSpecDigest(policy.NewEngine(), polLoaded, mixMan)
+		allKey := computeAttestReuseKey(polLoaded, mixOID, mixMan, mixSpec, "gotest-tier2", "go-core", "contract", "protected_blackbox", "", verPriv, []string{"./..."}, nil, nil, map[string][]string{})
+		writeFile(t, filepath.Join(mixCache, allKey+".dsse.json"), signedPassDSSE)
+
+		// Run attest on `./...` -> MUST REJECT replayed ./pkg_pass cache file via InvocationDigest and fail (exit 1)!
+		{
+			var out, errBuf bytes.Buffer
+			code := run([]string{
+				"attest", "--json",
+				"--repo", mixRepo, "--base", mixOID, "--candidate", mixOID,
+				"--key", verKeyPath,
+				"--result-cache", mixCache,
+				"--", "./...",
+			}, nil, &out, &errBuf)
+			if code != int(oath.ExitFailed) {
+				t.Fatalf("P3-P0-1 REGRESSION: replayed ./pkg_pass DSSE bypassed failing ./pkg_fail on ./...! exit=%d out=%s err=%s", code, out.String(), errBuf.String())
+			}
+		}
+
+		// 2. Plant no-claim-map ./pkg_pass DSSE onto `--claim-map` cache filename -> MUST REJECT via CaseClaimLinks and run fresh (reused=false) emitting the real CaseClaimLink!
+		cmPath := filepath.Join(mixExt, "mix-claims.json")
+		writeFile(t, cmPath, []byte(`{"example.com/mix/pkg_pass/TestPassOnly":["CLAIM-P3-1"]}`))
+		claimKey := computeAttestReuseKey(polLoaded, mixOID, mixMan, mixSpec, "gotest-tier2", "go-core", "contract", "protected_blackbox", "", verPriv, []string{"./pkg_pass"}, nil, nil, map[string][]string{"example.com/mix/pkg_pass/TestPassOnly": {"CLAIM-P3-1"}})
+		writeFile(t, filepath.Join(mixCache, claimKey+".dsse.json"), signedPassDSSE)
+		claimOutPath := filepath.Join(mixExt, "claim-out.dsse.json")
+		{
+			var out, errBuf bytes.Buffer
+			code := run([]string{
+				"attest", "--json",
+				"--repo", mixRepo, "--base", mixOID, "--candidate", mixOID,
+				"--key", verKeyPath,
+				"--claim-map", cmPath,
+				"--result-cache", mixCache,
+				"--out", claimOutPath,
+				"--", "./pkg_pass",
+			}, nil, &out, &errBuf)
+			if code != int(oath.ExitSuccess) {
+				t.Fatalf("P3-P0-1 claim-map fallback attest expected exit 0, got %d out=%s err=%s", code, out.String(), errBuf.String())
+			}
+			var sum attestSummary
+			mustDecodeSingleJSON(t, out.Bytes(), &sum)
+			if sum.Reused {
+				t.Fatal("P3-P0-1 REGRESSION: attest reused no-claim-map DSSE when --claim-map was requested!")
+			}
+			// Second run with the SAME --claim-map MUST now hit the newly stored claim-verified cache (reused=true)!
+			out.Reset()
+			errBuf.Reset()
+			code2 := run([]string{
+				"attest", "--json",
+				"--repo", mixRepo, "--base", mixOID, "--candidate", mixOID,
+				"--key", verKeyPath,
+				"--claim-map", cmPath,
+				"--result-cache", mixCache,
+				"--out", claimOutPath,
+				"--", "./pkg_pass",
+			}, nil, &out, &errBuf)
+			if code2 != int(oath.ExitSuccess) {
+				t.Fatalf("P3-P0-1 warm claim-map attest expected exit 0, got %d out=%s", code2, out.String())
+			}
+			var sum2 attestSummary
+			mustDecodeSingleJSON(t, out.Bytes(), &sum2)
+			if !sum2.Reused {
+				t.Fatalf("expected warm claim-map attest to reuse verified outcome, got %+v", sum2)
+			}
 		}
 	}
 }

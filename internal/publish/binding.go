@@ -76,6 +76,7 @@ type BindingStore struct {
 
 	mu                 sync.RWMutex
 	bindings           map[string]BindingRecord
+	legacyEvaluations  map[string][]oath.GateEvaluation
 	evaluations        map[string][]oath.GateEvaluation
 	reservedWaivers    map[string]WaiverReservation
 	consumedWaivers    map[string]bool
@@ -87,6 +88,7 @@ func NewBindingStore(path string) (*BindingStore, error) {
 	s := &BindingStore{
 		path:               path,
 		bindings:           make(map[string]BindingRecord),
+		legacyEvaluations:  make(map[string][]oath.GateEvaluation),
 		evaluations:        make(map[string][]oath.GateEvaluation),
 		reservedWaivers:    make(map[string]WaiverReservation),
 		consumedWaivers:    make(map[string]bool),
@@ -195,37 +197,165 @@ func readRegularNoFollow(path string, maxBytes int64) ([]byte, error) {
 	return data, nil
 }
 
-// LoadBindingStoreSnapshot reads all persisted non-eligible GateEvaluations and
-// write-once eligible bindings from path strictly read-only (zero writes, zero
-// lock-file creation, O_NOFOLLOW symlink rejection). Safe alongside concurrent
-// atomic-rename writers (R43, R52).
+// EvaluationJournalPath returns the path to the O(1) append-only NDJSON
+// sidecar journal storing durable R43 GateEvaluation history for storePath.
+func EvaluationJournalPath(storePath string) string {
+	return storePath + ".evals.jsonl"
+}
+
+func readEvaluationJournal(storePath string) (map[string][]oath.GateEvaluation, bool, error) {
+	journalPath := EvaluationJournalPath(storePath)
+	data, err := readRegularNoFollow(journalPath, maxBindingStoreFileBytes)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return nil, false, nil
+		}
+		return nil, false, err
+	}
+	out := make(map[string][]oath.GateEvaluation)
+	lines := bytes.Split(data, []byte{'\n'})
+	for idx, rawLine := range lines {
+		line := bytes.TrimSpace(rawLine)
+		if len(line) == 0 {
+			continue
+		}
+		var ev oath.GateEvaluation
+		if decErr := receipt.DecodeStrictJSON(line, &ev); decErr != nil {
+			return nil, true, oath.NewGateError(oath.StatusPolicyViolation, oath.ReasonInvalidSignatureOrSchema, fmt.Sprintf("decode evaluation journal %q line %d: %v", journalPath, idx+1, decErr), false, decErr)
+		}
+		if ev.Status == oath.StatusEligible || ev.Status == oath.StatusLanded {
+			return nil, true, oath.NewGateError(oath.StatusPolicyViolation, oath.ReasonInvalidSignatureOrSchema, fmt.Sprintf("evaluation journal %q line %d contains invalid %q status", journalPath, idx+1, ev.Status), false, nil)
+		}
+		sanitized := receipt.SanitizeGateEvaluation(cloneEvaluation(ev))
+		key := oath.ReceiptBindingKey{
+			ProjectID:       sanitized.ProjectID,
+			TargetRef:       sanitized.TargetRef,
+			BaseCommit:      sanitized.BaseCommit,
+			CandidateCommit: sanitized.CandidateCommit,
+		}
+		kStr := BindingKeyString(key)
+		out[kStr] = append(out[kStr], sanitized)
+	}
+	return out, true, nil
+}
+
+func appendEvaluationJournalLine(storePath string, eval oath.GateEvaluation) error {
+	journalPath := EvaluationJournalPath(storePath)
+	if err := checkNoSymlinkAncestors(journalPath); err != nil {
+		return err
+	}
+	dir := filepath.Dir(journalPath)
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		return err
+	}
+	if fi, err := os.Lstat(journalPath); err == nil {
+		if fi.Mode()&os.ModeSymlink != 0 {
+			return oath.NewGateError(oath.StatusPolicyViolation, oath.ReasonEscapingSymlinkOrCollision, fmt.Sprintf("refusing symlink evaluation journal %q", journalPath), false, nil)
+		}
+		if !fi.Mode().IsRegular() {
+			return oath.NewGateError(oath.StatusPolicyViolation, oath.ReasonPolicyViolation, fmt.Sprintf("evaluation journal %q must be a regular file", journalPath), false, nil)
+		}
+	} else if !errors.Is(err, os.ErrNotExist) {
+		return err
+	}
+
+	line, err := json.Marshal(eval)
+	if err != nil {
+		return err
+	}
+	line = append(line, '\n')
+
+	f, err := os.OpenFile(journalPath, os.O_CREATE|os.O_WRONLY|os.O_APPEND|syscall.O_NOFOLLOW, 0o600)
+	if err != nil {
+		if errors.Is(err, syscall.ELOOP) {
+			return oath.NewGateError(oath.StatusPolicyViolation, oath.ReasonEscapingSymlinkOrCollision, fmt.Sprintf("refusing symlink evaluation journal %q", journalPath), false, err)
+		}
+		return err
+	}
+	if _, err := f.Write(line); err != nil {
+		_ = f.Close()
+		return err
+	}
+	if err := f.Sync(); err != nil {
+		_ = f.Close()
+		return err
+	}
+	return f.Close()
+}
+
+func mergeEvaluationMaps(legacy, journal map[string][]oath.GateEvaluation) map[string][]oath.GateEvaluation {
+	merged := make(map[string][]oath.GateEvaluation, len(legacy)+len(journal))
+	for k, evs := range legacy {
+		cp := make([]oath.GateEvaluation, len(evs))
+		for i, ev := range evs {
+			cp[i] = cloneEvaluation(ev)
+		}
+		merged[k] = cp
+	}
+	for k, evs := range journal {
+		for _, ev := range evs {
+			merged[k] = append(merged[k], cloneEvaluation(ev))
+		}
+	}
+	return merged
+}
+
+// LoadBindingStoreSnapshot reads all persisted non-eligible GateEvaluations
+// (merging both legacy binding-store.json entries and the O(1) append-only
+// .evals.jsonl journal) and write-once eligible bindings from path strictly
+// read-only (zero writes, zero lock-file creation, O_NOFOLLOW symlink rejection).
+// Safe alongside concurrent atomic-rename and append-only writers (R43, R52).
 func LoadBindingStoreSnapshot(path string) ([]oath.GateEvaluation, []BindingRecord, error) {
 	if strings.TrimSpace(path) == "" {
 		return nil, nil, oath.NewGateError(oath.StatusInconclusive, oath.ReasonInvalidSignatureOrSchema, "binding store path must be non-empty", false, nil)
 	}
+	var (
+		ps       persistedBindingStore
+		hasMain  bool
+		evals    []oath.GateEvaluation
+		bindings []BindingRecord
+	)
 	data, err := readRegularNoFollow(path, maxBindingStoreFileBytes)
 	if err != nil {
-		return nil, nil, err
-	}
-	if len(bytes.TrimSpace(data)) == 0 {
-		return nil, nil, nil
-	}
-	var ps persistedBindingStore
-	if err := receipt.DecodeStrictJSON(data, &ps); err != nil {
-		return nil, nil, oath.NewGateError(oath.StatusPolicyViolation, oath.ReasonInvalidSignatureOrSchema, fmt.Sprintf("decode binding store %q: %v", path, err), false, err)
-	}
-	if ps.SchemaVersion != "" && ps.SchemaVersion != bindingStoreSchemaVersion {
-		return nil, nil, oath.NewGateError(oath.StatusPolicyViolation, oath.ReasonInvalidSignatureOrSchema, fmt.Sprintf("unsupported binding store schema version %q", ps.SchemaVersion), false, nil)
-	}
-	var evals []oath.GateEvaluation
-	for _, list := range ps.Evaluations {
-		for _, ev := range list {
-			if ev.Status == oath.StatusEligible || ev.Status == oath.StatusLanded {
-				return nil, nil, oath.NewGateError(oath.StatusPolicyViolation, oath.ReasonInvalidSignatureOrSchema, fmt.Sprintf("binding store %q contains invalid %q status in evaluations", path, ev.Status), false, nil)
+		if !errors.Is(err, os.ErrNotExist) {
+			return nil, nil, err
+		}
+	} else {
+		hasMain = true
+		if len(bytes.TrimSpace(data)) > 0 {
+			if err := receipt.DecodeStrictJSON(data, &ps); err != nil {
+				return nil, nil, oath.NewGateError(oath.StatusPolicyViolation, oath.ReasonInvalidSignatureOrSchema, fmt.Sprintf("decode binding store %q: %v", path, err), false, err)
 			}
+			if ps.SchemaVersion != "" && ps.SchemaVersion != bindingStoreSchemaVersion {
+				return nil, nil, oath.NewGateError(oath.StatusPolicyViolation, oath.ReasonInvalidSignatureOrSchema, fmt.Sprintf("unsupported binding store schema version %q", ps.SchemaVersion), false, nil)
+			}
+			for _, list := range ps.Evaluations {
+				for _, ev := range list {
+					if ev.Status == oath.StatusEligible || ev.Status == oath.StatusLanded {
+						return nil, nil, oath.NewGateError(oath.StatusPolicyViolation, oath.ReasonInvalidSignatureOrSchema, fmt.Sprintf("binding store %q contains invalid %q status in evaluations", path, ev.Status), false, nil)
+					}
+					evals = append(evals, receipt.SanitizeGateEvaluation(cloneEvaluation(ev)))
+				}
+			}
+			for _, b := range ps.Bindings {
+				bindings = append(bindings, cloneBinding(b))
+			}
+		}
+	}
+
+	journalEvals, hasJournal, jErr := readEvaluationJournal(path)
+	if jErr != nil {
+		return nil, nil, jErr
+	}
+	if !hasMain && !hasJournal {
+		return nil, nil, os.ErrNotExist
+	}
+	for _, list := range journalEvals {
+		for _, ev := range list {
 			evals = append(evals, receipt.SanitizeGateEvaluation(cloneEvaluation(ev)))
 		}
 	}
+
 	sort.Slice(evals, func(i, j int) bool {
 		if !evals[i].EvaluatedAt.Equal(evals[j].EvaluatedAt) {
 			return evals[i].EvaluatedAt.Before(evals[j].EvaluatedAt)
@@ -235,10 +365,6 @@ func LoadBindingStoreSnapshot(path string) ([]oath.GateEvaluation, []BindingReco
 		}
 		return evals[i].CandidateCommit < evals[j].CandidateCommit
 	})
-	bindings := make([]BindingRecord, 0, len(ps.Bindings))
-	for _, b := range ps.Bindings {
-		bindings = append(bindings, cloneBinding(b))
-	}
 	sort.Slice(bindings, func(i, j int) bool {
 		if !bindings[i].BoundAt.Equal(bindings[j].BoundAt) {
 			return bindings[i].BoundAt.Before(bindings[j].BoundAt)
@@ -252,66 +378,72 @@ func (s *BindingStore) reloadLocked() error {
 	if s.path == "" {
 		return nil
 	}
+	bindings := make(map[string]BindingRecord)
+	legacyEvals := make(map[string][]oath.GateEvaluation)
+	reserved := make(map[string]WaiverReservation)
+	consumed := make(map[string]bool)
+	consumedMeta := make(map[string]ConsumedWaiverRecord)
+
 	data, err := readRegularNoFollow(s.path, maxBindingStoreFileBytes)
 	if err != nil {
-		if errors.Is(err, os.ErrNotExist) {
-			return nil
-		}
-		var ge *oath.GateError
-		if errors.As(err, &ge) {
-			return ge
-		}
-		return fmt.Errorf("read binding store %q: %w", s.path, err)
-	}
-	if len(bytes.TrimSpace(data)) == 0 {
-		return nil
-	}
-	var ps persistedBindingStore
-	if err := receipt.DecodeStrictJSON(data, &ps); err != nil {
-		return fmt.Errorf("decode binding store %q: %w", s.path, err)
-	}
-	if ps.SchemaVersion != "" && ps.SchemaVersion != bindingStoreSchemaVersion {
-		return fmt.Errorf("unsupported binding store schema version %q", ps.SchemaVersion)
-	}
-	bindings := make(map[string]BindingRecord, len(ps.Bindings))
-	for k, v := range ps.Bindings {
-		bindings[k] = cloneBinding(v)
-	}
-	evals := make(map[string][]oath.GateEvaluation, len(ps.Evaluations))
-	for k, evs := range ps.Evaluations {
-		cp := make([]oath.GateEvaluation, len(evs))
-		for i, ev := range evs {
-			if ev.Status == oath.StatusEligible || ev.Status == oath.StatusLanded {
-				return oath.NewGateError(oath.StatusPolicyViolation, oath.ReasonInvalidSignatureOrSchema, fmt.Sprintf("binding store %q contains invalid %q status in evaluations", s.path, ev.Status), false, nil)
+		if !errors.Is(err, os.ErrNotExist) {
+			var ge *oath.GateError
+			if errors.As(err, &ge) {
+				return ge
 			}
-			cp[i] = cloneEvaluation(ev)
+			return fmt.Errorf("read binding store %q: %w", s.path, err)
 		}
-		evals[k] = cp
-	}
-	reserved := make(map[string]WaiverReservation, len(ps.ReservedWaivers))
-	for wid, resv := range ps.ReservedWaivers {
-		if wid != "" && resv.BindingKey != "" && resv.ReceiptDigest != "" {
-			reserved[wid] = resv
+	} else if len(bytes.TrimSpace(data)) > 0 {
+		var ps persistedBindingStore
+		if err := receipt.DecodeStrictJSON(data, &ps); err != nil {
+			return oath.NewGateError(oath.StatusPolicyViolation, oath.ReasonInvalidSignatureOrSchema, fmt.Sprintf("decode binding store %q: %v", s.path, err), false, err)
+		}
+		if ps.SchemaVersion != "" && ps.SchemaVersion != bindingStoreSchemaVersion {
+			return oath.NewGateError(oath.StatusPolicyViolation, oath.ReasonInvalidSignatureOrSchema, fmt.Sprintf("unsupported binding store schema version %q", ps.SchemaVersion), false, nil)
+		}
+		for k, v := range ps.Bindings {
+			bindings[k] = cloneBinding(v)
+		}
+		for k, evs := range ps.Evaluations {
+			cp := make([]oath.GateEvaluation, len(evs))
+			for i, ev := range evs {
+				if ev.Status == oath.StatusEligible || ev.Status == oath.StatusLanded {
+					return oath.NewGateError(oath.StatusPolicyViolation, oath.ReasonInvalidSignatureOrSchema, fmt.Sprintf("binding store %q contains invalid %q status in evaluations", s.path, ev.Status), false, nil)
+				}
+				cp[i] = cloneEvaluation(ev)
+			}
+			legacyEvals[k] = cp
+		}
+		for wid, resv := range ps.ReservedWaivers {
+			if wid != "" && resv.BindingKey != "" && resv.ReceiptDigest != "" {
+				reserved[wid] = resv
+			}
+		}
+		for wid, used := range ps.ConsumedWaivers {
+			if used && wid != "" {
+				consumed[wid] = true
+				delete(reserved, wid)
+			}
+		}
+		for wid, meta := range ps.ConsumedWaiverMeta {
+			if wid != "" {
+				consumedMeta[wid] = meta
+				consumed[wid] = true
+				delete(reserved, wid)
+			}
 		}
 	}
-	consumed := make(map[string]bool, len(ps.ConsumedWaivers))
-	for wid, used := range ps.ConsumedWaivers {
-		if used && wid != "" {
-			consumed[wid] = true
-			delete(reserved, wid)
-		}
+
+	journalEvals, _, jErr := readEvaluationJournal(s.path)
+	if jErr != nil {
+		return jErr
 	}
-	consumedMeta := make(map[string]ConsumedWaiverRecord, len(ps.ConsumedWaiverMeta))
-	for wid, meta := range ps.ConsumedWaiverMeta {
-		if wid != "" {
-			consumedMeta[wid] = meta
-			consumed[wid] = true
-			delete(reserved, wid)
-		}
-	}
+	mergedEvals := mergeEvaluationMaps(legacyEvals, journalEvals)
+
 	s.mu.Lock()
 	s.bindings = bindings
-	s.evaluations = evals
+	s.legacyEvaluations = legacyEvals
+	s.evaluations = mergedEvals
 	s.reservedWaivers = reserved
 	s.consumedWaivers = consumed
 	s.consumedWaiverMeta = consumedMeta
@@ -443,7 +575,7 @@ func (s *BindingStore) BindEligible(key oath.ReceiptBindingKey, recInput *oath.A
 	}
 	nextBindings[kStr] = cloneBinding(rec)
 
-	nextEvals := cloneEvaluationsMap(s.evaluations)
+	nextEvals := cloneEvaluationsMap(s.legacyEvaluations)
 	nextReserved := cloneReservationMap(s.reservedWaivers)
 	nextConsumed := cloneBoolMap(s.consumedWaivers)
 	nextMeta := cloneConsumedMetaMap(s.consumedWaiverMeta)
@@ -562,7 +694,7 @@ func (s *BindingStore) ReserveBindingAndWaivers(key oath.ReceiptBindingKey, recI
 			needPersist = true
 		}
 		nextBindings := cloneBindingsMap(s.bindings)
-		nextEvals := cloneEvaluationsMap(s.evaluations)
+		nextEvals := cloneEvaluationsMap(s.legacyEvaluations)
 		nextConsumed := cloneBoolMap(s.consumedWaivers)
 		nextMeta := cloneConsumedMetaMap(s.consumedWaiverMeta)
 		out := cloneBinding(existing)
@@ -613,7 +745,7 @@ func (s *BindingStore) ReserveBindingAndWaivers(key oath.ReceiptBindingKey, recI
 	}
 	nextBindings[kStr] = cloneBinding(rec)
 
-	nextEvals := cloneEvaluationsMap(s.evaluations)
+	nextEvals := cloneEvaluationsMap(s.legacyEvaluations)
 	nextReserved := cloneReservationMap(s.reservedWaivers)
 	for _, wid := range cleanedWaivers {
 		nextReserved[wid] = WaiverReservation{
@@ -672,7 +804,7 @@ func (s *BindingStore) CommitWaiversConsumed(key oath.ReceiptBindingKey, receipt
 	now := time.Now().UTC()
 	s.mu.RLock()
 	nextBindings := cloneBindingsMap(s.bindings)
-	nextEvals := cloneEvaluationsMap(s.evaluations)
+	nextEvals := cloneEvaluationsMap(s.legacyEvaluations)
 	nextReserved := cloneReservationMap(s.reservedWaivers)
 	nextConsumed := cloneBoolMap(s.consumedWaivers)
 	nextMeta := cloneConsumedMetaMap(s.consumedWaiverMeta)
@@ -758,7 +890,7 @@ func (s *BindingStore) ReleaseWaiverReservations(key oath.ReceiptBindingKey, rec
 
 	s.mu.RLock()
 	nextBindings := cloneBindingsMap(s.bindings)
-	nextEvals := cloneEvaluationsMap(s.evaluations)
+	nextEvals := cloneEvaluationsMap(s.legacyEvaluations)
 	nextReserved := cloneReservationMap(s.reservedWaivers)
 	nextConsumed := cloneBoolMap(s.consumedWaivers)
 	nextMeta := cloneConsumedMetaMap(s.consumedWaiverMeta)
@@ -872,31 +1004,35 @@ func (s *BindingStore) RecordEvaluation(eval *oath.GateEvaluation) error {
 			return wrapStoreErr(err, "acquire binding store lock")
 		}
 		defer unlock()
-		if err := s.reloadLocked(); err != nil {
-			return wrapStoreErr(err, "reload binding store")
+		if err := checkNoSymlinkAncestors(s.path); err != nil {
+			return wrapStoreErr(err, "validate binding store path")
 		}
-	}
-
-	s.mu.RLock()
-	nextBindings := make(map[string]BindingRecord, len(s.bindings))
-	for k, v := range s.bindings {
-		nextBindings[k] = cloneBinding(v)
-	}
-	nextEvals := cloneEvaluationsMap(s.evaluations)
-	nextEvals[kStr] = append(nextEvals[kStr], cloneEvaluation(sanitized))
-	nextReserved := cloneReservationMap(s.reservedWaivers)
-	nextConsumed := cloneBoolMap(s.consumedWaivers)
-	nextMeta := cloneConsumedMetaMap(s.consumedWaiverMeta)
-	s.mu.RUnlock()
-
-	if s.path != "" {
-		if err := persistBindingStore(s.path, nextBindings, nextEvals, nextReserved, nextConsumed, nextMeta); err != nil {
-			return wrapStoreErr(err, "persist evaluation history")
+		needInitMain := false
+		if fi, lErr := os.Lstat(s.path); lErr == nil {
+			if fi.Mode()&os.ModeSymlink != 0 {
+				return oath.NewGateError(oath.StatusPolicyViolation, oath.ReasonEscapingSymlinkOrCollision, fmt.Sprintf("refusing symlink binding store %q", s.path), false, nil)
+			}
+			if !fi.Mode().IsRegular() {
+				return oath.NewGateError(oath.StatusPolicyViolation, oath.ReasonPolicyViolation, fmt.Sprintf("binding store %q must be a regular file", s.path), false, nil)
+			}
+		} else if errors.Is(lErr, os.ErrNotExist) {
+			needInitMain = true
+		} else {
+			return wrapStoreErr(lErr, "stat binding store")
+		}
+		// O(1) append-only NDJSON journal write (avoids O(N^2) rewrite of binding-store.json).
+		if err := appendEvaluationJournalLine(s.path, sanitized); err != nil {
+			return wrapStoreErr(err, "append evaluation history journal")
+		}
+		if needInitMain {
+			if err := persistBindingStore(s.path, map[string]BindingRecord{}, map[string][]oath.GateEvaluation{}, nil, nil, nil); err != nil {
+				return wrapStoreErr(err, "initialize binding store")
+			}
 		}
 	}
 
 	s.mu.Lock()
-	s.evaluations = nextEvals
+	s.evaluations[kStr] = append(s.evaluations[kStr], cloneEvaluation(sanitized))
 	s.mu.Unlock()
 	return nil
 }
@@ -931,7 +1067,7 @@ func (s *BindingStore) MarkWaiverConsumed(waiverID string) error {
 	for k, v := range s.bindings {
 		nextBindings[k] = cloneBinding(v)
 	}
-	nextEvals := cloneEvaluationsMap(s.evaluations)
+	nextEvals := cloneEvaluationsMap(s.legacyEvaluations)
 	nextReserved := cloneReservationMap(s.reservedWaivers)
 	delete(nextReserved, wid)
 	nextConsumed := cloneBoolMap(s.consumedWaivers)

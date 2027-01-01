@@ -34,6 +34,11 @@ on:
         description: "Pull request number to re-evaluate/resume on exact same candidate C after review approval (R43)"
         required: true
         type: string
+      no_cache:
+        description: "Force cold Tier-2 re-execution bypassing verified outcome reuse cache (R62)"
+        required: false
+        default: false
+        type: boolean
 
 permissions:
   contents: read
@@ -236,12 +241,14 @@ jobs:
         run: CGO_ENABLED=0 GOTOOLCHAIN=local go build -trimpath -o bin/oath ./cmd/oath
 
       - name: Run sandboxed Tier-2 attestation with protected test-package scope & DSSE signing
+        id: attest
         env:
           BASE_SHA: ${{ needs.preflight.outputs.base_sha }}
           CAND_SHA: ${{ needs.preflight.outputs.cand_sha }}
           OATH_VERIFIER_KEY_B64: ${{ secrets.OATH_VERIFIER_ED25519_KEY_B64 }}
           OATH_VERIFIER_KEY_ID: ${{ vars.OATH_VERIFIER_KEY_ID }}
           OATH_DURABLE_STATE_DIR: ${{ vars.OATH_DURABLE_STATE_DIR }}
+          FORCE_NO_CACHE: ${{ inputs.no_cache || 'false' }}
         run: |
           set -euo pipefail
           if [ -z "${OATH_VERIFIER_KEY_B64}" ]; then
@@ -264,27 +271,50 @@ jobs:
             fi
           done < <(CGO_ENABLED=0 GOTOOLCHAIN=local go list -f '{{if or .TestGoFiles .XTestGoFiles}}{{.ImportPath}}{{end}}' ./...)
 
-          # R52: Quarantine raw failure diagnostics strictly on the external durable store
-          # (never inside the repository checkout or uploaded workflow artifacts).
+          # R52 & R62: Quarantine raw failure diagnostics and cryptographically verified
+          # signed DSSE outcome reuse strictly on the external durable store (never inside
+          # the repository checkout or uploaded workflow artifacts). Note: Tier-2 bwrap
+          # always runs Go tests with -count=1 on every fresh execution.
           AUDIT_ARGS=()
+          CACHE_ARGS=()
           if [ -n "${OATH_DURABLE_STATE_DIR}" ]; then
-            mkdir -p -m 0700 "${OATH_DURABLE_STATE_DIR}/audit"
+            mkdir -p -m 0700 "${OATH_DURABLE_STATE_DIR}/audit" "${OATH_DURABLE_STATE_DIR}/result-cache"
             AUDIT_ARGS=(--audit-dir "${OATH_DURABLE_STATE_DIR}/audit")
+            CACHE_ARGS=(--result-cache "${OATH_DURABLE_STATE_DIR}/result-cache")
+          fi
+          if [ "${FORCE_NO_CACHE}" = "true" ]; then
+            CACHE_ARGS+=(--no-cache)
           fi
 
+          KEY_ID_ARGS=()
+          if [ -n "${OATH_VERIFIER_KEY_ID}" ]; then
+            KEY_ID_ARGS=(--key-id "$OATH_VERIFIER_KEY_ID")
+          fi
+
+          # Capture normative oath exit codes (0..5) so a failing attest STILL proceeds
+          # to `Evaluate B2 gate`, ensuring candidate-level R43 GateEvaluation history is
+          # durably recorded in binding-store.json and .oath-run/gate-eval.json is written.
+          set +e
           ./bin/oath attest \
             --repo . \
             --base "$BASE_SHA" \
             --candidate "$CAND_SHA" \
             --key .oath-run/keys/verifier.pem \
-            --key-id "${OATH_VERIFIER_KEY_ID:-ci-verifier}" \
+            "${KEY_ID_ARGS[@]}" \
             --scheduler-state "${STATE_DIR}/scheduler.json" \
             "${AUDIT_ARGS[@]}" \
+            "${CACHE_ARGS[@]}" \
             "${PKG_ARGS[@]}" \
-            --no-cache \
             --out .oath-run/outcomes/gotest.dsse.json \
             --json \
             -- ./...
+          ATTEST_RC=$?
+          set -e
+          echo "exit_code=${ATTEST_RC}" >> "$GITHUB_OUTPUT"
+          if [ "$ATTEST_RC" -gt 5 ]; then
+            echo "error: unexpected oath attest crash exit code ${ATTEST_RC}" >&2
+            exit "$ATTEST_RC"
+          fi
 
       - name: Evaluate B2 gate with live GitHub assignments & signed DSSE AdmissionReceipt
         env:
@@ -298,6 +328,7 @@ jobs:
           OATH_ADMISSION_KEY_B64: ${{ secrets.OATH_ADMISSION_ED25519_KEY_B64 }}
           OATH_ADMISSION_KEY_ID: ${{ vars.OATH_ADMISSION_KEY_ID }}
           OATH_DURABLE_STATE_DIR: ${{ vars.OATH_DURABLE_STATE_DIR }}
+          ATTEST_RC: ${{ steps.attest.outputs.exit_code }}
         run: |
           set -euo pipefail
           umask 077
@@ -307,7 +338,10 @@ jobs:
           if [ -n "${OATH_ADMISSION_KEY_B64}" ]; then
             printf '%s' "$OATH_ADMISSION_KEY_B64" | base64 -d > .oath-run/keys/admission.pem
             chmod 0600 .oath-run/keys/admission.pem
-            RECEIPT_ARGS=(--out-receipt .oath-run/admission-receipt.dsse.json --receipt-key .oath-run/keys/admission.pem --receipt-key-id "${OATH_ADMISSION_KEY_ID:-ci-gate}")
+            RECEIPT_ARGS=(--out-receipt .oath-run/admission-receipt.dsse.json --receipt-key .oath-run/keys/admission.pem)
+            if [ -n "${OATH_ADMISSION_KEY_ID}" ]; then
+              RECEIPT_ARGS+=(--receipt-key-id "$OATH_ADMISSION_KEY_ID")
+            fi
           else
             RECEIPT_ARGS=(--out-receipt .oath-run/admission-receipt.unsigned.json)
           fi
@@ -316,6 +350,7 @@ jobs:
             mkdir -p -m 0700 "${OATH_DURABLE_STATE_DIR}/audit"
             AUDIT_ARGS=(--audit-dir "${OATH_DURABLE_STATE_DIR}/audit")
           fi
+          set +e
           ./bin/oath gate \
             --mode B2 \
             --repo . \
@@ -333,6 +368,21 @@ jobs:
             "${RECEIPT_ARGS[@]}" \
             --out-eval .oath-run/gate-eval.json \
             --json
+          GATE_RC=$?
+          set -e
+          # Fail closed with normative precedence: preserve policy_violation (5) from
+          # attest over inconclusive (2) from gate when attest failed without an outcome,
+          # and never allow a failing attest step to pass even if gate returned 0.
+          if [ "${ATTEST_RC:-0}" -eq 5 ] && [ "$GATE_RC" -ne 5 ]; then
+            exit 5
+          fi
+          if [ "$GATE_RC" -ne 0 ]; then
+            exit "$GATE_RC"
+          fi
+          if [ "${ATTEST_RC:-1}" -ne 0 ]; then
+            echo "error: attest exited ${ATTEST_RC}; refusing to proceed to publish" >&2
+            exit "$ATTEST_RC"
+          fi
 
       - name: Publish exact C via GitHub updateRefs (strictly opt-in after provider qualification + durable state)
         if: ${{ success() && vars.OATH_ENABLE_B2_PUBLISH == 'true' }}

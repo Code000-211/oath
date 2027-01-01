@@ -77,6 +77,7 @@ jobs:
 
       - name: Classify transition and run B1 observation gate (zero candidate execution)
         env:
+          EVENT_NAME: ${{ github.event_name }}
           BASE_SHA: ${{ github.event.pull_request.base.sha || github.event.before }}
           CAND_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
           BASE_REF: ${{ github.event.pull_request.base.ref || github.ref_name }}
@@ -100,6 +101,15 @@ jobs:
             exit "$classify_rc"
           fi
 
+          # On retrospective post-push B1 observation, refs/heads/<base> has already
+          # advanced to CAND_SHA; pin --live-head to BASE_SHA strictly for push events
+          # so B1 observes the actual transition instead of short-circuiting as stale.
+          # On pull_request events, omit --live-head so genuine staleness is reported.
+          LIVE_HEAD_ARGS=()
+          if [ "$EVENT_NAME" = "push" ]; then
+            LIVE_HEAD_ARGS=(--live-head "$BASE_SHA")
+          fi
+
           set +e
           ./bin/oath gate \
             --mode B1 \
@@ -107,6 +117,7 @@ jobs:
             --ref "refs/heads/${BASE_REF}" \
             --base "$BASE_SHA" \
             --candidate "$CAND_SHA" \
+            "${LIVE_HEAD_ARGS[@]}" \
             --no-cache \
             --out-eval .oath-run/observe-eval.json \
             --json

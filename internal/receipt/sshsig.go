@@ -37,6 +37,16 @@ func GenerateEd25519Keypair() (ed25519.PublicKey, ed25519.PrivateKey, string, er
 	return pub, priv, line, nil
 }
 
+// FormatOpenSSHPublicKey formats an Ed25519 public key into a canonical
+// OpenSSH ssh-ed25519 public key line suitable for allowed_signers verification.
+func FormatOpenSSHPublicKey(pub ed25519.PublicKey) (string, error) {
+	if len(pub) != ed25519.PublicKeySize {
+		return "", fmt.Errorf("invalid ed25519 public key size %d", len(pub))
+	}
+	wire := encodeSSHPublicKeyBlob(pub)
+	return sshKeyTypeEd255 + " " + base64.StdEncoding.EncodeToString(wire), nil
+}
+
 // ParseOpenSSHPublicKey parses an OpenSSH ssh-ed25519 public key line and
 // returns the Ed25519 public key and its lowercase hex SHA-256 key ID over the
 // SSH wire public key blob.

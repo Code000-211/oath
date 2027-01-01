@@ -3,6 +3,7 @@ package publish
 import (
 	"context"
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
@@ -658,14 +659,19 @@ func TestDurableEvaluationHistoryAndReadOnlySnapshot_R43_R52(t *testing.T) {
 		t.Fatalf("RecordEvaluation policy_violation: %v", err)
 	}
 
-	// R52: Raw binding-store.json on disk must NEVER contain any policy_violation secrets!
+	// R52: Raw binding-store.json AND append-only .evals.jsonl on disk must NEVER contain any policy_violation secrets!
 	rawStore, err := os.ReadFile(storePath)
 	if err != nil {
 		t.Fatalf("read storePath: %v", err)
 	}
+	rawJournal, err := os.ReadFile(EvaluationJournalPath(storePath))
+	if err != nil {
+		t.Fatalf("read eval journal: %v", err)
+	}
+	combinedDisk := string(rawStore) + "\n" + string(rawJournal)
 	for _, secret := range []string{"LEAKED_CASE_SECRET", "LEAKED_PATH_SECRET", "LEAKED_TOKEN_SECRET", "LEAKED_OB_SECRET", "LEAKED_DETAIL_SECRET"} {
-		if strings.Contains(string(rawStore), secret) {
-			t.Fatalf("R52 REGRESSION: binding-store.json leaked %q!", secret)
+		if strings.Contains(combinedDisk, secret) {
+			t.Fatalf("R52 REGRESSION: binding store/journal leaked %q!", secret)
 		}
 	}
 
@@ -755,5 +761,107 @@ func TestDurableEvaluationHistoryAndReadOnlySnapshot_R43_R52(t *testing.T) {
 	}
 	if _, err := NewBindingStore(tamperedPath); err == nil {
 		t.Fatal("P2-P2-2 REGRESSION: NewBindingStore accepted tampered StatusEligible inside evaluations")
+	}
+
+	// Symlinked .evals.jsonl journal AND tampered StatusEligible in .evals.jsonl rejected fail-closed!
+	jDir := t.TempDir()
+	jStore := filepath.Join(jDir, "bs.json")
+	if err := os.WriteFile(jStore, []byte(`{"schema_version":"oath.binding-store/v1","bindings":{},"evaluations":{}}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(storePath, EvaluationJournalPath(jStore)); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := LoadBindingStoreSnapshot(jStore); err == nil {
+		t.Fatal("expected LoadBindingStoreSnapshot to reject symlink evaluation journal")
+	}
+	_ = os.Remove(EvaluationJournalPath(jStore))
+	if err := os.WriteFile(EvaluationJournalPath(jStore), []byte(`{"schema_version":"oath.gate-evaluation/v1","eval_id":"e1","project_id":"p","target_ref":"refs/heads/main","base_commit":"b","candidate_commit":"c","status":"eligible","reason_code":"ok"}`+"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := LoadBindingStoreSnapshot(jStore); err == nil {
+		t.Fatal("expected LoadBindingStoreSnapshot to reject tampered StatusEligible in evaluation journal")
+	}
+
+	// P3-P2-2: Unsupported schema_version in binding-store.json MUST return StatusPolicyViolation from BOTH NewBindingStore and LoadBindingStoreSnapshot!
+	badVerPath := filepath.Join(t.TempDir(), "bad-ver.json")
+	if err := os.WriteFile(badVerPath, []byte(`{"schema_version":"oath.binding-store/v999","bindings":{},"evaluations":{}}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	var verGE *oath.GateError
+	if _, err := NewBindingStore(badVerPath); !errors.As(err, &verGE) || verGE.Status != oath.StatusPolicyViolation {
+		t.Fatalf("P3-P2-2 REGRESSION: NewBindingStore on unsupported schema_version expected StatusPolicyViolation, got %v", err)
+	}
+	verGE = nil
+	if _, _, err := LoadBindingStoreSnapshot(badVerPath); !errors.As(err, &verGE) || verGE.Status != oath.StatusPolicyViolation {
+		t.Fatalf("P3-P2-2 REGRESSION: LoadBindingStoreSnapshot on unsupported schema_version expected StatusPolicyViolation, got %v", err)
+	}
+}
+
+func TestBindingStore_O1AppendJournal200Evaluations(t *testing.T) {
+	dir := t.TempDir()
+	storePath := filepath.Join(dir, "bindings.json")
+	store, err := NewBindingStore(storePath)
+	if err != nil {
+		t.Fatalf("NewBindingStore: %v", err)
+	}
+
+	baseT := time.Date(2027, 1, 1, 12, 0, 0, 0, time.UTC)
+	for i := 0; i < 200; i++ {
+		if err := store.RecordEvaluation(&oath.GateEvaluation{
+			ProjectID:       "proj-oath",
+			TargetRef:       "refs/heads/main",
+			BaseCommit:      "base-0",
+			CandidateCommit: fmt.Sprintf("cand-%03d", i),
+			Status:          oath.StatusFailed,
+			ReasonCode:      oath.ReasonRequiredCaseFailed,
+			Findings:        []oath.DiagnosticFinding{{ReasonCode: oath.ReasonRequiredCaseFailed, CaseID: fmt.Sprintf("pkg/Test%03d", i)}},
+			EvaluatedAt:     baseT.Add(time.Duration(i) * time.Second),
+		}); err != nil {
+			t.Fatalf("RecordEvaluation #%d: %v", i, err)
+		}
+	}
+
+	// Main binding-store.json stays tiny (< 1 KiB); journal grows strictly O(N).
+	mainInfo, err := os.Stat(storePath)
+	if err != nil {
+		t.Fatalf("stat binding-store.json: %v", err)
+	}
+	if mainInfo.Size() > 1024 {
+		t.Fatalf("expected tiny binding-store.json (<=1 KiB), got %d bytes (evaluations duplicated into main JSON?)", mainInfo.Size())
+	}
+	journalInfo, err := os.Stat(EvaluationJournalPath(storePath))
+	if err != nil {
+		t.Fatalf("stat evals journal: %v", err)
+	}
+	if journalInfo.Size() == 0 || journalInfo.Size() > 256*1024 {
+		t.Fatalf("unexpected journal size for 200 evaluations: %d bytes", journalInfo.Size())
+	}
+
+	// Verify BindEligible rewrites binding-store.json cleanly WITHOUT duplicating the 200 journaled evals!
+	future := time.Now().UTC().Add(time.Hour)
+	rec := makeEligibleReceipt("refs/heads/main", "base-0", "cand-000", "view-0", 1, &future)
+	dig := mustCanonicalDigest(t, rec)
+	key := oath.ReceiptBindingKey{ProjectID: "proj-oath", TargetRef: "refs/heads/main", BaseCommit: "base-0", CandidateCommit: "cand-000"}
+	if _, created, err := store.BindEligible(key, rec, dig); err != nil || !created {
+		t.Fatalf("BindEligible after 200 evaluations failed: created=%v err=%v", created, err)
+	}
+
+	// Strictly read-only LoadBindingStoreSnapshot on 0500 dir reads all 200 evaluations + 1 binding with zero duplicates!
+	_ = os.Remove(storePath + ".lock")
+	if err := os.Chmod(dir, 0o500); err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = os.Chmod(dir, 0o700) }()
+
+	evals, bindings, err := LoadBindingStoreSnapshot(storePath)
+	if err != nil {
+		t.Fatalf("LoadBindingStoreSnapshot: %v", err)
+	}
+	if len(evals) != 200 || len(bindings) != 1 {
+		t.Fatalf("expected 200 evaluations and 1 binding (zero duplicates), got evals=%d bindings=%d", len(evals), len(bindings))
+	}
+	if evals[0].CandidateCommit != "cand-000" || evals[199].CandidateCommit != "cand-199" {
+		t.Fatalf("chronological ordering broken: first=%s last=%s", evals[0].CandidateCommit, evals[199].CandidateCommit)
 	}
 }

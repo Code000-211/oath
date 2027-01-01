@@ -3,6 +3,7 @@ package runner
 import (
 	"context"
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
@@ -935,5 +936,76 @@ func TestGroupScheduler_RogueWorkerPostSealAndPersistence(t *testing.T) {
 	}
 	if _, err := NewPersistentGroupScheduler(filepath.Join(symParent, "new-sched.json"), 1, 2); err == nil {
 		t.Fatal("P2-P0-1 REGRESSION: NewPersistentGroupScheduler allowed symlinked ancestor")
+	}
+}
+
+func TestGroupScheduler_ActiveWorkerBudgetAllowsUnlimitedSequentialRuns(t *testing.T) {
+	statePath := filepath.Join(t.TempDir(), "scheduler.json")
+
+	// 1. Six sequential completed runs with GlobalWorkerBudget=4 MUST ALL SUCCEED
+	//    (completed jobs release active worker slots instead of permanently wedging the scheduler).
+	for i := 1; i <= 6; i++ {
+		ps, err := NewPersistentGroupScheduler(statePath, 1, 4)
+		if err != nil {
+			t.Fatalf("open scheduler run %d: %v", i, err)
+		}
+		key := GroupKey{
+			ProjectID:            "proj-budget",
+			EffectiveInputDigest: fmt.Sprintf("sha256:seq-%d", i),
+			Profile:              "go-core",
+			Purpose:              "contract",
+			Group:                "grp-main",
+		}
+		runID := fmt.Sprintf("run-seq-%d", i)
+		if _, dup, err := ps.Plan(key, runID, "verifier"); err != nil || dup {
+			t.Fatalf("sequential run #%d with budget=4 failed: dup=%v err=%v", i, dup, err)
+		}
+		if err := ps.CompleteAttempt(key, runID, &oath.RunResult{
+			RunID:               runID,
+			DomainVerdict:       oath.VerdictPass,
+			StreamClosedCleanly: true,
+			ExecutionError:      oath.NullExecutionError(),
+		}); err != nil {
+			t.Fatalf("complete sequential run #%d: %v", i, err)
+		}
+		if gotActive := ps.ActiveWorkers(); gotActive != 0 {
+			t.Fatalf("expected 0 active workers after completion #%d, got %d", i, gotActive)
+		}
+	}
+
+	// 2. Four concurrently active (in-flight) workers MUST still enforce GlobalWorkerBudget=4,
+	//    blocking a 5th concurrent worker until one completes!
+	ps, err := NewPersistentGroupScheduler(statePath, 1, 4)
+	if err != nil {
+		t.Fatalf("reopen scheduler: %v", err)
+	}
+	if ps.WorkersUsed() != 6 {
+		t.Fatalf("expected cumulative WorkersUsed=6, got %d", ps.WorkersUsed())
+	}
+	for i := 1; i <= 4; i++ {
+		k := GroupKey{ProjectID: "proj-budget", EffectiveInputDigest: fmt.Sprintf("sha256:conc-%d", i), Profile: "go-core", Purpose: "contract", Group: "grp-main"}
+		if _, _, err := ps.Plan(k, fmt.Sprintf("run-conc-%d", i), "verifier"); err != nil {
+			t.Fatalf("concurrent plan #%d failed: %v", i, err)
+		}
+	}
+	if ps.ActiveWorkers() != 4 {
+		t.Fatalf("expected ActiveWorkers=4, got %d", ps.ActiveWorkers())
+	}
+	k5 := GroupKey{ProjectID: "proj-budget", EffectiveInputDigest: "sha256:conc-5", Profile: "go-core", Purpose: "contract", Group: "grp-main"}
+	if _, _, err := ps.Plan(k5, "run-conc-5", "verifier"); err == nil {
+		t.Fatal("expected 5th concurrent in-flight worker to be blocked by GlobalWorkerBudget=4")
+	}
+
+	// Completing conc-1 frees a slot so conc-5 succeeds immediately!
+	k1 := GroupKey{ProjectID: "proj-budget", EffectiveInputDigest: "sha256:conc-1", Profile: "go-core", Purpose: "contract", Group: "grp-main"}
+	if err := ps.CompleteAttempt(k1, "run-conc-1", &oath.RunResult{
+		RunID:          "run-conc-1",
+		DomainVerdict:  oath.VerdictPass,
+		ExecutionError: oath.NullExecutionError(),
+	}); err != nil {
+		t.Fatalf("complete conc-1: %v", err)
+	}
+	if _, _, err := ps.Plan(k5, "run-conc-5", "verifier"); err != nil {
+		t.Fatalf("expected conc-5 to succeed after conc-1 freed a slot: %v", err)
 	}
 }

@@ -810,6 +810,50 @@ func ComputeSourceManifestDigest(m *oath.SourceManifest) (string, error) {
 	return digest, nil
 }
 
+// ComputeTreeContentDigest produces a commit-SHA-independent canonical SHA-256
+// over schema_version, tree_oid, and canonical entries (omitting commit_oid).
+// Used strictly for R44 persistent domain-failure identity so amending/rebasing
+// a commit with identical tree & inputs cannot erase a genuine failure, while
+// positive evidence remains bound to ComputeSourceManifestDigest (R45).
+func ComputeTreeContentDigest(m *oath.SourceManifest) (string, error) {
+	if m == nil {
+		return "", fmt.Errorf("gitplumb: source manifest must not be nil")
+	}
+	type canonicalEntry struct {
+		PathBase64   string `json:"path_base64"`
+		GitMode      string `json:"git_mode"`
+		ObjectType   string `json:"object_type"`
+		SHA256       string `json:"sha256"`
+		SubmoduleOID string `json:"submodule_oid,omitempty"`
+		LFSPointer   bool   `json:"lfs_pointer,omitempty"`
+	}
+	type canonicalTreeContent struct {
+		Entries       []canonicalEntry `json:"entries"`
+		SchemaVersion string           `json:"schema_version"`
+		TreeOID       string           `json:"tree_oid"`
+	}
+	ct := canonicalTreeContent{
+		Entries:       make([]canonicalEntry, len(m.Entries)),
+		SchemaVersion: m.SchemaVersion,
+		TreeOID:       m.TreeOID,
+	}
+	for i, e := range m.Entries {
+		ct.Entries[i] = canonicalEntry{
+			PathBase64:   e.PathBase64,
+			GitMode:      e.GitMode,
+			ObjectType:   e.ObjectType,
+			SHA256:       e.SHA256,
+			SubmoduleOID: e.SubmoduleOID,
+			LFSPointer:   e.LFSPointer,
+		}
+	}
+	digest, err := receipt.SHA256Canonical(ct)
+	if err != nil {
+		return "", fmt.Errorf("gitplumb: canonical tree content digest: %w", err)
+	}
+	return digest, nil
+}
+
 func (c *Client) DiffTree(ctx context.Context, baseOID, candOID string) ([]oath.GitDiffEntry, error) {
 	baseTree, err := c.RevParse(ctx, baseOID+"^{tree}")
 	if err != nil {

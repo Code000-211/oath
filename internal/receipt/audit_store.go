@@ -377,3 +377,59 @@ func readAuditFileNoFollow(path string, maxBytes int64) ([]byte, error) {
 	}
 	return data, nil
 }
+
+func isSafePrivateJSONFilename(name string) bool {
+	if name == "" || strings.ContainsAny(name, `/\`) || name == "." || name == ".." || !strings.HasSuffix(name, ".json") {
+		return false
+	}
+	for i := 0; i < len(name); i++ {
+		c := name[i]
+		ok := (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '-' || c == '_' || c == '.'
+		if !ok {
+			return false
+		}
+	}
+	return true
+}
+
+// WritePrivateJSONFile atomically writes a 0600 JSON file inside a verified
+// owner-only 0700 directory (root-down symlink-free, non-sticky world-writable
+// ancestor rejection) for R52/R62 private state such as verified outcome caches.
+func WritePrivateJSONFile(dir, filename string, data []byte) error {
+	if !isSafePrivateJSONFilename(filename) {
+		return oath.NewGateError(oath.StatusPolicyViolation, oath.ReasonInvalidSignatureOrSchema, fmt.Sprintf("invalid private filename %q", filename), false, nil)
+	}
+	safeDir, err := ensurePrivateAuditDir(dir)
+	if err != nil {
+		return err
+	}
+	return writeAuditFileAtomic(filepath.Join(safeDir, filename), data)
+}
+
+// ReadPrivateJSONFile reads a regular non-symlink JSON file from an existing
+// verified owner-only 0700 directory using O_NOFOLLOW (R52/R62).
+// Returns os.ErrNotExist when either the directory or file does not yet exist.
+func ReadPrivateJSONFile(dir, filename string, maxBytes int64) ([]byte, error) {
+	if !isSafePrivateJSONFilename(filename) {
+		return nil, oath.NewGateError(oath.StatusPolicyViolation, oath.ReasonInvalidSignatureOrSchema, fmt.Sprintf("invalid private filename %q", filename), false, nil)
+	}
+	if err := ValidateAuditDirPath(dir); err != nil {
+		return nil, err
+	}
+	absDir, err := filepath.Abs(strings.TrimSpace(dir))
+	if err != nil {
+		return nil, oath.NewGateError(oath.StatusPolicyViolation, oath.ReasonPolicyViolation, fmt.Sprintf("resolve private dir %q: %v", dir, err), false, err)
+	}
+	if _, lErr := os.Lstat(absDir); errors.Is(lErr, os.ErrNotExist) {
+		return nil, os.ErrNotExist
+	}
+	safeDir, err := verifyExistingPrivateAuditDir(absDir)
+	if err != nil {
+		return nil, err
+	}
+	target := filepath.Join(safeDir, filename)
+	if _, lErr := os.Lstat(target); errors.Is(lErr, os.ErrNotExist) {
+		return nil, os.ErrNotExist
+	}
+	return readAuditFileNoFollow(target, maxBytes)
+}
