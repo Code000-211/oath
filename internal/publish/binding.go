@@ -23,9 +23,10 @@ import (
 )
 
 const (
-	bindingStoreSchemaVersion          = "oath.binding-store/v1"
-	maxBindingStoreFileBytes           = 64 << 20
-	maxEvaluationJournalTailCheckBytes = 256 << 10
+	bindingStoreSchemaVersion              = "oath.binding-store/v1"
+	maxBindingStoreFileBytes               = 64 << 20
+	initialEvaluationJournalTailChunkBytes = 4 << 10
+	maxEvaluationJournalTailChunkBytes     = 64 << 10
 )
 
 // BindingKeyString returns an unambiguous canonical string key for a ReceiptBindingKey.
@@ -207,10 +208,11 @@ func EvaluationJournalPath(storePath string) string {
 // Test-only atomic counters to verify O(1) read behavior without altering
 // production persistence semantics.
 var (
-	bindingMainReadsForTest    int64
-	bindingJournalReadsForTest int64
-	bindingReadHooksMu         sync.Mutex
-	bindingReadHooksEnabled    bool
+	bindingMainReadsForTest     int64
+	bindingJournalReadsForTest  int64
+	bindingTailReadBytesForTest int64
+	bindingReadHooksMu          sync.Mutex
+	bindingReadHooksEnabled     bool
 )
 
 func recordMainStoreRead() {
@@ -225,6 +227,14 @@ func recordEvalJournalRead() {
 	bindingReadHooksMu.Lock()
 	if bindingReadHooksEnabled {
 		bindingJournalReadsForTest++
+	}
+	bindingReadHooksMu.Unlock()
+}
+
+func recordEvalTailReadBytes(n int64) {
+	bindingReadHooksMu.Lock()
+	if bindingReadHooksEnabled {
+		bindingTailReadBytesForTest += n
 	}
 	bindingReadHooksMu.Unlock()
 }
@@ -302,33 +312,48 @@ func readEvaluationJournal(storePath string) (map[string][]oath.GateEvaluation, 
 	return out, true, nil
 }
 
-// validateEvaluationJournalTail performs an O(1) bounded tail check (at most
-// maxEvaluationJournalTailCheckBytes via ReadAt) on an already-open journal fd
-// under the exclusive store lock BEFORE appending a new record. It verifies that
-// the journal ends on a complete newline-delimited, schema-valid non-eligible
-// GateEvaluation record, preserving any valid prefix untouched if an interrupted
-// write left an incomplete or corrupt tail.
+func readExactAt(f *os.File, buf []byte, offset int64) error {
+	var done int
+	for done < len(buf) {
+		n, err := f.ReadAt(buf[done:], offset+int64(done))
+		if n > 0 {
+			done += n
+			recordEvalTailReadBytes(int64(n))
+		}
+		if err != nil {
+			if errors.Is(err, io.EOF) && done == len(buf) {
+				return nil
+			}
+			return err
+		}
+		if n == 0 {
+			return io.ErrUnexpectedEOF
+		}
+	}
+	return nil
+}
+
+// validateEvaluationJournalTail locates and validates ONLY the final record of an
+// already-open journal fd under the exclusive store lock BEFORE appending a new
+// record. It starts with a small 4 KiB backward read and extends backward only
+// until the preceding '\n' delimiter or file start (never rescanning earlier
+// records), preserving any valid prefix untouched if an interrupted write left
+// an incomplete or corrupt tail and supporting arbitrarily large valid records
+// up to maxBindingStoreFileBytes.
 func validateEvaluationJournalTail(f *os.File, size int64, journalPath string) error {
 	if size == 0 {
 		return nil
 	}
-	winSize := int64(maxEvaluationJournalTailCheckBytes)
-	offset := int64(0)
-	if size > winSize {
-		offset = size - winSize
-	} else {
-		winSize = size
+
+	firstStart := size - int64(initialEvaluationJournalTailChunkBytes)
+	if firstStart < 0 {
+		firstStart = 0
 	}
-	buf := make([]byte, winSize)
-	n, err := f.ReadAt(buf, offset)
-	if err != nil && !errors.Is(err, io.EOF) {
+	firstBuf := make([]byte, size-firstStart)
+	if err := readExactAt(f, firstBuf, firstStart); err != nil {
 		return err
 	}
-	buf = buf[:n]
-	if len(buf) == 0 {
-		return nil
-	}
-	if buf[len(buf)-1] != '\n' {
+	if firstBuf[len(firstBuf)-1] != '\n' {
 		return oath.NewGateError(
 			oath.StatusPolicyViolation,
 			oath.ReasonInvalidSignatureOrSchema,
@@ -337,35 +362,99 @@ func validateEvaluationJournalTail(f *os.File, size int64, journalPath string) e
 			nil,
 		)
 	}
-	// Strip trailing newlines to inspect the final non-empty record boundary.
-	trimmed := bytes.TrimRight(buf, "\r\n")
-	if len(trimmed) == 0 {
-		if offset == 0 {
-			return nil
+
+	// Fast path: typical small record whose preceding delimiter (or file start)
+	// sits inside the initial 4 KiB tail chunk — zero additional reads!
+	trimmedFirst := bytes.TrimRight(firstBuf, "\r\n")
+	if len(trimmedFirst) > 0 {
+		if prevNL := bytes.LastIndexByte(trimmedFirst, '\n'); prevNL >= 0 {
+			return validateJournalTailRecord(bytes.TrimSpace(trimmedFirst[prevNL+1:]), journalPath)
 		}
+		if firstStart == 0 {
+			return validateJournalTailRecord(bytes.TrimSpace(trimmedFirst), journalPath)
+		}
+	} else if firstStart == 0 {
+		// File contains only blank newlines.
+		return nil
+	}
+
+	// General path: step backward with bounded growing chunks (up to 64 KiB/step)
+	// to locate the exact [lineStart, lineEnd) byte range of the final non-empty record.
+	var (
+		lineEnd   int64 = -1
+		lineStart int64 = -1
+		curEnd    int64 = firstStart
+		chunkSize int64 = int64(initialEvaluationJournalTailChunkBytes) * 2
+	)
+	if len(trimmedFirst) > 0 {
+		lineEnd = firstStart + int64(len(trimmedFirst))
+	}
+
+	for curEnd > 0 && lineStart < 0 {
+		curStart := curEnd - chunkSize
+		if curStart < 0 {
+			curStart = 0
+		}
+		buf := make([]byte, curEnd-curStart)
+		if err := readExactAt(f, buf, curStart); err != nil {
+			return err
+		}
+		if lineEnd < 0 {
+			trimmed := bytes.TrimRight(buf, "\r\n")
+			if len(trimmed) > 0 {
+				lineEnd = curStart + int64(len(trimmed))
+				if prevNL := bytes.LastIndexByte(trimmed, '\n'); prevNL >= 0 {
+					lineStart = curStart + int64(prevNL) + 1
+					break
+				}
+			}
+		} else {
+			if prevNL := bytes.LastIndexByte(buf, '\n'); prevNL >= 0 {
+				lineStart = curStart + int64(prevNL) + 1
+				break
+			}
+		}
+		curEnd = curStart
+		if chunkSize < int64(maxEvaluationJournalTailChunkBytes) {
+			chunkSize *= 2
+			if chunkSize > int64(maxEvaluationJournalTailChunkBytes) {
+				chunkSize = int64(maxEvaluationJournalTailChunkBytes)
+			}
+		}
+	}
+
+	if lineEnd < 0 {
+		// Entire file consists only of blank newlines.
+		return nil
+	}
+	if lineStart < 0 {
+		lineStart = 0
+	}
+	lineLen := lineEnd - lineStart
+	if lineLen <= 0 || lineLen > maxBindingStoreFileBytes {
 		return oath.NewGateError(
 			oath.StatusPolicyViolation,
 			oath.ReasonInvalidSignatureOrSchema,
-			fmt.Sprintf("evaluation journal %q trailing window contains no complete record boundary", journalPath),
+			fmt.Sprintf("evaluation journal %q trailing record has invalid length %d", journalPath, lineLen),
 			false,
 			nil,
 		)
 	}
-	prevNL := bytes.LastIndexByte(trimmed, '\n')
+
 	var lastLine []byte
-	if prevNL >= 0 {
-		lastLine = bytes.TrimSpace(trimmed[prevNL+1:])
-	} else if offset == 0 {
-		lastLine = bytes.TrimSpace(trimmed)
+	if lineStart >= firstStart {
+		lastLine = bytes.TrimSpace(firstBuf[lineStart-firstStart : lineEnd-firstStart])
 	} else {
-		return oath.NewGateError(
-			oath.StatusPolicyViolation,
-			oath.ReasonInvalidSignatureOrSchema,
-			fmt.Sprintf("evaluation journal %q trailing record exceeds %d-byte bounded tail check", journalPath, maxEvaluationJournalTailCheckBytes),
-			false,
-			nil,
-		)
+		rawLine := make([]byte, lineLen)
+		if err := readExactAt(f, rawLine, lineStart); err != nil {
+			return err
+		}
+		lastLine = bytes.TrimSpace(rawLine)
 	}
+	return validateJournalTailRecord(lastLine, journalPath)
+}
+
+func validateJournalTailRecord(lastLine []byte, journalPath string) error {
 	var tailEv oath.GateEvaluation
 	if decErr := receipt.DecodeStrictJSON(lastLine, &tailEv); decErr != nil {
 		return oath.NewGateError(

@@ -1277,4 +1277,201 @@ func TestBindingStore_InterruptedTailAndProjected64MiBSizeLimit(t *testing.T) {
 			t.Fatalf("expected all %d prior records readable after rejected overflow, got %d", wantTotalRecords, len(evals))
 		}
 	})
+
+	// 4. Boundary lengths (262,143 / 262,144 / 262,145 bytes incl. LF) AND large 3,000-finding
+	//    (~327 KiB) pre-upgrade record preceded by a small record, followed by reopen + small append,
+	//    PLUS verifying small appends read <= 4 KiB in the tail check!
+	t.Run("LargeValidTailBoundariesAndSmall4KiBTailRead", func(t *testing.T) {
+		buildExactLengthEval := func(t *testing.T, targetLen int, cand string, ts time.Time) *oath.GateEvaluation {
+			t.Helper()
+			// Pack findings close to targetLen, leaving ~250 bytes of slack in finding[0].Counterexample
+			// (which stays well under SanitizePeerFinding's 512-byte counterexample cap) to hit exact byte length!
+			ev := &oath.GateEvaluation{
+				SchemaVersion:   oath.SchemaVersionGateEvaluation,
+				EvalID:          "eval-exact-" + cand,
+				ProjectID:       "proj-oath",
+				TargetRef:       "refs/heads/main",
+				BaseCommit:      "base-0",
+				CandidateCommit: cand,
+				Status:          oath.StatusFailed,
+				ReasonCode:      oath.ReasonRequiredCaseFailed,
+				Findings: []oath.DiagnosticFinding{{
+					ReasonCode:     oath.ReasonRequiredCaseFailed,
+					CaseID:         "pkg/TestPad0",
+					Counterexample: strings.Repeat("p", 200),
+				}},
+				EvaluatedAt: ts,
+			}
+			marshalLen := func(e *oath.GateEvaluation) int {
+				san := receipt.SanitizeGateEvaluation(*e)
+				b, err := json.Marshal(san)
+				if err != nil {
+					t.Fatal(err)
+				}
+				return len(b) + 1 // including trailing '\n'
+			}
+			baseLen := marshalLen(ev)
+			ev.Findings = append(ev.Findings, oath.DiagnosticFinding{
+				ReasonCode:     oath.ReasonRequiredCaseFailed,
+				CaseID:         fmt.Sprintf("pkg/TestCase%05d", 1),
+				Counterexample: strings.Repeat("x", 150),
+			})
+			oneMoreLen := marshalLen(ev)
+			perFinding := oneMoreLen - baseLen
+			idx := 2
+			if perFinding > 0 && targetLen-oneMoreLen > 240 {
+				batch := (targetLen - oneMoreLen - 240) / perFinding
+				for i := 0; i < batch; i++ {
+					ev.Findings = append(ev.Findings, oath.DiagnosticFinding{
+						ReasonCode:     oath.ReasonRequiredCaseFailed,
+						CaseID:         fmt.Sprintf("pkg/TestCase%05d", idx),
+						Counterexample: strings.Repeat("x", 150),
+					})
+					idx++
+				}
+			}
+			for marshalLen(ev)+240 < targetLen {
+				ev.Findings = append(ev.Findings, oath.DiagnosticFinding{
+					ReasonCode:     oath.ReasonRequiredCaseFailed,
+					CaseID:         fmt.Sprintf("pkg/TestCase%05d", idx),
+					Counterexample: strings.Repeat("x", 150),
+				})
+				idx++
+			}
+			delta := targetLen - marshalLen(ev)
+			newPadLen := 200 + delta
+			if newPadLen < 1 || newPadLen > 480 {
+				t.Fatalf("unable to hit exact length %d (delta=%d, newPadLen=%d)", targetLen, delta, newPadLen)
+			}
+			ev.Findings[0].Counterexample = strings.Repeat("p", newPadLen)
+			if got := marshalLen(ev); got != targetLen {
+				t.Fatalf("exact length mismatch: got %d, want %d", got, targetLen)
+			}
+			return ev
+		}
+
+		// Test exact 262,143 / 262,144 / 262,145 byte records preceded by a small record, then reopen + small append!
+		for _, boundaryLen := range []int{262143, 262144, 262145} {
+			dir := t.TempDir()
+			storePath := filepath.Join(dir, "bindings.json")
+			store, err := NewBindingStore(storePath)
+			if err != nil {
+				t.Fatalf("boundary %d NewBindingStore: %v", boundaryLen, err)
+			}
+			if err := store.RecordEvaluation(&oath.GateEvaluation{
+				ProjectID: "proj-oath", TargetRef: "refs/heads/main", BaseCommit: "base-0", CandidateCommit: "small-first",
+				Status: oath.StatusFailed, ReasonCode: oath.ReasonRequiredCaseFailed, EvaluatedAt: baseT,
+			}); err != nil {
+				t.Fatalf("boundary %d record #1: %v", boundaryLen, err)
+			}
+			jPath := EvaluationJournalPath(storePath)
+			fi1, err := os.Stat(jPath)
+			if err != nil {
+				t.Fatal(err)
+			}
+			exactEv := buildExactLengthEval(t, boundaryLen, fmt.Sprintf("cand-%d", boundaryLen), baseT.Add(time.Second))
+			if err := store.RecordEvaluation(exactEv); err != nil {
+				t.Fatalf("boundary %d record #2: %v", boundaryLen, err)
+			}
+			fi2, err := os.Stat(jPath)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if gotRecordBytes := int(fi2.Size() - fi1.Size()); gotRecordBytes != boundaryLen {
+				t.Fatalf("boundary %d written record bytes=%d, want %d", boundaryLen, gotRecordBytes, boundaryLen)
+			}
+
+			reopened, err := NewBindingStore(storePath)
+			if err != nil {
+				t.Fatalf("boundary %d reopen: %v", boundaryLen, err)
+			}
+			if err := reopened.RecordEvaluation(&oath.GateEvaluation{
+				ProjectID: "proj-oath", TargetRef: "refs/heads/main", BaseCommit: "base-0", CandidateCommit: "small-after",
+				Status: oath.StatusFailed, ReasonCode: oath.ReasonRequiredCaseFailed, EvaluatedAt: baseT.Add(2 * time.Second),
+			}); err != nil {
+				t.Fatalf("boundary %d REGRESSION: small append after %d-byte record failed: %v", boundaryLen, boundaryLen, err)
+			}
+			evals, _, err := LoadBindingStoreSnapshot(storePath)
+			if err != nil || len(evals) != 3 {
+				t.Fatalf("boundary %d snapshot expected 3 records, got len=%d err=%v", boundaryLen, len(evals), err)
+			}
+		}
+
+		// Test large 3,000-finding (~327 KiB) record preceded by a small record, then reopen + small append,
+		// PLUS verify a subsequent small append reads <= 4 KiB in the tail check (not 256 KiB)!
+		dir := t.TempDir()
+		storePath := filepath.Join(dir, "bindings.json")
+		store, err := NewBindingStore(storePath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := store.RecordEvaluation(&oath.GateEvaluation{
+			ProjectID: "proj-oath", TargetRef: "refs/heads/main", BaseCommit: "base-0", CandidateCommit: "small-pre",
+			Status: oath.StatusFailed, ReasonCode: oath.ReasonRequiredCaseFailed, EvaluatedAt: baseT,
+		}); err != nil {
+			t.Fatal(err)
+		}
+		findings3000 := make([]oath.DiagnosticFinding, 3000)
+		for i := range findings3000 {
+			findings3000[i] = oath.DiagnosticFinding{
+				ReasonCode:     oath.ReasonRequiredCaseFailed,
+				CaseID:         fmt.Sprintf("pkg/suite/TestFinding%04d", i),
+				Counterexample: "mismatch_value_12345",
+			}
+		}
+		if err := store.RecordEvaluation(&oath.GateEvaluation{
+			ProjectID: "proj-oath", TargetRef: "refs/heads/main", BaseCommit: "base-0", CandidateCommit: "large-3000",
+			Status: oath.StatusFailed, ReasonCode: oath.ReasonRequiredCaseFailed, Findings: findings3000,
+			EvaluatedAt: baseT.Add(time.Second),
+		}); err != nil {
+			t.Fatalf("record 3000-finding evaluation: %v", err)
+		}
+		jPath := EvaluationJournalPath(storePath)
+		fiLarge, err := os.Stat(jPath)
+		if err != nil || fiLarge.Size() < 300*1024 {
+			t.Fatalf("expected >300 KiB journal after 3000-finding record, got %v err=%v", fiLarge, err)
+		}
+
+		reopened, err := NewBindingStore(storePath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := reopened.RecordEvaluation(&oath.GateEvaluation{
+			ProjectID: "proj-oath", TargetRef: "refs/heads/main", BaseCommit: "base-0", CandidateCommit: "small-post-1",
+			Status: oath.StatusFailed, ReasonCode: oath.ReasonRequiredCaseFailed, EvaluatedAt: baseT.Add(2 * time.Second),
+		}); err != nil {
+			t.Fatalf("REGRESSION: small append after 3000-finding (>300 KiB) record failed: %v", err)
+		}
+
+		// Now the final record is small (~300 bytes) -> next small append MUST read <= 4 KiB (NOT 256 KiB and 0 full scans)!
+		bindingReadHooksMu.Lock()
+		bindingReadHooksEnabled = true
+		bindingJournalReadsForTest = 0
+		bindingTailReadBytesForTest = 0
+		bindingReadHooksMu.Unlock()
+		defer func() {
+			bindingReadHooksMu.Lock()
+			bindingReadHooksEnabled = false
+			bindingReadHooksMu.Unlock()
+		}()
+
+		if err := reopened.RecordEvaluation(&oath.GateEvaluation{
+			ProjectID: "proj-oath", TargetRef: "refs/heads/main", BaseCommit: "base-0", CandidateCommit: "small-post-2",
+			Status: oath.StatusFailed, ReasonCode: oath.ReasonRequiredCaseFailed, EvaluatedAt: baseT.Add(3 * time.Second),
+		}); err != nil {
+			t.Fatalf("small append #2 after large record failed: %v", err)
+		}
+		bindingReadHooksMu.Lock()
+		jReads := bindingJournalReadsForTest
+		tailBytes := bindingTailReadBytesForTest
+		bindingReadHooksMu.Unlock()
+		if jReads != 0 || tailBytes > int64(initialEvaluationJournalTailChunkBytes) {
+			t.Fatalf("small append tail check expected jReads=0 and tailBytes<=%d, got jReads=%d tailBytes=%d", initialEvaluationJournalTailChunkBytes, jReads, tailBytes)
+		}
+
+		evals, _, err := LoadBindingStoreSnapshot(storePath)
+		if err != nil || len(evals) != 4 || len(evals[1].Findings) != 3000 {
+			t.Fatalf("expected 4 records with 3000 findings on record #2, got len=%d err=%v", len(evals), err)
+		}
+	})
 }
