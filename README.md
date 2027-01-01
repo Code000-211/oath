@@ -1,23 +1,51 @@
 # oath
 
-Language-agnostic, verification-native Git subcommand (`git oath`) and CI admission gate written in Pure Go (`CGO_ENABLED=0`, zero external dependencies).
+Language-agnostic, verification-native Git subcommand (`git oath` / `oath`) and CI admission gate written in **100% Pure Go stdlib** (`CGO_ENABLED=0`, zero external dependencies).
 
 Works directly over unmodified Git (`>= 2.38`) without forking Git or replacing your forge.
 
+## Architecture Highlights
+
+- **Zero External Dependencies:** Pure Go standard library (`go.mod` has zero `require` directives), producing single static binaries (`bin/oath`, symlinked as `bin/git-oath`, and `bin/oath-bench`).
+- **Cryptographic Attestation & Policy Enforcement:** RFC 8785 JCS canonicalization, strict exact-case JSON decoding (rejecting duplicate and case-colliding keys), OpenSSH `SSHSIG`, `in-toto` Statement v1 / DSSE v1 envelopes, global key revocations, role allowlists, and write-once `(project, ref, B, C)` admission receipt binding.
+- **Tier-2 Hermetic Sandboxing (`bwrap`):** Minimal explicit mount namespace, `--unshare-net`, `--cap-drop ALL`, read-only source inputs, private writable outputs, resource limits, and external DSSE signing strictly outside the sandbox.
+- **Forge & CI Integration:** GitHub (`User` vs `Org` capability probing, paginated PR review assignments bound to exact `HEAD` commit, GraphQL `updateRefs`), Forgejo (`fast-forward-only` exact-SHA merge with sole-parent enforcement), `git push --atomic --force-with-lease`, and SHA-pinned GitHub Actions workflows (`.github/workflows/oath-observe.yml`, `.github/workflows/oath-gate.yml`).
+- **Multi-Language Adapters:** `go test -json -count=1`, pinned JUnit XML dialects (`ctest`, `gtest`, `standard-v1`), `cargo-nextest` (`>= 0.9.80`), `pytest`, and a versioned SHA-256-verified `oath.adapter.stdio/v1` protocol.
+- **Formal Verification & Profiles:** Lean `>= 4.37.0` theorem & spec-declaration closure auditor, SMT UNSAT zero-hole proof replay (`Carcara`/`Ethos`) & Pure-Go `big.Int` SMT-LIB 2.7 SAT model evaluator, pre-locked sampled testing, model-to-implementation & release correspondence, spec-change graph closure & SMT-LIB 2.7 roundtrip query generator, `profiles/formal-design`, `profiles/micropi`, `profiles/project-rules`, and Tier-3 held-out evaluation.
+- **Phase 4 Scale Extensions:** Physically partitioned signed verifier result cache (`R62`), opt-in cross-job signed provenance (`R31`), multi-group fault-isolated execution & selective reuse (`R34`, `R35`), opt-in multi-assignment composition (`R40`), external signed regression-set pointers (`R10`), private-index local attempt checkpoints (`R61`), Mode C coordinated swarm writer (`R63`), bounded speculative stacks (`R64`), and paired order-rotated benchmarking (`cmd/oath-bench`).
+
 ## Commands
 
-- `git oath check [-- <selection>]` — Voluntary local advisory Fast Loop.
-- `git oath gate` — Promotion Gate evaluator (Observation mode `B1` / Protected `B2`).
-- `git oath probe` — Characterize target Git repo and publisher capabilities (Phase 0).
-- `git oath init` — Propose initial `.oath/policy.json` for human review (grants zero trust).
-- `git oath waive` — Create or validate a scoped, signed exception envelope.
+| Command | Description |
+| --- | --- |
+| `git oath check [--classify-only] [-- <pkgs>]` | Voluntary local advisory Fast Loop (Mode A) or non-cancellable diff classification (`--classify-only`). |
+| `git oath attest` | Execute candidate verification inside Tier-2 `bwrap` sandbox and emit a signed DSSE `VerifierOutcome`. |
+| `git oath gate` | Evaluate Promotion Gate (`B1` observation default; `B2` enforced admission with optional DSSE receipt signing). |
+| `git oath publish` | Publish a cryptographically verified DSSE `AdmissionReceipt` via local CAS or `--atomic-push`. |
+| `git oath attempt` | Capture, list, or rebuild local Git attempt checkpoints under `refs/oath/attempts/...`. |
+| `git oath formal` | Verify Lean 4.37+ audits, SMT UNSAT proofs / SAT models, and SMT-LIB 2.7 roundtrip queries. |
+| `git oath probe` | Characterize target Git repository and publisher capabilities (Phase 0). |
+| `git oath init` | Propose a starter `.oath/policy.json` for human review (grants zero trust). |
+| `git oath waive` | Sign or verify a detached, scoped Waiver DSSE envelope. |
 
 ## Build & Verify
 
 ```bash
+# Build static binaries (bin/oath, bin/git-oath, bin/oath-bench)
 make build
+
+# Run all 33 packages (CGO_ENABLED=0 and -race)
 make test
+make test-race
+
+# Run the complete 64/64 acceptance contract suite (R01–R64)
 make test-contract
+
+# Run §7 paired order-rotated benchmarks
+make bench
 ```
 
-See [docs/SPEC.md](docs/SPEC.md) for the frozen v3.5.1 normative specification and [tests/contract/scenarios.json](tests/contract/scenarios.json) for all 64 acceptance scenarios (`R01–R64`).
+## Specification & Acceptance Contract
+
+- Normative specification (v3.5.1 Frozen Baseline): [docs/SPEC.md](docs/SPEC.md)
+- Machine-readable 64-scenario acceptance contract (`R01–R64`): [tests/contract/scenarios.json](tests/contract/scenarios.json)
