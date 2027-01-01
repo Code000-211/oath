@@ -865,3 +865,134 @@ func TestBindingStore_O1AppendJournal200Evaluations(t *testing.T) {
 		t.Fatalf("chronological ordering broken: first=%s last=%s", evals[0].CandidateCommit, evals[199].CandidateCommit)
 	}
 }
+
+func TestBindingStore_NoRedundantJournalReadsOnGateAndPublishPaths(t *testing.T) {
+	dir := t.TempDir()
+	storePath := filepath.Join(dir, "bindings.json")
+	store, err := NewBindingStore(storePath)
+	if err != nil {
+		t.Fatalf("NewBindingStore: %v", err)
+	}
+	if err := store.MarkWaiverConsumed("w-used-1"); err != nil {
+		t.Fatalf("MarkWaiverConsumed: %v", err)
+	}
+	baseT := time.Date(2027, 1, 1, 12, 0, 0, 0, time.UTC)
+	for i := 0; i < 50; i++ {
+		if err := store.RecordEvaluation(&oath.GateEvaluation{
+			ProjectID:       "proj-oath",
+			TargetRef:       "refs/heads/main",
+			BaseCommit:      "base-0",
+			CandidateCommit: fmt.Sprintf("cand-%02d", i),
+			Status:          oath.StatusFailed,
+			ReasonCode:      oath.ReasonRequiredCaseFailed,
+			EvaluatedAt:     baseT.Add(time.Duration(i) * time.Second),
+		}); err != nil {
+			t.Fatalf("RecordEvaluation #%d: %v", i, err)
+		}
+	}
+
+	resetReadCounters := func() {
+		bindingReadHooksMu.Lock()
+		bindingReadHooksEnabled = true
+		bindingMainReadsForTest = 0
+		bindingJournalReadsForTest = 0
+		bindingReadHooksMu.Unlock()
+	}
+	getReadCounters := func() (int64, int64) {
+		bindingReadHooksMu.Lock()
+		defer bindingReadHooksMu.Unlock()
+		return bindingMainReadsForTest, bindingJournalReadsForTest
+	}
+	defer func() {
+		bindingReadHooksMu.Lock()
+		bindingReadHooksEnabled = false
+		bindingReadHooksMu.Unlock()
+	}()
+
+	// 1. Gate open path: NewBindingStore + LoadedConsumedWaivers reads binding-store.json ONCE and .evals.jsonl ZERO times!
+	resetReadCounters()
+	gateStore, err := NewBindingStore(storePath)
+	if err != nil {
+		t.Fatalf("reopen BindingStore: %v", err)
+	}
+	consumed := gateStore.LoadedConsumedWaivers()
+	if !consumed["w-used-1"] {
+		t.Fatalf("expected LoadedConsumedWaivers to contain w-used-1, got %+v", consumed)
+	}
+	mainReads, journalReads := getReadCounters()
+	if mainReads != 1 || journalReads != 0 {
+		t.Fatalf("gate open path expected mainReads=1 journalReads=0, got mainReads=%d journalReads=%d", mainReads, journalReads)
+	}
+
+	// 2. Refresh/publish/waiver/record paths MUST perform ZERO .evals.jsonl scans!
+	resetReadCounters()
+	if !gateStore.ConsumedWaivers()["w-used-1"] {
+		t.Fatal("expected ConsumedWaivers to contain w-used-1")
+	}
+	if !gateStore.IsWaiverConsumed("w-used-1") {
+		t.Fatal("expected IsWaiverConsumed(w-used-1)==true")
+	}
+	if err := gateStore.RecordEvaluation(&oath.GateEvaluation{
+		ProjectID:       "proj-opt",
+		TargetRef:       "refs/heads/main",
+		BaseCommit:      "base-0",
+		CandidateCommit: "cand-50",
+		Status:          oath.StatusFailed,
+		ReasonCode:      oath.ReasonRequiredCaseFailed,
+		EvaluatedAt:     baseT.Add(50 * time.Second),
+	}); err != nil {
+		t.Fatalf("RecordEvaluation #50: %v", err)
+	}
+	future := time.Now().UTC().Add(time.Hour)
+	rec := makeEligibleReceipt("refs/heads/main", "base-0", "cand-00", "view-opt", 1, &future)
+	dig := mustCanonicalDigest(t, rec)
+	key := oath.ReceiptBindingKey{ProjectID: "proj-oath", TargetRef: "refs/heads/main", BaseCommit: "base-0", CandidateCommit: "cand-00"}
+	if _, created, err := gateStore.BindEligible(key, rec, dig); err != nil || !created {
+		t.Fatalf("BindEligible: created=%v err=%v", created, err)
+	}
+	_, journalReads = getReadCounters()
+	if journalReads != 0 {
+		t.Fatalf("waiver/record/bind hot paths expected journalReads=0, got %d", journalReads)
+	}
+
+	// 3. History inspection (AllEvaluations & LoadBindingStoreSnapshot) reads .evals.jsonl ONCE and returns all 51 records!
+	resetReadCounters()
+	allEvals := gateStore.AllEvaluations()
+	if len(allEvals) != 51 {
+		t.Fatalf("expected 51 evaluations from AllEvaluations, got %d", len(allEvals))
+	}
+	_, journalReads = getReadCounters()
+	if journalReads != 1 {
+		t.Fatalf("AllEvaluations expected journalReads=1, got %d", journalReads)
+	}
+
+	resetReadCounters()
+	snapEvals, snapBindings, err := LoadBindingStoreSnapshot(storePath)
+	if err != nil || len(snapEvals) != 51 || len(snapBindings) != 1 {
+		t.Fatalf("LoadBindingStoreSnapshot: evals=%d bindings=%d err=%v", len(snapEvals), len(snapBindings), err)
+	}
+	_, journalReads = getReadCounters()
+	if journalReads != 1 {
+		t.Fatalf("LoadBindingStoreSnapshot expected journalReads=1, got %d", journalReads)
+	}
+
+	// 4. Symlinked .evals.jsonl MUST STILL fail closed immediately on NewBindingStore (O(1) Lstat, 0 journal reads)!
+	symDir := t.TempDir()
+	symStore := filepath.Join(symDir, "bs.json")
+	if err := os.WriteFile(symStore, []byte(`{"schema_version":"oath.binding-store/v1","bindings":{},"evaluations":{}}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(EvaluationJournalPath(storePath), EvaluationJournalPath(symStore)); err != nil {
+		t.Fatal(err)
+	}
+	resetReadCounters()
+	_, symErr := NewBindingStore(symStore)
+	var ge *oath.GateError
+	if !errors.As(symErr, &ge) || ge.Status != oath.StatusPolicyViolation || ge.ReasonCode != oath.ReasonEscapingSymlinkOrCollision {
+		t.Fatalf("NewBindingStore must reject symlink .evals.jsonl fail-closed, got %v", symErr)
+	}
+	_, journalReads = getReadCounters()
+	if journalReads != 0 {
+		t.Fatalf("symlink journal rejection should not scan journal bytes, got journalReads=%d", journalReads)
+	}
+}

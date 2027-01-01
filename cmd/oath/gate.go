@@ -242,7 +242,9 @@ func cmdGate(args []string, stdout, stderr io.Writer) int {
 				fmt.Sprintf("open --binding-store %q: %v", *bindingStorePath, err),
 			)
 		}
-		consumedWaiverIDs = bindingStore.ConsumedWaivers()
+		// Use the consumed-waiver snapshot already loaded by NewBindingStore without
+		// triggering a redundant disk read or scanning the append-only .evals.jsonl journal.
+		consumedWaiverIDs = bindingStore.LoadedConsumedWaivers()
 		persistCfg.bindingStore = bindingStore
 	}
 

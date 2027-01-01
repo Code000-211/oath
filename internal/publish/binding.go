@@ -97,7 +97,7 @@ func NewBindingStore(path string) (*BindingStore, error) {
 	if path == "" {
 		return s, nil
 	}
-	if err := s.reloadLocked(); err != nil {
+	if err := s.reloadMainLocked(); err != nil {
 		return nil, err
 	}
 	return s, nil
@@ -203,6 +203,58 @@ func EvaluationJournalPath(storePath string) string {
 	return storePath + ".evals.jsonl"
 }
 
+// Test-only atomic counters to verify O(1) read behavior without altering
+// production persistence semantics.
+var (
+	bindingMainReadsForTest    int64
+	bindingJournalReadsForTest int64
+	bindingReadHooksMu         sync.Mutex
+	bindingReadHooksEnabled    bool
+)
+
+func recordMainStoreRead() {
+	bindingReadHooksMu.Lock()
+	if bindingReadHooksEnabled {
+		bindingMainReadsForTest++
+	}
+	bindingReadHooksMu.Unlock()
+}
+
+func recordEvalJournalRead() {
+	bindingReadHooksMu.Lock()
+	if bindingReadHooksEnabled {
+		bindingJournalReadsForTest++
+	}
+	bindingReadHooksMu.Unlock()
+}
+
+// validateEvaluationJournalMeta performs an O(1) metadata-only safety check
+// (no symlinked ancestors, non-symlink regular file, within max size) without
+// scanning the journal's NDJSON lines.
+func validateEvaluationJournalMeta(storePath string) error {
+	journalPath := EvaluationJournalPath(storePath)
+	if err := checkNoSymlinkAncestors(journalPath); err != nil {
+		return err
+	}
+	info, err := os.Lstat(journalPath)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return nil
+		}
+		return err
+	}
+	if info.Mode()&os.ModeSymlink != 0 {
+		return oath.NewGateError(oath.StatusPolicyViolation, oath.ReasonEscapingSymlinkOrCollision, fmt.Sprintf("refusing symlink evaluation journal %q", journalPath), false, nil)
+	}
+	if !info.Mode().IsRegular() {
+		return oath.NewGateError(oath.StatusPolicyViolation, oath.ReasonPolicyViolation, fmt.Sprintf("evaluation journal %q must be a regular file", journalPath), false, nil)
+	}
+	if info.Size() > maxBindingStoreFileBytes {
+		return oath.NewGateError(oath.StatusPolicyViolation, oath.ReasonPolicyViolation, fmt.Sprintf("evaluation journal %q exceeds %d-byte limit", journalPath, maxBindingStoreFileBytes), false, nil)
+	}
+	return nil
+}
+
 func readEvaluationJournal(storePath string) (map[string][]oath.GateEvaluation, bool, error) {
 	journalPath := EvaluationJournalPath(storePath)
 	data, err := readRegularNoFollow(journalPath, maxBindingStoreFileBytes)
@@ -212,6 +264,7 @@ func readEvaluationJournal(storePath string) (map[string][]oath.GateEvaluation, 
 		}
 		return nil, false, err
 	}
+	recordEvalJournalRead()
 	out := make(map[string][]oath.GateEvaluation)
 	lines := bytes.Split(data, []byte{'\n'})
 	for idx, rawLine := range lines {
@@ -374,7 +427,11 @@ func LoadBindingStoreSnapshot(path string) ([]oath.GateEvaluation, []BindingReco
 	return evals, bindings, nil
 }
 
-func (s *BindingStore) reloadLocked() error {
+// reloadMainLocked reads and validates ONLY the compact main binding-store.json
+// (bindings, legacy evaluations, reserved/consumed waivers) plus an O(1) symlink/size
+// check on the sidecar .evals.jsonl journal, avoiding O(N) full-journal parsing on
+// hot paths that never inspect evaluation history (gate, publish, waiver checks).
+func (s *BindingStore) reloadMainLocked() error {
 	if s.path == "" {
 		return nil
 	}
@@ -393,57 +450,57 @@ func (s *BindingStore) reloadLocked() error {
 			}
 			return fmt.Errorf("read binding store %q: %w", s.path, err)
 		}
-	} else if len(bytes.TrimSpace(data)) > 0 {
-		var ps persistedBindingStore
-		if err := receipt.DecodeStrictJSON(data, &ps); err != nil {
-			return oath.NewGateError(oath.StatusPolicyViolation, oath.ReasonInvalidSignatureOrSchema, fmt.Sprintf("decode binding store %q: %v", s.path, err), false, err)
-		}
-		if ps.SchemaVersion != "" && ps.SchemaVersion != bindingStoreSchemaVersion {
-			return oath.NewGateError(oath.StatusPolicyViolation, oath.ReasonInvalidSignatureOrSchema, fmt.Sprintf("unsupported binding store schema version %q", ps.SchemaVersion), false, nil)
-		}
-		for k, v := range ps.Bindings {
-			bindings[k] = cloneBinding(v)
-		}
-		for k, evs := range ps.Evaluations {
-			cp := make([]oath.GateEvaluation, len(evs))
-			for i, ev := range evs {
-				if ev.Status == oath.StatusEligible || ev.Status == oath.StatusLanded {
-					return oath.NewGateError(oath.StatusPolicyViolation, oath.ReasonInvalidSignatureOrSchema, fmt.Sprintf("binding store %q contains invalid %q status in evaluations", s.path, ev.Status), false, nil)
+	} else {
+		recordMainStoreRead()
+		if len(bytes.TrimSpace(data)) > 0 {
+			var ps persistedBindingStore
+			if err := receipt.DecodeStrictJSON(data, &ps); err != nil {
+				return oath.NewGateError(oath.StatusPolicyViolation, oath.ReasonInvalidSignatureOrSchema, fmt.Sprintf("decode binding store %q: %v", s.path, err), false, err)
+			}
+			if ps.SchemaVersion != "" && ps.SchemaVersion != bindingStoreSchemaVersion {
+				return oath.NewGateError(oath.StatusPolicyViolation, oath.ReasonInvalidSignatureOrSchema, fmt.Sprintf("unsupported binding store schema version %q", ps.SchemaVersion), false, nil)
+			}
+			for k, v := range ps.Bindings {
+				bindings[k] = cloneBinding(v)
+			}
+			for k, evs := range ps.Evaluations {
+				cp := make([]oath.GateEvaluation, len(evs))
+				for i, ev := range evs {
+					if ev.Status == oath.StatusEligible || ev.Status == oath.StatusLanded {
+						return oath.NewGateError(oath.StatusPolicyViolation, oath.ReasonInvalidSignatureOrSchema, fmt.Sprintf("binding store %q contains invalid %q status in evaluations", s.path, ev.Status), false, nil)
+					}
+					cp[i] = cloneEvaluation(ev)
 				}
-				cp[i] = cloneEvaluation(ev)
+				legacyEvals[k] = cp
 			}
-			legacyEvals[k] = cp
-		}
-		for wid, resv := range ps.ReservedWaivers {
-			if wid != "" && resv.BindingKey != "" && resv.ReceiptDigest != "" {
-				reserved[wid] = resv
+			for wid, resv := range ps.ReservedWaivers {
+				if wid != "" && resv.BindingKey != "" && resv.ReceiptDigest != "" {
+					reserved[wid] = resv
+				}
 			}
-		}
-		for wid, used := range ps.ConsumedWaivers {
-			if used && wid != "" {
-				consumed[wid] = true
-				delete(reserved, wid)
+			for wid, used := range ps.ConsumedWaivers {
+				if used && wid != "" {
+					consumed[wid] = true
+					delete(reserved, wid)
+				}
 			}
-		}
-		for wid, meta := range ps.ConsumedWaiverMeta {
-			if wid != "" {
-				consumedMeta[wid] = meta
-				consumed[wid] = true
-				delete(reserved, wid)
+			for wid, meta := range ps.ConsumedWaiverMeta {
+				if wid != "" {
+					consumedMeta[wid] = meta
+					consumed[wid] = true
+					delete(reserved, wid)
+				}
 			}
 		}
 	}
 
-	journalEvals, _, jErr := readEvaluationJournal(s.path)
-	if jErr != nil {
-		return jErr
+	if err := validateEvaluationJournalMeta(s.path); err != nil {
+		return err
 	}
-	mergedEvals := mergeEvaluationMaps(legacyEvals, journalEvals)
 
 	s.mu.Lock()
 	s.bindings = bindings
 	s.legacyEvaluations = legacyEvals
-	s.evaluations = mergedEvals
 	s.reservedWaivers = reserved
 	s.consumedWaivers = consumed
 	s.consumedWaiverMeta = consumedMeta
@@ -451,9 +508,28 @@ func (s *BindingStore) reloadLocked() error {
 	return nil
 }
 
-// refreshForRead reloads durable state under a shared cross-process lock when
-// backed by a file so multi-process readers never observe stale in-memory state.
-func (s *BindingStore) refreshForRead() {
+// reloadWithJournalLocked reloads main binding-store.json AND parses/validates
+// the full append-only .evals.jsonl evaluation history journal.
+func (s *BindingStore) reloadWithJournalLocked() error {
+	if err := s.reloadMainLocked(); err != nil {
+		return err
+	}
+	if s.path == "" {
+		return nil
+	}
+	journalEvals, _, jErr := readEvaluationJournal(s.path)
+	if jErr != nil {
+		return jErr
+	}
+	s.mu.Lock()
+	s.evaluations = mergeEvaluationMaps(s.legacyEvaluations, journalEvals)
+	s.mu.Unlock()
+	return nil
+}
+
+// refreshMainForRead reloads main binding-store.json under a shared cross-process
+// lock without parsing the append-only .evals.jsonl evaluation journal.
+func (s *BindingStore) refreshMainForRead() {
 	if s.path == "" {
 		return
 	}
@@ -464,7 +540,23 @@ func (s *BindingStore) refreshForRead() {
 		return
 	}
 	defer unlock()
-	_ = s.reloadLocked()
+	_ = s.reloadMainLocked()
+}
+
+// refreshWithJournalForRead reloads both main binding-store.json and the full
+// .evals.jsonl evaluation history journal under a shared cross-process lock.
+func (s *BindingStore) refreshWithJournalForRead() {
+	if s.path == "" {
+		return
+	}
+	s.writeMu.Lock()
+	defer s.writeMu.Unlock()
+	unlock, err := lockFileShared(s.path + ".lock")
+	if err != nil {
+		return
+	}
+	defer unlock()
+	_ = s.reloadWithJournalLocked()
 }
 
 // validateEligibleReceipt verifies AdmissionReceipt schema/completeness AND
@@ -543,7 +635,7 @@ func (s *BindingStore) BindEligible(key oath.ReceiptBindingKey, recInput *oath.A
 			return nil, false, wrapStoreErr(err, "acquire binding store lock")
 		}
 		defer unlock()
-		if err := s.reloadLocked(); err != nil {
+		if err := s.reloadMainLocked(); err != nil {
 			return nil, false, wrapStoreErr(err, "reload binding store")
 		}
 	}
@@ -638,7 +730,7 @@ func (s *BindingStore) ReserveBindingAndWaivers(key oath.ReceiptBindingKey, recI
 			return nil, false, wrapStoreErr(err, "acquire binding store lock")
 		}
 		defer unlock()
-		if err := s.reloadLocked(); err != nil {
+		if err := s.reloadMainLocked(); err != nil {
 			return nil, false, wrapStoreErr(err, "reload binding store")
 		}
 	}
@@ -796,7 +888,7 @@ func (s *BindingStore) CommitWaiversConsumed(key oath.ReceiptBindingKey, receipt
 			return wrapStoreErr(err, "acquire binding store lock")
 		}
 		defer unlock()
-		if err := s.reloadLocked(); err != nil {
+		if err := s.reloadMainLocked(); err != nil {
 			return wrapStoreErr(err, "reload binding store")
 		}
 	}
@@ -883,7 +975,7 @@ func (s *BindingStore) ReleaseWaiverReservations(key oath.ReceiptBindingKey, rec
 			return wrapStoreErr(err, "acquire binding store lock")
 		}
 		defer unlock()
-		if err := s.reloadLocked(); err != nil {
+		if err := s.reloadMainLocked(); err != nil {
 			return wrapStoreErr(err, "reload binding store")
 		}
 	}
@@ -954,7 +1046,7 @@ func normalizeWaiverIDs(waiverIDs []string) ([]string, error) {
 
 // LookupBinding returns the write-once eligible binding for key, if present.
 func (s *BindingStore) LookupBinding(key oath.ReceiptBindingKey) (*BindingRecord, bool) {
-	s.refreshForRead()
+	s.refreshMainForRead()
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 	rec, ok := s.bindings[BindingKeyString(key)]
@@ -1053,7 +1145,7 @@ func (s *BindingStore) MarkWaiverConsumed(waiverID string) error {
 			return wrapStoreErr(err, "acquire binding store lock")
 		}
 		defer unlock()
-		if err := s.reloadLocked(); err != nil {
+		if err := s.reloadMainLocked(); err != nil {
 			return wrapStoreErr(err, "reload binding store")
 		}
 	}
@@ -1092,7 +1184,7 @@ func (s *BindingStore) MarkWaiverConsumed(waiverID string) error {
 
 // IsWaiverConsumed reports whether waiverID has been durably consumed.
 func (s *BindingStore) IsWaiverConsumed(waiverID string) bool {
-	s.refreshForRead()
+	s.refreshMainForRead()
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 	return s.consumedWaivers[strings.TrimSpace(waiverID)]
@@ -1101,16 +1193,26 @@ func (s *BindingStore) IsWaiverConsumed(waiverID string) bool {
 // IsWaiverReserved reports whether waiverID is currently exclusively reserved
 // by an in-flight bound transition awaiting publication confirmation.
 func (s *BindingStore) IsWaiverReserved(waiverID string) (WaiverReservation, bool) {
-	s.refreshForRead()
+	s.refreshMainForRead()
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 	resv, ok := s.reservedWaivers[strings.TrimSpace(waiverID)]
 	return resv, ok
 }
 
-// ConsumedWaivers returns a cloned map of all durably consumed waiver IDs.
+// LoadedConsumedWaivers returns a cloned snapshot of the consumed waiver IDs
+// already loaded in memory (e.g., immediately after NewBindingStore) without
+// triggering a redundant disk read or lock acquisition.
+func (s *BindingStore) LoadedConsumedWaivers() map[string]bool {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return cloneBoolMap(s.consumedWaivers)
+}
+
+// ConsumedWaivers returns a cloned map of all durably consumed waiver IDs,
+// refreshing compact main binding-store.json state without scanning .evals.jsonl.
 func (s *BindingStore) ConsumedWaivers() map[string]bool {
-	s.refreshForRead()
+	s.refreshMainForRead()
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 	return cloneBoolMap(s.consumedWaivers)
@@ -1118,7 +1220,7 @@ func (s *BindingStore) ConsumedWaivers() map[string]bool {
 
 // EvaluationsFor returns a cloned history of intermediate evaluations for key.
 func (s *BindingStore) EvaluationsFor(key oath.ReceiptBindingKey) []oath.GateEvaluation {
-	s.refreshForRead()
+	s.refreshWithJournalForRead()
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 	evs := s.evaluations[BindingKeyString(key)]
@@ -1135,7 +1237,7 @@ func (s *BindingStore) EvaluationsFor(key oath.ReceiptBindingKey) []oath.GateEva
 // AllEvaluations returns cloned copies of all persisted non-eligible GateEvaluations
 // across every transition, sorted chronologically by EvaluatedAt (R43).
 func (s *BindingStore) AllEvaluations() []oath.GateEvaluation {
-	s.refreshForRead()
+	s.refreshWithJournalForRead()
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 	var out []oath.GateEvaluation
@@ -1159,7 +1261,7 @@ func (s *BindingStore) AllEvaluations() []oath.GateEvaluation {
 // AllBindings returns cloned copies of all write-once eligible receipt bindings,
 // sorted chronologically by BoundAt.
 func (s *BindingStore) AllBindings() []BindingRecord {
-	s.refreshForRead()
+	s.refreshMainForRead()
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 	out := make([]BindingRecord, 0, len(s.bindings))
