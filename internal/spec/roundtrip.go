@@ -50,6 +50,7 @@ type RoundtripInput struct {
 	BlindBacktranslation               string             `json:"blind_backtranslation"`
 	ReconstructedFormulaBytes          []byte             `json:"reconstructed_formula_bytes"`
 	PremiseFormulaBytes                []byte             `json:"premise_formula_bytes,omitempty"`
+	PremiseFreeRule                    bool               `json:"premise_free_rule,omitempty"`
 	StatementMappings                  []StatementMapping `json:"statement_mappings"`
 	RequiredStatementIDs               []string           `json:"required_statement_ids,omitempty"`
 	OriginalExcludedFromReconstruction bool               `json:"original_excluded_from_reconstruction"`
@@ -187,12 +188,39 @@ func GenerateRoundtripQueries(in RoundtripInput) (*RoundtripQueries, error) {
 	if err != nil {
 		return nil, err
 	}
-	premiseStr := origStr
+	// R03/R06/R16: Never fall back silently to OriginalFormulaBytes for premise_sat,
+	// because an implication `(=> A B)` with an unsatisfiable precondition A is vacuously
+	// true (sat) and would falsely pass premise satisfiability! Require explicit
+	// premise_formula_bytes OR explicit premise_free_rule=true on a non-implication rule.
+	var premiseStr string
 	if len(in.PremiseFormulaBytes) > 0 {
 		premiseStr, err = validateSMTTerm("premise_formula_bytes", in.PremiseFormulaBytes)
 		if err != nil {
 			return nil, err
 		}
+	} else if in.PremiseFreeRule {
+		origExprs, parseErr := parseSMTLibExprs("original_formula_bytes", origStr)
+		if parseErr != nil || len(origExprs) != 1 {
+			return nil, oath.NewGateError(oath.StatusPolicyViolation, oath.ReasonInvalidSignatureOrSchema, "failed to inspect original_formula_bytes for premise_free_rule", false, parseErr)
+		}
+		if isImplicationFormula(origExprs[0]) {
+			return nil, oath.NewGateError(
+				oath.StatusPolicyViolation,
+				oath.ReasonPolicyViolation,
+				"premise_free_rule=true is forbidden on an implication formula (=>); supply explicit premise_formula_bytes to test precondition satisfiability",
+				false,
+				nil,
+			)
+		}
+		premiseStr = origStr
+	} else {
+		return nil, oath.NewGateError(
+			oath.StatusPolicyViolation,
+			oath.ReasonRequiredCaseMissing,
+			"roundtrip premise_sat requires explicit premise_formula_bytes (or premise_free_rule=true for unconditional non-implication rules)",
+			false,
+			nil,
+		)
 	}
 	sigStr, err := validateSharedSignature(in.SharedSignature)
 	if err != nil {
@@ -479,6 +507,35 @@ func isBareLogicIdent(s string) bool {
 
 func isBoolConst(e smtExpr, val string) bool {
 	return !e.isList && !e.isStr && canonicalSMTSymbol(e.atom) == val
+}
+
+// isImplicationFormula reports whether e contains a top-level or quantifier/let/conjunction-wrapped
+// SMT-LIB implication `(=> ...)`. Such rules require explicit premise_formula_bytes so an
+// unsatisfiable precondition cannot pass premise_sat vacuously.
+func isImplicationFormula(e smtExpr) bool {
+	if !e.isList || len(e.list) == 0 || e.list[0].isList || e.list[0].isStr {
+		return false
+	}
+	head := canonicalSMTSymbol(e.list[0].atom)
+	switch head {
+	case "=>":
+		return true
+	case "forall", "exists", "let":
+		if len(e.list) == 3 {
+			return isImplicationFormula(e.list[2])
+		}
+	case "!":
+		if len(e.list) >= 2 {
+			return isImplicationFormula(e.list[1])
+		}
+	case "and":
+		for _, arg := range e.list[1:] {
+			if isImplicationFormula(arg) {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 func isTrivialContradiction(e smtExpr) bool {

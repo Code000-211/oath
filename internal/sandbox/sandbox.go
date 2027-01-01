@@ -144,15 +144,17 @@ type RunConfig struct {
 	TrustDomain          string
 	Timeout              time.Duration
 	MaxOutputBytes       int
-	ExpectedScope        []string
+	ExpectedPackages     []string            // authorized package/partition search scope (R33)
+	ExpectedScope        []string            // inherited required case IDs
 	PreDeclaredPlatforms map[string]oath.PlatformRule
-	ClaimMappings        map[string][]string
+	ClaimMappings        map[string][]string // caseID -> []claimID (R32)
 }
 
 // AttestConfig configures an end-to-end sandboxed verification run plus
 // out-of-sandbox DSSE attestation of the resulting VerifierOutcome.
 type AttestConfig struct {
 	Run                      RunConfig
+	PrecomputedManifest      *oath.SourceManifest // optional: reuses verified immutable manifest for Run.CommitOID within same process
 	AllowSubmodules          bool
 	AllowLFS                 bool
 	ObligationRevision       string
@@ -806,6 +808,7 @@ func (l *Tier2Launcher) RunSandboxed(ctx context.Context, cfg RunConfig) (*oath.
 		Platform:             cfg.Platform,
 		Purpose:              cfg.Purpose,
 		IndependentObserver:  true,
+		ExpectedPackages:     cfg.ExpectedPackages,
 		ExpectedCases:        cfg.ExpectedScope,
 		PreDeclaredPlatforms: cfg.PreDeclaredPlatforms,
 		ClaimMappings:        cfg.ClaimMappings,
@@ -895,13 +898,21 @@ func (l *Tier2Launcher) AttestRun(ctx context.Context, cfg AttestConfig) (*oath.
 		return nil, nil, err
 	}
 
-	gp, err := gitplumb.New(cfg.Run.RepoDir)
-	if err != nil {
-		return nil, nil, fmt.Errorf("sandbox: open repo for manifest: %w", err)
-	}
-	manifest, err := gp.BuildSourceManifest(ctx, cfg.Run.CommitOID, cfg.AllowSubmodules, cfg.AllowLFS)
-	if err != nil {
-		return nil, nil, fmt.Errorf("sandbox: build source manifest: %w", err)
+	var manifest *oath.SourceManifest
+	if cfg.PrecomputedManifest != nil &&
+		cfg.PrecomputedManifest.CommitOID == cfg.Run.CommitOID &&
+		cfg.PrecomputedManifest.TreeOID != "" &&
+		len(cfg.PrecomputedManifest.Digest) == 64 {
+		manifest = cfg.PrecomputedManifest
+	} else {
+		gp, err := gitplumb.New(cfg.Run.RepoDir)
+		if err != nil {
+			return nil, nil, fmt.Errorf("sandbox: open repo for manifest: %w", err)
+		}
+		manifest, err = gp.BuildSourceManifest(ctx, cfg.Run.CommitOID, cfg.AllowSubmodules, cfg.AllowLFS)
+		if err != nil {
+			return nil, nil, fmt.Errorf("sandbox: build source manifest: %w", err)
+		}
 	}
 
 	runRes, props, err := l.RunSandboxed(ctx, cfg.Run)
@@ -1013,8 +1024,24 @@ func (l *Tier2Launcher) AttestRun(ctx context.Context, cfg AttestConfig) (*oath.
 		actualTier = oath.Tier2
 	}
 
-	// Preserve ExpectedScope explicitly instead of backfilling from observed cases (P1-03).
-	expectedScope := append([]string{}, cfg.Run.ExpectedScope...)
+	// Preserve pre-declared ExpectedScope explicitly as the union of authorized search
+	// packages (ExpectedPackages) and inherited required cases (ExpectedScope), without
+	// ever backfilling from observed cases (P1-03, R33).
+	scopeSeen := make(map[string]bool, len(cfg.Run.ExpectedPackages)+len(cfg.Run.ExpectedScope))
+	var expectedScope []string
+	for _, pkg := range cfg.Run.ExpectedPackages {
+		if trimmed := strings.TrimSpace(pkg); trimmed != "" && !scopeSeen[trimmed] {
+			scopeSeen[trimmed] = true
+			expectedScope = append(expectedScope, trimmed)
+		}
+	}
+	for _, sc := range cfg.Run.ExpectedScope {
+		if trimmed := strings.TrimSpace(sc); trimmed != "" && !scopeSeen[trimmed] {
+			scopeSeen[trimmed] = true
+			expectedScope = append(expectedScope, trimmed)
+		}
+	}
+	sort.Strings(expectedScope)
 
 	outcome := &oath.VerifierOutcome{
 		SchemaVersion:            oath.SchemaVersionVerifierOutcome,

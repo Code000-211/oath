@@ -195,7 +195,12 @@
       "gate": "Core",
       "core_required": true,
       "scenario": "Same ID with a weakened assertion",
-      "required_observation": "Independent protected regression/oracle case detects incorrect behavior. Project test ID cannot substitute."
+      "required_observation": "Independent protected regression/oracle case detects incorrect behavior. Project test ID cannot substitute.",
+      "required_subchecks": [
+        "candidate_self_rejected",
+        "real_oracle_catches_unsorted",
+        "real_oracle_catches_duplicate_loss"
+      ]
     },
     {
       "id": "R25",
@@ -259,7 +264,11 @@
       "gate": "Core",
       "core_required": true,
       "scenario": "One batch covers six obligations/leaves, only five have unambiguous case mappings",
-      "required_observation": "Expose five mapped observations and one open obligation. Block admission. No sixfold process launch and no extrapolation from aggregate counts."
+      "required_observation": "Expose five mapped observations and one open obligation. Block admission. No sixfold process launch and no extrapolation from aggregate counts.",
+      "required_subchecks": [
+        "claim_mapping_propagated_and_verified",
+        "unmapped_or_failed_claim_blocks"
+      ]
     },
     {
       "id": "R33",
@@ -267,7 +276,11 @@
       "gate": "Core",
       "core_required": true,
       "scenario": "A dynamic suite discovers and runs cases together",
-      "required_observation": "One complete qualified execution suffices; missing pre-declared scope, missing partition, missing terminal result, or incomplete discovery blocks."
+      "required_observation": "One complete qualified execution suffices; missing pre-declared scope, missing partition, missing terminal result, or incomplete discovery blocks.",
+      "required_subchecks": [
+        "dynamic_child_added_auto_enrolled",
+        "inherited_case_dropped_blocks"
+      ]
     },
     {
       "id": "R34",
@@ -347,7 +360,11 @@
       "gate": "Core",
       "core_required": true,
       "scenario": "New privileged checker requires permission before dependent tests can start",
-      "required_observation": "Finish safe work, request prerequisite once (preserving intermediate `review_required` history without burning write-once `eligible` binding), keep dependent checks open, and resume automatically on the **same `C`** upon approval. Never waive a failure."
+      "required_observation": "Finish safe work, request prerequisite once (preserving intermediate `review_required` history without burning write-once `eligible` binding), keep dependent checks open, and resume automatically on the **same `C`** upon approval. Never waive a failure.",
+      "required_subchecks": [
+        "review_required_preserves_eval",
+        "resume_same_c_after_approval_once"
+      ]
     },
     {
       "id": "R44",
@@ -379,7 +396,11 @@
       "gate": "Core",
       "core_required": true,
       "scenario": "Agent-signed, generic, expired, wrong-target, or replayed exception; service signature without required personal proof/quorum; meaning approval offered as downgrade waiver",
-      "required_observation": "Reject. Keep meaning confirmation and scoped exceptions distinct even in one dialog; preserve personal signature and separation-of-duties rules. Only the exact successful transition consumes a valid one-use exception."
+      "required_observation": "Reject. Keep meaning confirmation and scoped exceptions distinct even in one dialog; preserve personal signature and separation-of-duties rules. Only the exact successful transition consumes a valid one-use exception.",
+      "required_subchecks": [
+        "one_use_waiver_reserved_before_commit",
+        "replayed_waiver_blocked_post_restart"
+      ]
     },
     {
       "id": "R48",
@@ -403,7 +424,11 @@
       "gate": "Core",
       "core_required": true,
       "scenario": "Crash before publication, response loss after publication, subsequent valid merge",
-      "required_observation": "Activation occurs strictly at conditional update `B → C`; reconciliation identifies the one accepted transition and write-once bound `eligible` receipt (no duplicate merge or second approval)."
+      "required_observation": "Activation occurs strictly at conditional update `B → C`; reconciliation identifies the one accepted transition and write-once bound `eligible` receipt (no duplicate merge or second approval).",
+      "required_subchecks": [
+        "write_once_binding_enforced",
+        "crash_reconcile_commits_waiver_post_restart"
+      ]
     },
     {
       "id": "R51",
@@ -467,7 +492,11 @@
       "gate": "`µPi`",
       "core_required": false,
       "scenario": "`TestSpecCoverage` passes in package run, but `SPEC_COV_FULL_SUITE=1` reconciliation is absent",
-      "required_observation": "Distinguish both registered purposes (may share one immutable static index); partial result cannot discharge full reconciliation."
+      "required_observation": "Distinguish both registered purposes (may share one immutable static index); partial result cannot discharge full reconciliation.",
+      "required_subchecks": [
+        "single_real_fs_scan_shared",
+        "partial_cannot_discharge_full"
+      ]
     },
     {
       "id": "R59",
@@ -475,7 +504,13 @@
       "gate": "`µPi`",
       "core_required": false,
       "scenario": "Outer Go test stays green after removal of a required claim mapping or fixture comparison",
-      "required_observation": "Evaluate subtest, claim, and observed outcome jointly; confirm catalog and actual terminal result separately; preserve exact documented scope of the 5 fixtures without direct Go counterparts."
+      "required_observation": "Evaluate subtest, claim, and observed outcome jointly; confirm catalog and actual terminal result separately; preserve exact documented scope of the 5 fixtures without direct Go counterparts.",
+      "required_subchecks": [
+        "missing_claim_mapping_blocks",
+        "missing_direct_fixture_blocks",
+        "missing_hub_fixture_blocks",
+        "missing_gate_record_fixture_blocks"
+      ]
     },
     {
       "id": "R60",
@@ -483,7 +518,12 @@
       "gate": "`µPi`",
       "core_required": false,
       "scenario": "UI refreshes or status reads during a batch, then input revision changes",
-      "required_observation": "Read stored projection only; zero I/O under controller lock (both reports and graphs written off-lock); stale result cannot complete newer revision."
+      "required_observation": "Read stored projection only; zero I/O under controller lock (both reports and graphs written off-lock); stale result cannot complete newer revision.",
+      "required_subchecks": [
+        "concurrent_persist_zero_errors",
+        "reloaded_disk_state_consistent",
+        "stale_revision_rejected"
+      ]
     },
     {
       "id": "R61",

@@ -392,31 +392,48 @@ func TestSpecCoverageReconciler_R58_R59(t *testing.T) {
 		direct[i] = name
 		directMap[name] = true
 	}
-	hub := make([]string, ExpectedHubBehavioralFixtureCount)
-	hubMap := make(map[string]bool, ExpectedHubBehavioralFixtureCount)
-	for i := 0; i < ExpectedHubBehavioralFixtureCount; i++ {
-		name := fmt.Sprintf("hub-fx-%02d", i)
-		hub[i] = name
+	hub := []string{
+		"hub-incident-post-fix",
+		"hub-bug-a",
+		"hub-bug-b",
+		"hub-f5-reporter-blocked",
+	}
+	hubMap := make(map[string]bool, len(hub))
+	for _, name := range hub {
 		hubMap[name] = true
 	}
+	gateRec := []string{"gate-record-approve"}
+	gateRecMap := map[string]bool{"gate-record-approve": true}
 
-	idx, err := BuildStaticSpecIndex(741, []string{"claim-1"}, []string{"sub-1"}, direct, hub)
-	if err != nil {
-		t.Fatalf("BuildStaticSpecIndex failed: %v", err)
+	// Real filesystem scanner counts genuine *_test.go reads and remains at ScanCount == 1 across partial + full (R58).
+	scanDir := t.TempDir()
+	for i := 0; i < 6; i++ {
+		if err := os.WriteFile(filepath.Join(scanDir, fmt.Sprintf("spec_%02d_test.go", i)), []byte(fmt.Sprintf("package demo\n// test file %d\n", i)), 0o600); err != nil {
+			t.Fatal(err)
+		}
 	}
-	rec, err := NewSpecCoverageReconciler(idx)
+	scanner := NewStaticIndexScanner()
+	idx, err := scanner.ScanDir(scanDir, []string{"claim-1"}, []string{"sub-1"}, direct, hub, gateRec)
 	if err != nil {
-		t.Fatalf("NewSpecCoverageReconciler failed: %v", err)
+		t.Fatalf("ScanDir failed: %v", err)
+	}
+	if idx.FilesScanned != 6 || scanner.FilesRead() != 6 || scanner.ScanCount() != 1 || idx.ScannedFilesDigest == "" {
+		t.Fatalf("expected real scan of 6 *_test.go files with scanCount=1: idx=%+v reads=%d scans=%d", idx, scanner.FilesRead(), scanner.ScanCount())
+	}
+	rec, err := NewSpecCoverageReconcilerWithScanner(idx, scanner)
+	if err != nil {
+		t.Fatalf("NewSpecCoverageReconcilerWithScanner failed: %v", err)
 	}
 
 	fullCatalog := DynamicCatalog{
-		RunID:                "run-1",
-		Purpose:              PurposeSpecCovPartial,
-		OuterTestPassed:      true,
-		ObservedSubtests:     map[string]bool{"sub-1": true},
-		ClaimMappings:        map[string]string{"claim-1": "sub-1"},
-		DirectFixtureResults: directMap,
-		HubBehavioralResults: hubMap,
+		RunID:                    "run-1",
+		Purpose:                  PurposeSpecCovPartial,
+		OuterTestPassed:          true,
+		ObservedSubtests:         map[string]bool{"sub-1": true},
+		ClaimMappings:            map[string]string{"claim-1": "sub-1"},
+		DirectFixtureResults:     directMap,
+		HubBehavioralResults:     hubMap,
+		GateRecordRuntimeResults: gateRecMap,
 	}
 
 	// R58: Partial run passes locally but NEVER discharges SPEC_COV_FULL_SUITE=1 reconciliation!
@@ -428,15 +445,15 @@ func TestSpecCoverageReconciler_R58_R59(t *testing.T) {
 		t.Fatalf("partial purpose must NEVER satisfy full SPEC_COV_FULL_SUITE=1 reconciliation")
 	}
 
-	// Full run succeeds and shares the EXACT same StaticSpecIndex (scan count remains 1!).
+	// Full run succeeds and shares the EXACT same StaticSpecIndex (real scanner ScanCount stays 1 and FilesRead stays 6!).
 	fullCatalog.Purpose = PurposeSpecCovFull
 	fullCatalog.RunID = "run-2"
 	fRep, err := rec.ReconcileFull(map[string]string{"SPEC_COV_FULL_SUITE": "1"}, fullCatalog)
 	if err != nil || !fRep.Passed || !fRep.DischargesFullSuite {
 		t.Fatalf("full reconcile failed: %+v err=%v", fRep, err)
 	}
-	if fRep.SharedStaticIndexDigest != pRep.SharedStaticIndexDigest || rec.StaticScanCount() != 1 {
-		t.Fatalf("static index was not shared without duplicate scan: count=%d", rec.StaticScanCount())
+	if fRep.SharedStaticIndexDigest != pRep.SharedStaticIndexDigest || rec.StaticScanCount() != 1 || scanner.FilesRead() != 6 {
+		t.Fatalf("static index was not shared without duplicate scan: count=%d reads=%d", rec.StaticScanCount(), scanner.FilesRead())
 	}
 
 	// R59 Freeze-Review §4 negative condition (1): Missing required claim mapping blocks even with green outer Go test!
@@ -447,7 +464,7 @@ func TestSpecCoverageReconciler_R58_R59(t *testing.T) {
 		t.Fatalf("missing claim mapping must block with green outer test: %+v err=%v", repClaim, err)
 	}
 
-	// R59 Freeze-Review §4 negative condition (2): Missing required fixture comparison blocks even with green outer Go test!
+	// R59 Freeze-Review §4 negative condition (2a): Missing direct Go fixture blocks even with green outer Go test!
 	missingDirect := make(map[string]bool, len(directMap)-1)
 	for k, v := range directMap {
 		if k == "direct-fx-00" {
@@ -462,10 +479,10 @@ func TestSpecCoverageReconciler_R58_R59(t *testing.T) {
 		t.Fatalf("missing direct fixture must block with green outer test: %+v err=%v", repFx, err)
 	}
 
-	// Missing one of the 5 Hub behavioral fixtures also blocks!
+	// R59 negative condition (2b): Missing one of the 4 Hub behavioral fixtures blocks!
 	missingHub := make(map[string]bool, len(hubMap)-1)
 	for k, v := range hubMap {
-		if k == "hub-fx-00" {
+		if k == "hub-bug-a" {
 			continue
 		}
 		missingHub[k] = v
@@ -473,33 +490,53 @@ func TestSpecCoverageReconciler_R58_R59(t *testing.T) {
 	missingHubCat := fullCatalog
 	missingHubCat.HubBehavioralResults = missingHub
 	repHub, err := rec.ReconcileFull(map[string]string{"SPEC_COV_FULL_SUITE": "1"}, missingHubCat)
-	if err != nil || repHub.Passed || repHub.ReasonCode != ReasonRequiredFixtureMissing {
+	if err != nil || repHub.Passed || repHub.ReasonCode != ReasonRequiredFixtureMissing || len(repHub.MissingHubFixtures) != 1 {
 		t.Fatalf("missing Hub behavioral fixture must block: %+v err=%v", repHub, err)
 	}
 
-	// P1-16: Duplicate/empty fixture lists MUST fail count check AFTER deduplication.
+	// R59 negative condition (2c): Missing gate-record-approve runtime persistence fixture blocks!
+	missingGateCat := fullCatalog
+	missingGateCat.GateRecordRuntimeResults = map[string]bool{}
+	repGate, err := rec.ReconcileFull(map[string]string{"SPEC_COV_FULL_SUITE": "1"}, missingGateCat)
+	if err != nil || repGate.Passed || repGate.ReasonCode != ReasonRequiredFixtureMissing || len(repGate.MissingGateRecordFixtures) != 1 {
+		t.Fatalf("missing gate-record-approve runtime fixture must block: %+v err=%v", repGate, err)
+	}
+
+	// P1-16: Duplicate/empty/cross-bucket fixture lists MUST fail count/disjointness checks AFTER deduplication.
 	dupDirect := make([]string, ExpectedDirectGoFixtureCount)
 	for i := range dupDirect {
 		dupDirect[i] = "same-fx"
 	}
-	if _, err := BuildStaticSpecIndex(10, []string{"c1"}, []string{"s1"}, dupDirect, hub); err == nil {
+	if _, err := BuildStaticSpecIndex(10, []string{"c1"}, []string{"s1"}, dupDirect, hub, gateRec); err == nil {
 		t.Fatalf("duplicate direct fixtures must fail count check after dedup")
 	}
 	emptyDirect := make([]string, ExpectedDirectGoFixtureCount)
-	if _, err := BuildStaticSpecIndex(10, []string{"c1"}, []string{"s1"}, emptyDirect, hub); err == nil {
+	if _, err := BuildStaticSpecIndex(10, []string{"c1"}, []string{"s1"}, emptyDirect, hub, gateRec); err == nil {
 		t.Fatalf("empty direct fixtures must fail count check after dedup")
 	}
-	if _, err := BuildStaticSpecIndex(0, []string{"c1"}, []string{"s1"}, direct, hub); err == nil {
+	if _, err := BuildStaticSpecIndex(0, []string{"c1"}, []string{"s1"}, direct, hub, gateRec); err == nil {
 		t.Fatalf("fileCount == 0 must be rejected")
 	}
-	if _, err := BuildStaticSpecIndex(10, nil, []string{"s1"}, direct, hub); err == nil {
+	if _, err := BuildStaticSpecIndex(10, nil, []string{"s1"}, direct, hub, gateRec); err == nil {
 		t.Fatalf("empty claims must be rejected")
 	}
+	if _, err := BuildStaticSpecIndex(10, []string{"c1"}, []string{"s1"}, direct, hub, []string{"hub-bug-a"}); err == nil {
+		t.Fatalf("cross-bucket duplicate fixture between Hub and gate-record must be rejected")
+	}
+	// Symlink inside scan directory must be rejected fail-closed!
+	symDir := t.TempDir()
+	if err := os.Symlink(filepath.Join(scanDir, "spec_00_test.go"), filepath.Join(symDir, "link_test.go")); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := NewStaticIndexScanner().ScanDir(symDir, []string{"c1"}, []string{"s1"}, direct, hub, gateRec); err == nil {
+		t.Fatalf("symlink inside scanDir must be rejected")
+	}
 
-	// P1-16: StaticIndex() returns a deep copy.
+	// P1-16: StaticIndex() returns a deep copy including RequiredGateRecordFixtures.
 	snap := rec.StaticIndex()
 	snap.RequiredClaims[0] = "MUTATED"
-	if rec.StaticIndex().RequiredClaims[0] == "MUTATED" {
+	snap.RequiredGateRecordFixtures[0] = "MUTATED"
+	if rec.StaticIndex().RequiredClaims[0] == "MUTATED" || rec.StaticIndex().RequiredGateRecordFixtures[0] == "MUTATED" {
 		t.Fatalf("StaticIndex() leaked mutable internal slice")
 	}
 

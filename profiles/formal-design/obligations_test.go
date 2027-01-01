@@ -101,10 +101,11 @@ func makeDesignOutcome(ob DerivedObligation) *oath.VerifierOutcome {
 		DomainVerdict:        oath.VerdictPass,
 		ExecutionError:       oath.NullExecutionError(),
 		Design: &oath.DesignOutcomePayload{
-			StatementID:    ob.StatementID,
-			TargetDigest:   ob.TargetDigest,
-			DomainDigest:   ob.DomainDigest,
-			TransitiveDeps: ob.TransitiveDeps,
+			StatementID:           ob.StatementID,
+			TargetDigest:          ob.TargetDigest,
+			DomainDigest:          ob.DomainDigest,
+			TransitiveDeps:        ob.TransitiveDeps,
+			ObservedSolverVerdict: ob.ExpectedSolverVerdict,
 		},
 	}
 }
@@ -495,5 +496,33 @@ func TestFormalDesignAuditRegressions_P0_27_P1_14(t *testing.T) {
 	}
 	if ev, err := EvaluateProfileEvidence(obsNewM, staleDesignM, implNewM, "cand-1"); err != nil || ev.Passed {
 		t.Fatalf("P1-R2-03: removing MutualDependencyGroup must reject stale design outcome with non-empty TransitiveDeps: ev=%+v err=%v", ev, err)
+	}
+
+	// 10. ExpectedSolverVerdict enforcement: wrong or missing ObservedSolverVerdict MUST fail!
+	var wrongVerdictDesign []*oath.VerifierOutcome
+	for _, ob := range obs {
+		if ob.SubjectKind == oath.SubjectKindDesign {
+			out := makeDesignOutcome(ob)
+			if ob.CheckKind == CheckPremiseSAT {
+				out.Design.ObservedSolverVerdict = "unsat" // expects "sat"
+			}
+			wrongVerdictDesign = append(wrongVerdictDesign, out)
+		}
+	}
+	if ev, err := EvaluateProfileEvidence(obs, wrongVerdictDesign, validImpl(), "cand-1"); err != nil || ev.Passed {
+		t.Fatalf("ExpectedSolverVerdict mismatch (unsat vs sat) must reject design outcome: ev=%+v err=%v", ev, err)
+	}
+	var missingVerdictDesign []*oath.VerifierOutcome
+	for _, ob := range obs {
+		if ob.SubjectKind == oath.SubjectKindDesign {
+			out := makeDesignOutcome(ob)
+			if ob.CheckKind == CheckConflict {
+				out.Design.ObservedSolverVerdict = "" // missing verdict
+			}
+			missingVerdictDesign = append(missingVerdictDesign, out)
+		}
+	}
+	if ev, err := EvaluateProfileEvidence(obs, missingVerdictDesign, validImpl(), "cand-1"); err != nil || ev.Passed {
+		t.Fatalf("missing ObservedSolverVerdict must reject design outcome: ev=%+v err=%v", ev, err)
 	}
 }

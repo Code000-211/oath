@@ -421,12 +421,13 @@ type CaseClaimLink struct {
 
 // DesignOutcomePayload carries design-specific signed fields (NO candidate tree, NO next_inventory).
 type DesignOutcomePayload struct {
-	StatementID         string   `json:"statement_id"`
-	TargetDigest        string   `json:"target_digest"`
-	DomainDigest        string   `json:"domain_digest"`
-	TransitiveDeps      []string `json:"transitive_deps"`
-	QualificationDigest string   `json:"qualification_digest"`
-	ProofOrModelDigest  string   `json:"proof_or_model_digest,omitempty"`
+	StatementID           string   `json:"statement_id"`
+	TargetDigest          string   `json:"target_digest"`
+	DomainDigest          string   `json:"domain_digest"`
+	TransitiveDeps        []string `json:"transitive_deps"`
+	QualificationDigest   string   `json:"qualification_digest"`
+	ProofOrModelDigest    string   `json:"proof_or_model_digest,omitempty"`
+	ObservedSolverVerdict string   `json:"observed_solver_verdict,omitempty"` // "sat" | "unsat" | "unknown"
 }
 
 // ImplOutcomePayload carries implementation-specific signed fields (NO global next_inventory).
@@ -697,15 +698,17 @@ type AuditRecord struct {
 
 // CLISummary is the single bounded JSON object emitted on stdout with --json (§1).
 type CLISummary struct {
-	Scope       string              `json:"scope"`
-	Mode        DeploymentMode      `json:"mode"`
-	Status      GateStatus          `json:"status"`
-	Reason      string              `json:"reason,omitempty"`
-	CaseID      string              `json:"case_id,omitempty"`
-	Retryable   bool                `json:"retryable"`
-	BaseCommit  string              `json:"base_commit,omitempty"`
-	Candidate   string              `json:"candidate_commit,omitempty"`
-	OpenCount   int                 `json:"open_count,omitempty"`
-	Findings    []DiagnosticFinding `json:"findings,omitempty"`
-	ReceiptHash string              `json:"receipt_hash,omitempty"`
+	Scope            string              `json:"scope"`
+	Mode             DeploymentMode      `json:"mode"`
+	Status           GateStatus          `json:"status"`
+	Reason           string              `json:"reason,omitempty"`
+	CaseID           string              `json:"case_id,omitempty"`
+	Retryable        bool                `json:"retryable"`
+	BaseCommit       string              `json:"base_commit,omitempty"`
+	Candidate        string              `json:"candidate_commit,omitempty"`
+	SelectedPackages []string            `json:"selected_packages,omitempty"`
+	FullScope        *bool               `json:"full_scope,omitempty"`
+	OpenCount        int                 `json:"open_count,omitempty"`
+	Findings         []DiagnosticFinding `json:"findings,omitempty"`
+	ReceiptHash      string              `json:"receipt_hash,omitempty"`
 }

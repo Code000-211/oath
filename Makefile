@@ -15,7 +15,7 @@ test:
 test-race:
 	go test -race -count=1 ./...
 
-test-contract: build
+test-contract:
 	OATH_CHECK_FULL_CONTRACT=1 CGO_ENABLED=$(CGO_ENABLED) go test -v -count=1 ./tests/contract/...
 
 bench: build

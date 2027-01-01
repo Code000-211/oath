@@ -18,7 +18,9 @@ import (
 	"github.com/Code000-211/oath/internal/policy"
 	"github.com/Code000-211/oath/internal/receipt"
 	"github.com/Code000-211/oath/internal/runner"
+	"github.com/Code000-211/oath/internal/spec"
 	"github.com/Code000-211/oath/pkg/oath"
+	formaldesign "github.com/Code000-211/oath/profiles/formal-design"
 )
 
 type specProposalRequest struct {
@@ -26,6 +28,8 @@ type specProposalRequest struct {
 	ParentSpecDigest string               `json:"parent_spec_digest,omitempty"`
 	AffectedIDs      []string             `json:"affected_ids,omitempty"`
 	Clauses          []specProposalClause `json:"clauses,omitempty"`
+	Graph            *spec.ContractGraph  `json:"graph,omitempty"`
+	PriorGraph       *spec.ContractGraph  `json:"prior_graph,omitempty"`
 	Packages         []string             `json:"packages,omitempty"`
 	ExpectedCases    []string             `json:"expected_cases,omitempty"`
 }
@@ -36,22 +40,34 @@ type specProposalClause struct {
 	Summary string `json:"summary,omitempty"`
 }
 
+type specDerivedObligation struct {
+	ID                    string           `json:"id"`
+	NodeID                string           `json:"node_id"`
+	SubjectKind           oath.SubjectKind `json:"subject_kind"`
+	CheckKind             string           `json:"check_kind"`
+	ExpectedSolverVerdict string           `json:"expected_solver_verdict,omitempty"`
+	Mandatory             bool             `json:"mandatory"`
+}
+
 type specCheckSummary struct {
-	Scope           string                   `json:"scope"`
-	Mode            oath.DeploymentMode      `json:"mode"`
-	Advisory        bool                     `json:"advisory"`
-	Status          oath.GateStatus          `json:"status"`
-	LocalStatus     string                   `json:"local_status"`
-	ProtectedStatus string                   `json:"protected_status"`
-	Reason          string                   `json:"reason,omitempty"`
-	Retryable       bool                     `json:"retryable"`
-	BaseCommit      string                   `json:"base_commit,omitempty"`
-	Candidate       string                   `json:"candidate_commit,omitempty"`
-	SpecRevision    string                   `json:"spec_revision"`
-	AffectedIDs     []string                 `json:"affected_ids,omitempty"`
-	ObservedCases   []oath.ObservedCase      `json:"observed_cases,omitempty"`
-	OpenDecisions   []oath.OpenDecision      `json:"open_decisions,omitempty"`
-	Findings        []oath.DiagnosticFinding `json:"findings,omitempty"`
+	Scope              string                   `json:"scope"`
+	Mode               oath.DeploymentMode      `json:"mode"`
+	Advisory           bool                     `json:"advisory"`
+	Status             oath.GateStatus          `json:"status"`
+	LocalStatus        string                   `json:"local_status"`
+	ProtectedStatus    string                   `json:"protected_status"`
+	Reason             string                   `json:"reason,omitempty"`
+	Retryable          bool                     `json:"retryable"`
+	BaseCommit         string                   `json:"base_commit,omitempty"`
+	Candidate          string                   `json:"candidate_commit,omitempty"`
+	SelectedPackages   []string                 `json:"selected_packages,omitempty"`
+	FullScope          *bool                    `json:"full_scope,omitempty"`
+	SpecRevision       string                   `json:"spec_revision"`
+	AffectedIDs        []string                 `json:"affected_ids,omitempty"`
+	DerivedObligations []specDerivedObligation  `json:"derived_obligations,omitempty"`
+	ObservedCases      []oath.ObservedCase      `json:"observed_cases,omitempty"`
+	OpenDecisions      []oath.OpenDecision      `json:"open_decisions,omitempty"`
+	Findings           []oath.DiagnosticFinding `json:"findings,omitempty"`
 }
 
 func cmdCheck(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
@@ -235,14 +251,23 @@ func cmdCheck(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 	}
 
 	runPkgs := packages
+	fullScope := len(packages) == 0
 	if len(runPkgs) == 0 {
 		if _, statErr := os.Stat(filepath.Join(runDir, "go.mod")); statErr == nil {
 			runPkgs = []string{"./..."}
+		}
+	} else {
+		for _, p := range runPkgs {
+			if p == "./..." {
+				fullScope = true
+				break
+			}
 		}
 	}
 
 	if len(runPkgs) > 0 {
 		sup := runner.NewSupervisor(gotest.NewAdapter())
+		localCacheDir := resolveLocalBuildCacheDir(gp.RepoRoot(), *noCache)
 		spec := oath.RunSpec{
 			ProjectID:     projectIDOrDefault(pol, filepath.Base(gp.RepoRoot())),
 			RunID:         fmt.Sprintf("local-%d", time.Now().UTC().UnixNano()),
@@ -254,6 +279,7 @@ func cmdCheck(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 			Group:         "local",
 			TrustDomain:   "local-advisory",
 			IsolationTier: oath.Tier1,
+			BuildCacheDir: localCacheDir,
 			NoCache:       *noCache,
 			Timeout:       5 * time.Minute,
 		}
@@ -323,17 +349,24 @@ func cmdCheck(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 	if len(findings) > 0 {
 		caseID = findings[0].CaseID
 	}
+	var fullScopePtr *bool
+	if len(runPkgs) > 0 {
+		fsVal := fullScope
+		fullScopePtr = &fsVal
+	}
 	return emitCheckSummary(*jsonOut, *quiet, stdout, stderr, oath.CLISummary{
-		Scope:      "check",
-		Mode:       oath.ModeLocal,
-		Status:     status,
-		Reason:     reason,
-		CaseID:     caseID,
-		Retryable:  retryable,
-		BaseCommit: baseOID,
-		Candidate:  candOID,
-		OpenCount:  len(diffRes.ReviewReasons),
-		Findings:   findings,
+		Scope:            "check",
+		Mode:             oath.ModeLocal,
+		Status:           status,
+		Reason:           reason,
+		CaseID:           caseID,
+		Retryable:        retryable,
+		BaseCommit:       baseOID,
+		Candidate:        candOID,
+		SelectedPackages: runPkgs,
+		FullScope:        fullScopePtr,
+		OpenCount:        len(diffRes.ReviewReasons),
+		Findings:         findings,
 	})
 }
 
@@ -383,6 +416,51 @@ func runCheckSpec(
 			idSet[c.ID] = true
 		}
 	}
+
+	// When a ContractGraph is supplied, derive real affected closure and
+	// dependent formal-design obligations (R05, R06, R11, R17) instead of
+	// merely echoing caller-supplied clause IDs.
+	var derivedObls []specDerivedObligation
+	if prop.Graph != nil {
+		var obls []formaldesign.DerivedObligation
+		if prop.PriorGraph != nil {
+			closure, clErr := spec.ComputeAffectedClosure(prop.PriorGraph, prop.Graph)
+			if clErr != nil {
+				st, rc, _ := gateErrDetails(clErr, oath.StatusPolicyViolation, oath.ReasonInvalidSignatureOrSchema)
+				return emitCheckError(jsonOut, quiet, stdout, stderr, st, rc, "", "", nil, fmt.Sprintf("compute affected closure: %v", clErr))
+			}
+			for _, nid := range closure.AffectedNodeIDs {
+				idSet[nid] = true
+			}
+			for _, eid := range closure.AffectedEdgeIDs {
+				idSet[eid] = true
+			}
+			obls, err = formaldesign.DeriveObligationsWithPrior(prop.PriorGraph, prop.Graph)
+		} else {
+			for _, n := range prop.Graph.Nodes {
+				if n.ID != "" {
+					idSet[n.ID] = true
+				}
+			}
+			obls, err = formaldesign.DeriveObligations(prop.Graph)
+		}
+		if err != nil {
+			st, rc, _ := gateErrDetails(err, oath.StatusPolicyViolation, oath.ReasonInvalidSignatureOrSchema)
+			return emitCheckError(jsonOut, quiet, stdout, stderr, st, rc, "", "", nil, fmt.Sprintf("derive formal obligations: %v", err))
+		}
+		derivedObls = make([]specDerivedObligation, 0, len(obls))
+		for _, ob := range obls {
+			derivedObls = append(derivedObls, specDerivedObligation{
+				ID:                    ob.ID,
+				NodeID:                ob.NodeID,
+				SubjectKind:           ob.SubjectKind,
+				CheckKind:             ob.CheckKind,
+				ExpectedSolverVerdict: ob.ExpectedSolverVerdict,
+				Mandatory:             ob.Mandatory,
+			})
+		}
+	}
+
 	affectedIDs := make([]string, 0, len(idSet))
 	for id := range idSet {
 		affectedIDs = append(affectedIDs, id)
@@ -410,32 +488,54 @@ func runCheckSpec(
 	if len(runPkgs) == 0 {
 		runPkgs = prop.Packages
 	}
-
-	out := specCheckSummary{
-		Scope:           "check",
-		Mode:            oath.ModeLocal,
-		Advisory:        true,
-		Status:          oath.StatusEligible,
-		LocalStatus:     "local_complete",
-		ProtectedStatus: "ci_pending",
-		Reason:          oath.ReasonOK,
-		BaseCommit:      baseOID,
-		Candidate:       candOID,
-		SpecRevision:    specRev,
-		AffectedIDs:     affectedIDs,
+	for _, p := range runPkgs {
+		if strings.HasPrefix(strings.TrimSpace(p), "-") {
+			return emitCheckError(jsonOut, quiet, stdout, stderr, oath.StatusPolicyViolation, oath.ReasonInvalidSignatureOrSchema, baseOID, candOID, nil, fmt.Sprintf("spec package argument must not start with '-': %q", p))
+		}
+	}
+	specFullScope := false
+	for _, p := range runPkgs {
+		if p == "./..." {
+			specFullScope = true
+			break
+		}
+	}
+	var specFullScopePtr *bool
+	localStatus := "preview_only"
+	if len(runPkgs) > 0 {
+		v := specFullScope
+		specFullScopePtr = &v
 	}
 
-	if len(prop.Clauses) > 0 {
+	out := specCheckSummary{
+		Scope:              "check",
+		Mode:               oath.ModeLocal,
+		Advisory:           true,
+		Status:             oath.StatusEligible,
+		LocalStatus:        localStatus,
+		ProtectedStatus:    "ci_pending",
+		Reason:             oath.ReasonOK,
+		BaseCommit:         baseOID,
+		Candidate:          candOID,
+		SelectedPackages:   runPkgs,
+		FullScope:          specFullScopePtr,
+		SpecRevision:       specRev,
+		AffectedIDs:        affectedIDs,
+		DerivedObligations: derivedObls,
+	}
+
+	if len(prop.Clauses) > 0 || len(derivedObls) > 0 {
 		out.OpenDecisions = append(out.OpenDecisions, oath.OpenDecision{
 			ID:         "spec-proposal:" + specRev[:12],
 			Kind:       "meaning",
-			Summary:    fmt.Sprintf("proposal contains %d clause change(s); protected approval required", len(prop.Clauses)),
+			Summary:    fmt.Sprintf("proposal contains %d clause change(s) and %d derived obligation(s); protected approval required", len(prop.Clauses), len(derivedObls)),
 			ReasonCode: oath.ReasonSpecUnapprovedEdit,
 		})
 	}
 
 	if len(runPkgs) > 0 {
 		sup := runner.NewSupervisor(gotest.NewAdapter())
+		localCacheDir := resolveLocalBuildCacheDir(repoDir, noCache)
 		spec := oath.RunSpec{
 			ProjectID:     prop.ProjectID,
 			RunID:         fmt.Sprintf("local-spec-%d", time.Now().UTC().UnixNano()),
@@ -447,6 +547,7 @@ func runCheckSpec(
 			Group:         "local",
 			TrustDomain:   "local-advisory",
 			IsolationTier: oath.Tier1,
+			BuildCacheDir: localCacheDir,
 			NoCache:       noCache,
 			ExpectedScope: prop.ExpectedCases,
 			Timeout:       5 * time.Minute,
@@ -493,6 +594,30 @@ func runCheckSpec(
 			out.Status, out.LocalStatus, out.ProtectedStatus, out.SpecRevision[:12], out.Reason)
 	}
 	return int(oath.ExitCodeForStatus(out.Status))
+}
+
+func resolveLocalBuildCacheDir(repoRoot string, noCache bool) string {
+	if noCache || strings.TrimSpace(repoRoot) == "" {
+		return ""
+	}
+	absRoot, err := filepath.Abs(repoRoot)
+	if err != nil {
+		return ""
+	}
+	// Private Mode-A incremental compiler cache strictly isolated under
+	// .oath-local/cache/tier1/local-advisory/gocache (0700, never shared with CI/Tier-2).
+	// Go test execution stays fresh via -count=1; --no-cache forces a cold temp cache.
+	cacheDir := filepath.Join(absRoot, ".oath-local", "cache", "tier1", "local-advisory", "gocache")
+	if err := os.MkdirAll(cacheDir, 0o700); err != nil {
+		return ""
+	}
+	if err := os.Chmod(cacheDir, 0o700); err != nil {
+		return ""
+	}
+	if err := runner.ValidateCacheConfig(oath.Tier1, "local-advisory", cacheDir, false, false); err != nil {
+		return ""
+	}
+	return cacheDir
 }
 
 func emitCheckError(jsonOut, quiet bool, stdout, stderr io.Writer, status oath.GateStatus, reason, baseOID, candOID string, findings []oath.DiagnosticFinding, msg string) int {

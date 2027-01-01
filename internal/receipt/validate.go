@@ -99,6 +99,11 @@ func ValidateVerifierOutcome(raw []byte, expectedSalt, expectedObservableDigest 
 			strings.TrimSpace(out.Design.QualificationDigest) == "" {
 			return nil, oath.NewGateError(oath.StatusPolicyViolation, oath.ReasonInvalidSignatureOrSchema, "design outcome missing required design payload fields", false, nil)
 		}
+		switch out.Design.ObservedSolverVerdict {
+		case "", "sat", "unsat", "unknown":
+		default:
+			return nil, oath.NewGateError(oath.StatusPolicyViolation, oath.ReasonInvalidSignatureOrSchema, fmt.Sprintf("design outcome invalid observed_solver_verdict %q", out.Design.ObservedSolverVerdict), false, nil)
+		}
 	case oath.SubjectKindImplementation:
 		if out.Implementation == nil || out.Design != nil {
 			return nil, oath.NewGateError(oath.StatusPolicyViolation, oath.ReasonSubjectKindMismatch, "implementation outcome must include implementation payload and omit design payload", false, nil)

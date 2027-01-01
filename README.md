@@ -18,13 +18,13 @@ Works directly over unmodified Git (`>= 2.38`) without forking Git or replacing 
 
 | Command | Description |
 | --- | --- |
-| `git oath check [--classify-only] [-- <pkgs>]` | Voluntary local advisory Fast Loop (Mode A) or non-cancellable diff classification (`--classify-only`). |
-| `git oath attest` | Execute candidate verification inside Tier-2 `bwrap` sandbox and emit a signed DSSE `VerifierOutcome`. |
-| `git oath gate` | Evaluate Promotion Gate (`B1` observation default; `B2` enforced admission with optional DSSE receipt signing). |
-| `git oath publish` | Publish a cryptographically verified DSSE `AdmissionReceipt` via local CAS or `--atomic-push`. |
+| `git oath check [--classify-only] [--spec -] [-- <pkgs>]` | Voluntary local advisory Fast Loop (Mode A with private incremental build cache, `-count=1` preserved) or non-cancellable diff classification (`--classify-only`). |
+| `git oath attest` | Execute candidate verification inside Tier-2 `bwrap` sandbox (with `--expected-package`, `--claim-map`, `--scheduler-state`) and emit a signed DSSE `VerifierOutcome`. |
+| `git oath gate` | Evaluate Promotion Gate (`B1` observation default; `B2` enforced admission with live `--github-pr` assignment resolution, enrollment flags, and DSSE `--receipt-key` signing). |
+| `git oath publish` | Publish a cryptographically verified DSSE `AdmissionReceipt` via local CAS, `--atomic-push`, or `--github-update-refs` with 2-phase one-use waiver reservation and live assignment drift checks. |
 | `git oath attempt` | Capture, list, or rebuild local Git attempt checkpoints under `refs/oath/attempts/...`. |
-| `git oath formal` | Verify Lean 4.37+ audits, SMT UNSAT proofs / SAT models, and SMT-LIB 2.7 roundtrip queries. |
-| `git oath probe` | Characterize target Git repository and publisher capabilities (Phase 0). |
+| `git oath formal` | Verify Lean 4.37+ audits, SMT UNSAT proofs / SAT models, and SMT-LIB 2.7 roundtrip queries (enforcing explicit premises on implications). |
+| `git oath probe` | Characterize target Git repository and live GitHub/Forgejo publisher capabilities (`--github-owner`/`--forgejo-url`, `--require-qualified`). |
 | `git oath init` | Propose a starter `.oath/policy.json` for human review (grants zero trust). |
 | `git oath waive` | Sign or verify a detached, scoped Waiver DSSE envelope. |
 

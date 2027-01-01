@@ -564,7 +564,7 @@ func (c *GitHubClient) FetchPullRequestAssignments(
 		if s.ValidAfter != nil && now.Before(*s.ValidAfter) {
 			continue
 		}
-		if s.ValidBefore != nil && now.After(*s.ValidBefore) {
+		if s.ValidBefore != nil && !now.Before(*s.ValidBefore) {
 			continue
 		}
 		signerByPrincipal[strings.ToLower(strings.TrimSpace(s.Principal))] = s

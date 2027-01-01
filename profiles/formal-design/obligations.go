@@ -645,6 +645,17 @@ func validateDesignOutcome(ob DerivedObligation, out *oath.VerifierOutcome, poli
 	if ob.ProtectedQueryType != "" && out.Purpose != ob.ProtectedQueryType {
 		return fmt.Errorf("unrelated query purpose %q != protected query_type %q", out.Purpose, ob.ProtectedQueryType)
 	}
+	// R03/R06/R16: Directly reconcile ExpectedSolverVerdict ("sat" / "unsat") against
+	// the observed solver verdict carried in the signed DesignOutcomePayload.
+	if ob.ExpectedSolverVerdict != "" {
+		obsVerdict := strings.ToLower(strings.TrimSpace(out.Design.ObservedSolverVerdict))
+		if obsVerdict == "" {
+			return fmt.Errorf("design outcome missing observed_solver_verdict (expected %q)", ob.ExpectedSolverVerdict)
+		}
+		if obsVerdict != strings.ToLower(strings.TrimSpace(ob.ExpectedSolverVerdict)) {
+			return fmt.Errorf("design outcome observed_solver_verdict %q != expected_solver_verdict %q", obsVerdict, ob.ExpectedSolverVerdict)
+		}
+	}
 	if ob.TargetDigest != "" && out.Design.TargetDigest != ob.TargetDigest {
 		return fmt.Errorf("design outcome target_digest stale or mismatched")
 	}

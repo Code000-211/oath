@@ -421,6 +421,16 @@ func TestR43_ReviewRequiredPreservesBindingAndResumesSameCommit(t *testing.T) {
 	if len(bStore.EvaluationsFor(bindKey)) != 1 {
 		t.Fatalf("expected intermediate review_required history preserved")
 	}
+	RecordSubcheck(t, "R43", "review_required_preserves_eval", "intermediate review_required evaluation persisted without burning write-once eligible binding")
+
+	// Verify resumed evaluation uses the exact same commit C and single run ID without re-launching on duplicate ack.
+	if resResume.Receipt.CandidateCommit != cand || len(resResume.Receipt.SealedRunIDs) != 1 || resResume.Receipt.SealedRunIDs[0] != "run-r43" {
+		t.Fatalf("resumed receipt did not reuse exact commit C and single run: %+v", resResume.Receipt)
+	}
+	if _, createdDup, err := bStore.BindEligible(bindKey, resResume.Receipt, recDigest); err != nil || createdDup {
+		t.Fatalf("duplicate approval ack must be idempotent without creating a second binding: created=%v err=%v", createdDup, err)
+	}
+	RecordSubcheck(t, "R43", "resume_same_c_after_approval_once", "resumed cleanly on exact same commit C with single run and idempotent duplicate ack")
 
 	// 3. inconclusive MUST NOT auto-retry (Retryable == false).
 	inInc := e.baseGateInput(base, cand, newSpec, m, d, inv, out)

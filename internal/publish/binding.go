@@ -35,16 +35,26 @@ type BindingRecord struct {
 	BoundAt       time.Time              `json:"bound_at"`
 }
 
+// WaiverReservation records an exclusive in-flight reservation of a one-use waiver
+// tied to a specific bound (project, ref, B, C, receipt_digest) transition before
+// final consumption upon confirmed publication (R47, R50).
+type WaiverReservation struct {
+	BindingKey    string    `json:"binding_key"`
+	ReceiptDigest string    `json:"receipt_digest"`
+	ReservedAt    time.Time `json:"reserved_at"`
+}
+
 type persistedBindingStore struct {
 	SchemaVersion   string                           `json:"schema_version"`
 	Bindings        map[string]BindingRecord         `json:"bindings"`
 	Evaluations     map[string][]oath.GateEvaluation `json:"evaluations"`
+	ReservedWaivers map[string]WaiverReservation     `json:"reserved_waivers,omitempty"`
 	ConsumedWaivers map[string]bool                  `json:"consumed_waivers,omitempty"`
 }
 
 // BindingStore is a thread-safe, cross-process-locked, optionally durable JSON
 // store for write-once eligible publication bindings, append-only intermediate
-// gate evaluations, and durably consumed one-use waivers.
+// gate evaluations, and 2-phase reserved/consumed one-use waivers.
 // All disk I/O runs off the read lock.
 type BindingStore struct {
 	path    string
@@ -53,6 +63,7 @@ type BindingStore struct {
 	mu              sync.RWMutex
 	bindings        map[string]BindingRecord
 	evaluations     map[string][]oath.GateEvaluation
+	reservedWaivers map[string]WaiverReservation
 	consumedWaivers map[string]bool
 }
 
@@ -62,6 +73,7 @@ func NewBindingStore(path string) (*BindingStore, error) {
 		path:            path,
 		bindings:        make(map[string]BindingRecord),
 		evaluations:     make(map[string][]oath.GateEvaluation),
+		reservedWaivers: make(map[string]WaiverReservation),
 		consumedWaivers: make(map[string]bool),
 	}
 	if path == "" {
@@ -106,15 +118,23 @@ func (s *BindingStore) reloadLocked() error {
 		}
 		evals[k] = cp
 	}
+	reserved := make(map[string]WaiverReservation, len(ps.ReservedWaivers))
+	for wid, resv := range ps.ReservedWaivers {
+		if wid != "" && resv.BindingKey != "" && resv.ReceiptDigest != "" {
+			reserved[wid] = resv
+		}
+	}
 	consumed := make(map[string]bool, len(ps.ConsumedWaivers))
 	for wid, used := range ps.ConsumedWaivers {
 		if used && wid != "" {
 			consumed[wid] = true
+			delete(reserved, wid)
 		}
 	}
 	s.mu.Lock()
 	s.bindings = bindings
 	s.evaluations = evals
+	s.reservedWaivers = reserved
 	s.consumedWaivers = consumed
 	s.mu.Unlock()
 	return nil
@@ -229,11 +249,12 @@ func (s *BindingStore) BindEligible(key oath.ReceiptBindingKey, recInput *oath.A
 	nextBindings[kStr] = cloneBinding(rec)
 
 	nextEvals := cloneEvaluationsMap(s.evaluations)
+	nextReserved := cloneReservationMap(s.reservedWaivers)
 	nextConsumed := cloneBoolMap(s.consumedWaivers)
 	s.mu.RUnlock()
 
 	if s.path != "" {
-		if err := persistBindingStore(s.path, nextBindings, nextEvals, nextConsumed); err != nil {
+		if err := persistBindingStore(s.path, nextBindings, nextEvals, nextReserved, nextConsumed); err != nil {
 			return nil, false, oath.NewGateError(oath.StatusInconclusive, oath.ReasonInfraFault, "persist binding store", true, err)
 		}
 	}
@@ -246,13 +267,14 @@ func (s *BindingStore) BindEligible(key oath.ReceiptBindingKey, recInput *oath.A
 	return &out, true, nil
 }
 
-// BindEligibleWithWaivers atomically (under both in-process writeMu and cross-process
-// Flock) checks that none of waiverIDs have already been consumed by another transition,
-// creates the write-once binding for (project, ref, B, C), and marks waiverIDs consumed
-// in a single atomic write (P1-12, R47, R50).
-// If the exact (key, receiptDigest) binding already exists, it returns created=false
-// idempotently without re-failing on its own already-consumed waivers.
-func (s *BindingStore) BindEligibleWithWaivers(key oath.ReceiptBindingKey, recInput *oath.AdmissionReceipt, receiptDigest string, waiverIDs []string) (*BindingRecord, bool, error) {
+// ReserveBindingAndWaivers implements Phase 1 of the unified 2-phase one-use waiver
+// lifecycle (R47, R50): under cross-process Flock it creates the write-once eligible
+// binding for (project, ref, B, C) AND exclusively reserves every waiver in waiverIDs
+// for (key, receiptDigest) WITHOUT marking them consumed until publication succeeds.
+// Concurrent or subsequent transitions attempting to reuse a consumed or reserved
+// waiver are rejected fail-closed with ReasonWaiverAlreadyConsumed.
+// Re-invoking with the exact same (key, receiptDigest) returns created=false idempotently.
+func (s *BindingStore) ReserveBindingAndWaivers(key oath.ReceiptBindingKey, recInput *oath.AdmissionReceipt, receiptDigest string, waiverIDs []string) (*BindingRecord, bool, error) {
 	if key.ProjectID == "" || key.TargetRef == "" || key.BaseCommit == "" || key.CandidateCommit == "" {
 		return nil, false, oath.NewGateError(oath.StatusPolicyViolation, oath.ReasonObservableInputsMismatch, "binding key fields must be non-empty", false, nil)
 	}
@@ -272,17 +294,9 @@ func (s *BindingStore) BindEligibleWithWaivers(key oath.ReceiptBindingKey, recIn
 		)
 	}
 
-	cleanedWaivers := make([]string, 0, len(waiverIDs))
-	seenWaiver := make(map[string]bool, len(waiverIDs))
-	for _, rawID := range waiverIDs {
-		wid := strings.TrimSpace(rawID)
-		if wid == "" {
-			return nil, false, oath.NewGateError(oath.StatusPolicyViolation, oath.ReasonWaiverInvalid, "waiverID must not be empty", false, nil)
-		}
-		if !seenWaiver[wid] {
-			seenWaiver[wid] = true
-			cleanedWaivers = append(cleanedWaivers, wid)
-		}
+	cleanedWaivers, err := normalizeWaiverIDs(waiverIDs)
+	if err != nil {
+		return nil, false, err
 	}
 
 	kStr := BindingKeyString(key)
@@ -301,21 +315,67 @@ func (s *BindingStore) BindEligibleWithWaivers(key oath.ReceiptBindingKey, recIn
 		}
 	}
 
+	now := time.Now().UTC()
+
 	s.mu.RLock()
 	if existing, ok := s.bindings[kStr]; ok {
-		s.mu.RUnlock()
-		if existing.ReceiptDigest == receiptDigest {
-			out := cloneBinding(existing)
-			return &out, false, nil
+		if existing.ReceiptDigest != receiptDigest {
+			s.mu.RUnlock()
+			return nil, false, oath.NewGateError(
+				oath.StatusPolicyViolation,
+				oath.ReasonReceiptAlreadyBound,
+				fmt.Sprintf("slot already bound to digest %q, rejecting %q", existing.ReceiptDigest, receiptDigest),
+				false,
+				nil,
+			)
 		}
-		return nil, false, oath.NewGateError(
-			oath.StatusPolicyViolation,
-			oath.ReasonReceiptAlreadyBound,
-			fmt.Sprintf("slot already bound to digest %q, rejecting %q", existing.ReceiptDigest, receiptDigest),
-			false,
-			nil,
-		)
+		// Idempotent retry for the exact same (key, receiptDigest): ensure no waiver was
+		// taken by another transition, and re-reserve any unconsumed waiver if released.
+		needPersist := false
+		nextReserved := cloneReservationMap(s.reservedWaivers)
+		for _, wid := range cleanedWaivers {
+			if s.consumedWaivers[wid] {
+				continue
+			}
+			if resv, reserved := s.reservedWaivers[wid]; reserved {
+				if resv.BindingKey != kStr || resv.ReceiptDigest != receiptDigest {
+					s.mu.RUnlock()
+					return nil, false, oath.NewGateError(
+						oath.StatusPolicyViolation,
+						oath.ReasonWaiverAlreadyConsumed,
+						fmt.Sprintf("one-use waiver %q is exclusively reserved by another transition", wid),
+						false,
+						nil,
+					)
+				}
+				continue
+			}
+			nextReserved[wid] = WaiverReservation{
+				BindingKey:    kStr,
+				ReceiptDigest: receiptDigest,
+				ReservedAt:    now,
+			}
+			needPersist = true
+		}
+		nextBindings := cloneBindingsMap(s.bindings)
+		nextEvals := cloneEvaluationsMap(s.evaluations)
+		nextConsumed := cloneBoolMap(s.consumedWaivers)
+		out := cloneBinding(existing)
+		s.mu.RUnlock()
+
+		if needPersist {
+			if s.path != "" {
+				if err := persistBindingStore(s.path, nextBindings, nextEvals, nextReserved, nextConsumed); err != nil {
+					return nil, false, oath.NewGateError(oath.StatusInconclusive, oath.ReasonInfraFault, "persist binding store reservation", true, err)
+				}
+			}
+			s.mu.Lock()
+			s.reservedWaivers = nextReserved
+			s.mu.Unlock()
+		}
+		return &out, false, nil
 	}
+
 	for _, wid := range cleanedWaivers {
 		if s.consumedWaivers[wid] {
 			s.mu.RUnlock()
@@ -327,39 +387,207 @@ func (s *BindingStore) BindEligibleWithWaivers(key oath.ReceiptBindingKey, recIn
 				nil,
 			)
 		}
+		if resv, reserved := s.reservedWaivers[wid]; reserved && (resv.BindingKey != kStr || resv.ReceiptDigest != receiptDigest) {
+			s.mu.RUnlock()
+			return nil, false, oath.NewGateError(
+				oath.StatusPolicyViolation,
+				oath.ReasonWaiverAlreadyConsumed,
+				fmt.Sprintf("one-use waiver %q is exclusively reserved by an in-flight transition", wid),
+				false,
+				nil,
+			)
+		}
 	}
-	nextBindings := make(map[string]BindingRecord, len(s.bindings)+1)
-	for k, v := range s.bindings {
-		nextBindings[k] = cloneBinding(v)
-	}
+
+	nextBindings := cloneBindingsMap(s.bindings)
 	rec := BindingRecord{
 		Key:           key,
 		ReceiptDigest: receiptDigest,
 		Receipt:       cloneReceipt(*recInput),
-		BoundAt:       time.Now().UTC(),
+		BoundAt:       now,
 	}
 	nextBindings[kStr] = cloneBinding(rec)
 
 	nextEvals := cloneEvaluationsMap(s.evaluations)
-	nextConsumed := cloneBoolMap(s.consumedWaivers)
+	nextReserved := cloneReservationMap(s.reservedWaivers)
 	for _, wid := range cleanedWaivers {
-		nextConsumed[wid] = true
+		nextReserved[wid] = WaiverReservation{
+			BindingKey:    kStr,
+			ReceiptDigest: receiptDigest,
+			ReservedAt:    now,
+		}
 	}
+	nextConsumed := cloneBoolMap(s.consumedWaivers)
 	s.mu.RUnlock()
 
 	if s.path != "" {
-		if err := persistBindingStore(s.path, nextBindings, nextEvals, nextConsumed); err != nil {
+		if err := persistBindingStore(s.path, nextBindings, nextEvals, nextReserved, nextConsumed); err != nil {
 			return nil, false, oath.NewGateError(oath.StatusInconclusive, oath.ReasonInfraFault, "persist binding store", true, err)
 		}
 	}
 
 	s.mu.Lock()
 	s.bindings = nextBindings
-	s.consumedWaivers = nextConsumed
+	s.reservedWaivers = nextReserved
 	s.mu.Unlock()
 
 	out := cloneBinding(rec)
 	return &out, true, nil
+}
+
+// CommitWaiversConsumed implements Phase 2a of the unified 2-phase one-use waiver
+// lifecycle (R47, R50): strictly after confirmed transition publication (or crash
+// reconciliation confirming C landed), atomically moves waiverIDs from reserved
+// to durably consumed under cross-process Flock.
+func (s *BindingStore) CommitWaiversConsumed(key oath.ReceiptBindingKey, receiptDigest string, waiverIDs []string) error {
+	cleanedWaivers, err := normalizeWaiverIDs(waiverIDs)
+	if err != nil {
+		return err
+	}
+	if len(cleanedWaivers) == 0 {
+		return nil
+	}
+	kStr := BindingKeyString(key)
+
+	s.writeMu.Lock()
+	defer s.writeMu.Unlock()
+
+	if s.path != "" {
+		unlock, err := lockFileExclusive(s.path + ".lock")
+		if err != nil {
+			return oath.NewGateError(oath.StatusInconclusive, oath.ReasonInfraFault, "acquire binding store lock", true, err)
+		}
+		defer unlock()
+		if err := s.reloadLocked(); err != nil {
+			return oath.NewGateError(oath.StatusInconclusive, oath.ReasonInfraFault, "reload binding store", true, err)
+		}
+	}
+
+	s.mu.RLock()
+	nextBindings := cloneBindingsMap(s.bindings)
+	nextEvals := cloneEvaluationsMap(s.evaluations)
+	nextReserved := cloneReservationMap(s.reservedWaivers)
+	nextConsumed := cloneBoolMap(s.consumedWaivers)
+	changed := false
+	for _, wid := range cleanedWaivers {
+		if resv, ok := nextReserved[wid]; ok {
+			if resv.BindingKey == kStr && resv.ReceiptDigest == receiptDigest {
+				delete(nextReserved, wid)
+				changed = true
+			}
+		}
+		if !nextConsumed[wid] {
+			nextConsumed[wid] = true
+			changed = true
+		}
+	}
+	s.mu.RUnlock()
+
+	if !changed {
+		return nil
+	}
+	if s.path != "" {
+		if err := persistBindingStore(s.path, nextBindings, nextEvals, nextReserved, nextConsumed); err != nil {
+			return oath.NewGateError(oath.StatusInconclusive, oath.ReasonInfraFault, "persist committed waivers", true, err)
+		}
+	}
+
+	s.mu.Lock()
+	s.reservedWaivers = nextReserved
+	s.consumedWaivers = nextConsumed
+	s.mu.Unlock()
+	return nil
+}
+
+// ReleaseWaiverReservations implements Phase 2b of the unified 2-phase waiver
+// lifecycle: releases in-flight reservations owned by (key, receiptDigest) ONLY
+// when the ref update has been proven NOT to have landed (and never un-consumes
+// an already-consumed waiver).
+func (s *BindingStore) ReleaseWaiverReservations(key oath.ReceiptBindingKey, receiptDigest string, waiverIDs []string) error {
+	cleanedWaivers, err := normalizeWaiverIDs(waiverIDs)
+	if err != nil {
+		return err
+	}
+	if len(cleanedWaivers) == 0 {
+		return nil
+	}
+	kStr := BindingKeyString(key)
+
+	s.writeMu.Lock()
+	defer s.writeMu.Unlock()
+
+	if s.path != "" {
+		unlock, err := lockFileExclusive(s.path + ".lock")
+		if err != nil {
+			return oath.NewGateError(oath.StatusInconclusive, oath.ReasonInfraFault, "acquire binding store lock", true, err)
+		}
+		defer unlock()
+		if err := s.reloadLocked(); err != nil {
+			return oath.NewGateError(oath.StatusInconclusive, oath.ReasonInfraFault, "reload binding store", true, err)
+		}
+	}
+
+	s.mu.RLock()
+	nextBindings := cloneBindingsMap(s.bindings)
+	nextEvals := cloneEvaluationsMap(s.evaluations)
+	nextReserved := cloneReservationMap(s.reservedWaivers)
+	nextConsumed := cloneBoolMap(s.consumedWaivers)
+	changed := false
+	for _, wid := range cleanedWaivers {
+		if nextConsumed[wid] {
+			continue
+		}
+		if resv, ok := nextReserved[wid]; ok && resv.BindingKey == kStr && resv.ReceiptDigest == receiptDigest {
+			delete(nextReserved, wid)
+			changed = true
+		}
+	}
+	s.mu.RUnlock()
+
+	if !changed {
+		return nil
+	}
+	if s.path != "" {
+		if err := persistBindingStore(s.path, nextBindings, nextEvals, nextReserved, nextConsumed); err != nil {
+			return oath.NewGateError(oath.StatusInconclusive, oath.ReasonInfraFault, "persist released waiver reservations", true, err)
+		}
+	}
+
+	s.mu.Lock()
+	s.reservedWaivers = nextReserved
+	s.mu.Unlock()
+	return nil
+}
+
+// BindEligibleWithWaivers preserves backward compatibility by executing both
+// ReserveBindingAndWaivers and CommitWaiversConsumed atomically. Production
+// publishers should prefer the explicit 2-phase ReserveBindingAndWaivers ->
+// ref update -> CommitWaiversConsumed flow (R47, R50).
+func (s *BindingStore) BindEligibleWithWaivers(key oath.ReceiptBindingKey, recInput *oath.AdmissionReceipt, receiptDigest string, waiverIDs []string) (*BindingRecord, bool, error) {
+	rec, created, err := s.ReserveBindingAndWaivers(key, recInput, receiptDigest, waiverIDs)
+	if err != nil {
+		return nil, false, err
+	}
+	if err := s.CommitWaiversConsumed(key, receiptDigest, waiverIDs); err != nil {
+		return nil, false, err
+	}
+	return rec, created, nil
+}
+
+func normalizeWaiverIDs(waiverIDs []string) ([]string, error) {
+	cleaned := make([]string, 0, len(waiverIDs))
+	seen := make(map[string]bool, len(waiverIDs))
+	for _, rawID := range waiverIDs {
+		wid := strings.TrimSpace(rawID)
+		if wid == "" {
+			return nil, oath.NewGateError(oath.StatusPolicyViolation, oath.ReasonWaiverInvalid, "waiverID must not be empty", false, nil)
+		}
+		if !seen[wid] {
+			seen[wid] = true
+			cleaned = append(cleaned, wid)
+		}
+	}
+	return cleaned, nil
 }
 
 // LookupBinding returns the write-once eligible binding for key, if present.
@@ -412,11 +640,12 @@ func (s *BindingStore) RecordEvaluation(eval *oath.GateEvaluation) error {
 	}
 	nextEvals := cloneEvaluationsMap(s.evaluations)
 	nextEvals[kStr] = append(nextEvals[kStr], cloneEvaluation(*eval))
+	nextReserved := cloneReservationMap(s.reservedWaivers)
 	nextConsumed := cloneBoolMap(s.consumedWaivers)
 	s.mu.RUnlock()
 
 	if s.path != "" {
-		if err := persistBindingStore(s.path, nextBindings, nextEvals, nextConsumed); err != nil {
+		if err := persistBindingStore(s.path, nextBindings, nextEvals, nextReserved, nextConsumed); err != nil {
 			return oath.NewGateError(oath.StatusInconclusive, oath.ReasonInfraFault, "persist evaluation history", true, err)
 		}
 	}
@@ -458,17 +687,20 @@ func (s *BindingStore) MarkWaiverConsumed(waiverID string) error {
 		nextBindings[k] = cloneBinding(v)
 	}
 	nextEvals := cloneEvaluationsMap(s.evaluations)
+	nextReserved := cloneReservationMap(s.reservedWaivers)
+	delete(nextReserved, wid)
 	nextConsumed := cloneBoolMap(s.consumedWaivers)
 	nextConsumed[wid] = true
 	s.mu.RUnlock()
 
 	if s.path != "" {
-		if err := persistBindingStore(s.path, nextBindings, nextEvals, nextConsumed); err != nil {
+		if err := persistBindingStore(s.path, nextBindings, nextEvals, nextReserved, nextConsumed); err != nil {
 			return oath.NewGateError(oath.StatusInconclusive, oath.ReasonInfraFault, "persist consumed waivers", true, err)
 		}
 	}
 
 	s.mu.Lock()
+	s.reservedWaivers = nextReserved
 	s.consumedWaivers = nextConsumed
 	s.mu.Unlock()
 	return nil
@@ -479,6 +711,15 @@ func (s *BindingStore) IsWaiverConsumed(waiverID string) bool {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 	return s.consumedWaivers[strings.TrimSpace(waiverID)]
+}
+
+// IsWaiverReserved reports whether waiverID is currently exclusively reserved
+// by an in-flight bound transition awaiting publication confirmation.
+func (s *BindingStore) IsWaiverReserved(waiverID string) (WaiverReservation, bool) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	resv, ok := s.reservedWaivers[strings.TrimSpace(waiverID)]
+	return resv, ok
 }
 
 // ConsumedWaivers returns a cloned map of all durably consumed waiver IDs.
@@ -545,6 +786,22 @@ func cloneEvaluationsMap(m map[string][]oath.GateEvaluation) map[string][]oath.G
 	return out
 }
 
+func cloneBindingsMap(m map[string]BindingRecord) map[string]BindingRecord {
+	out := make(map[string]BindingRecord, len(m)+1)
+	for k, v := range m {
+		out[k] = cloneBinding(v)
+	}
+	return out
+}
+
+func cloneReservationMap(m map[string]WaiverReservation) map[string]WaiverReservation {
+	out := make(map[string]WaiverReservation, len(m)+1)
+	for k, v := range m {
+		out[k] = v
+	}
+	return out
+}
+
 func cloneBoolMap(m map[string]bool) map[string]bool {
 	out := make(map[string]bool, len(m)+1)
 	for k, v := range m {
@@ -555,7 +812,7 @@ func cloneBoolMap(m map[string]bool) map[string]bool {
 	return out
 }
 
-func persistBindingStore(path string, bindings map[string]BindingRecord, evaluations map[string][]oath.GateEvaluation, consumedWaivers map[string]bool) error {
+func persistBindingStore(path string, bindings map[string]BindingRecord, evaluations map[string][]oath.GateEvaluation, reservedWaivers map[string]WaiverReservation, consumedWaivers map[string]bool) error {
 	// Ensure deterministic map ordering isn't required by JSON consumers; sort is cosmetic here.
 	keys := make([]string, 0, len(bindings))
 	for k := range bindings {
@@ -566,6 +823,7 @@ func persistBindingStore(path string, bindings map[string]BindingRecord, evaluat
 		SchemaVersion:   bindingStoreSchemaVersion,
 		Bindings:        bindings,
 		Evaluations:     evaluations,
+		ReservedWaivers: reservedWaivers,
 		ConsumedWaivers: consumedWaivers,
 	}
 	data, err := json.MarshalIndent(ps, "", "  ")

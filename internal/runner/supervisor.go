@@ -310,6 +310,7 @@ func (s *Supervisor) parseAndPopulate(r io.Reader, spec oath.RunSpec, independen
 		Platform:             spec.Platform,
 		Purpose:              spec.Purpose,
 		IndependentObserver:  independent,
+		ExpectedPackages:     spec.ExpectedPackages,
 		ExpectedCases:        spec.ExpectedScope,
 		PreDeclaredPlatforms: spec.PreDeclaredPlatforms,
 		ClaimMappings:        spec.ClaimMappings,

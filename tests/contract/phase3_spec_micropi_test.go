@@ -64,12 +64,13 @@ func makeFormalOutcome(obl formaldesign.DerivedObligation, candCommit string, pa
 	}
 	if obl.SubjectKind == oath.SubjectKindDesign {
 		out.Design = &oath.DesignOutcomePayload{
-			StatementID:         obl.StatementID,
-			TargetDigest:        obl.TargetDigest,
-			DomainDigest:        obl.DomainDigest,
-			TransitiveDeps:      append([]string(nil), obl.TransitiveDeps...),
-			QualificationDigest: contractSHA256("qual-" + obl.ID),
-			ProofOrModelDigest:  contractSHA256("proof-" + obl.ID),
+			StatementID:           obl.StatementID,
+			TargetDigest:          obl.TargetDigest,
+			DomainDigest:          obl.DomainDigest,
+			TransitiveDeps:        append([]string(nil), obl.TransitiveDeps...),
+			QualificationDigest:   contractSHA256("qual-" + obl.ID),
+			ProofOrModelDigest:    contractSHA256("proof-" + obl.ID),
+			ObservedSolverVerdict: obl.ExpectedSolverVerdict,
 		}
 		if obl.ProtectedQueryType != "" {
 			out.Purpose = obl.ProtectedQueryType
@@ -860,7 +861,8 @@ func TestR56_R57_R60_MicroPiVerifyController(t *testing.T) {
 	}
 	RecordScenario(t, "R57", "ci_pending terminates local pass, ToolStatus & SlashStatus read unified stored projection, and resume preserves valid results and audit history")
 
-	// R60: concurrent status reads & off-lock persistence under -race; stale revision rejected.
+	// R60: concurrent status reads & off-lock persistence under -race; stale revision rejected;
+	// assert ZERO errors from every concurrent PersistState call AND reload/verify disk state (report.json + graph.json)!
 	newRev := ctrl.AdvanceRevision()
 	staleProj := proj
 	staleProj.Revision = rev // older than newRev
@@ -868,6 +870,8 @@ func TestR56_R57_R60_MicroPiVerifyController(t *testing.T) {
 	if accepted, err := ctrl.PersistState(staleProj, micropiGraph("g", "rev-1", "s")); err != nil || accepted {
 		t.Fatalf("stale revision must NOT overwrite newer revision: accepted=%v err=%v", accepted, err)
 	}
+	RecordSubcheck(t, "R60", "stale_revision_rejected", "stale older revision rejected without overwriting active revision")
+
 	var wg sync.WaitGroup
 	for i := 0; i < 8; i++ {
 		wg.Add(1)
@@ -879,30 +883,65 @@ func TestR56_R57_R60_MicroPiVerifyController(t *testing.T) {
 			}
 		}()
 	}
+	type persistOutcome struct {
+		id       int
+		accepted bool
+		err      error
+	}
+	outCh := make(chan persistOutcome, 4)
 	for i := 0; i < 4; i++ {
 		wg.Add(1)
 		go func(id int) {
 			defer wg.Done()
-			_, _ = ctrl.PersistState(micropi.StoredProjection{
+			accepted, pErr := ctrl.PersistState(micropi.StoredProjection{
 				Revision: newRev, Status: "local_complete", UpdatedAt: time.Now().UTC(),
 				ValidResults: map[string]string{fmt.Sprintf("k-%d", id): "pass"},
 			}, micropiGraph("g", fmt.Sprintf("rev-%d", id), "s"))
+			outCh <- persistOutcome{id: id, accepted: accepted, err: pErr}
 		}(i)
 	}
 	wg.Wait()
+	close(outCh)
+	for po := range outCh {
+		if po.err != nil || !po.accepted {
+			t.Fatalf("concurrent PersistState[%d] failed: accepted=%v err=%v", po.id, po.accepted, po.err)
+		}
+	}
+	RecordSubcheck(t, "R60", "concurrent_persist_zero_errors", "all 4 concurrent PersistState calls returned accepted=true with zero errors under -race")
+
 	if got := ctrl.ToolStatus().Revision; got != newRev {
 		t.Fatalf("expected active revision %d, got %d", newRev, got)
 	}
-	if _, err := os.Stat(filepath.Join(dir, "report.json")); err != nil {
-		t.Fatalf("expected persisted report.json: %v", err)
+	reportRaw, err := os.ReadFile(filepath.Join(dir, "report.json"))
+	if err != nil {
+		t.Fatalf("read persisted report.json: %v", err)
 	}
-	RecordScenario(t, "R60", "concurrent status reads and off-lock persistence race-free; stale revision cannot complete newer revision")
+	var diskReport micropi.StoredProjection
+	if err := receipt.DecodeStrictJSON(reportRaw, &diskReport); err != nil {
+		t.Fatalf("decode persisted report.json: %v", err)
+	}
+	if diskReport.Revision != newRev || diskReport.Status != "local_complete" || len(diskReport.ValidResults) != 1 {
+		t.Fatalf("inconsistent reloaded report.json: %+v", diskReport)
+	}
+	graphRaw, err := os.ReadFile(filepath.Join(dir, "graph.json"))
+	if err != nil {
+		t.Fatalf("read persisted graph.json: %v", err)
+	}
+	var diskGraph spec.ContractGraph
+	if err := receipt.DecodeStrictJSON(graphRaw, &diskGraph); err != nil {
+		t.Fatalf("decode persisted graph.json: %v", err)
+	}
+	if diskGraph.GraphID != "g" || len(diskGraph.Nodes) != 1 {
+		t.Fatalf("inconsistent reloaded graph.json: %+v", diskGraph)
+	}
+	RecordSubcheck(t, "R60", "reloaded_disk_state_consistent", "reloaded report.json and graph.json decoded strictly with consistent active revision")
+	RecordScenario(t, "R60", "concurrent status reads and off-lock persistence race-free with zero errors and verified consistent disk state; stale revision rejected")
 }
 
-// R58 & R59: SpecCoverageReconciler sharing one immutable StaticSpecIndex,
-// partial cannot discharge full reconciliation, and TWO SEPARATE negative assertions
-// (Freeze-Review §4): (1) removed required claim mapping, (2) removed required fixture comparison,
-// preserving exact 30 direct + 5 Hub non-direct fixture scope.
+// R58 & R59: SpecCoverageReconciler sharing one immutable StaticSpecIndex built by a REAL
+// filesystem scanner (`StaticIndexScanner.ScanDir`, verified ScanCount == 1 across partial + full),
+// partial cannot discharge full reconciliation, and FOUR SEPARATE negative assertions preserving
+// the exact real µPi 35-fixture split (30 direct Go + 4 Hub behavioral + 1 gate-record-approve runtime).
 func TestR58_R59_MicroPiSpecCoverageReconciler(t *testing.T) {
 	claims := []string{"C1", "C2"}
 	subtests := []string{"TestOne", "TestTwo"}
@@ -910,77 +949,113 @@ func TestR58_R59_MicroPiSpecCoverageReconciler(t *testing.T) {
 	for i := 0; i < 30; i++ {
 		direct[i] = fmt.Sprintf("dir_%02d", i+1)
 	}
-	hub := make([]string, 5)
+	hub := []string{
+		"hub-incident-post-fix",
+		"hub-bug-a",
+		"hub-bug-b",
+		"hub-f5-reporter-blocked",
+	}
+	gateRec := []string{"gate-record-approve"}
+
+	// Create real *_test.go files on disk so StaticIndexScanner performs real filesystem walks & reads.
+	scanRoot := t.TempDir()
 	for i := 0; i < 5; i++ {
-		hub[i] = fmt.Sprintf("hub_%02d", i+1)
+		p := filepath.Join(scanRoot, fmt.Sprintf("mod_%02d_test.go", i))
+		if err := os.WriteFile(p, []byte(fmt.Sprintf("package mod\n// real test source %d\n", i)), 0o600); err != nil {
+			t.Fatal(err)
+		}
 	}
-	idx, err := micropi.BuildStaticSpecIndex(42, claims, subtests, direct, hub)
+	scanner := micropi.NewStaticIndexScanner()
+	idx, err := scanner.ScanDir(scanRoot, claims, subtests, direct, hub, gateRec)
 	if err != nil {
-		t.Fatalf("BuildStaticSpecIndex: %v", err)
+		t.Fatalf("ScanDir: %v", err)
 	}
-	rec, err := micropi.NewSpecCoverageReconciler(idx)
+	if scanner.ScanCount() != 1 || scanner.FilesRead() != 5 || idx.FilesScanned != 5 || idx.ScannedFilesDigest == "" {
+		t.Fatalf("expected 1 real fs scan reading 5 *_test.go files: scans=%d reads=%d idx=%+v", scanner.ScanCount(), scanner.FilesRead(), idx)
+	}
+	rec, err := micropi.NewSpecCoverageReconcilerWithScanner(idx, scanner)
 	if err != nil {
-		t.Fatalf("NewSpecCoverageReconciler: %v", err)
+		t.Fatalf("NewSpecCoverageReconcilerWithScanner: %v", err)
 	}
 
-	makeFullCat := func() micropi.DynamicCatalog {
+	makeFullCat := func(runID string) micropi.DynamicCatalog {
 		df := make(map[string]bool, 30)
 		for _, id := range direct {
 			df[id] = true
 		}
-		hf := make(map[string]bool, 5)
+		hf := make(map[string]bool, 4)
 		for _, id := range hub {
 			hf[id] = true
 		}
 		return micropi.DynamicCatalog{
-			RunID:                "run-full-1",
-			Purpose:              micropi.PurposeSpecCovFull,
-			OuterTestPassed:      true,
-			ObservedSubtests:     map[string]bool{"TestOne": true, "TestTwo": true},
-			ClaimMappings:        map[string]string{"C1": "TestOne", "C2": "TestTwo"},
-			DirectFixtureResults: df,
-			HubBehavioralResults: hf,
+			RunID:                    runID,
+			Purpose:                  micropi.PurposeSpecCovFull,
+			OuterTestPassed:          true,
+			ObservedSubtests:         map[string]bool{"TestOne": true, "TestTwo": true},
+			ClaimMappings:            map[string]string{"C1": "TestOne", "C2": "TestTwo"},
+			DirectFixtureResults:     df,
+			HubBehavioralResults:     hf,
+			GateRecordRuntimeResults: map[string]bool{"gate-record-approve": true},
 		}
 	}
 
-	// R58: Partial run shares same StaticSpecIndex and NEVER discharges full reconciliation.
-	pCat := makeFullCat()
+	// R58: Partial run uses a distinct RunID, shares same StaticSpecIndex, and NEVER discharges full reconciliation.
+	pCat := makeFullCat("run-partial-1")
 	pCat.Purpose = micropi.PurposeSpecCovPartial
 	pRep, err := rec.ReconcilePartial(pCat)
 	if err != nil || !pRep.Passed || pRep.DischargesFullSuite {
 		t.Fatalf("partial run must pass locally without discharging full reconciliation: rep=%+v err=%v", pRep, err)
 	}
-	fullOK, err := rec.ReconcileFull(map[string]string{"SPEC_COV_FULL_SUITE": "1"}, makeFullCat())
+	if _, err := rec.ReconcileFull(map[string]string{"SPEC_COV_FULL_SUITE": "1"}, pCat); err == nil {
+		t.Fatalf("partial catalog must never discharge ReconcileFull")
+	}
+	RecordSubcheck(t, "R58", "partial_cannot_discharge_full", "spec_cov_partial passes locally without discharging SPEC_COV_FULL_SUITE=1 full reconciliation")
+
+	fullOK, err := rec.ReconcileFull(map[string]string{"SPEC_COV_FULL_SUITE": "1"}, makeFullCat("run-full-2"))
 	if err != nil || !fullOK.Passed || !fullOK.DischargesFullSuite {
 		t.Fatalf("full reconciliation should pass and discharge: rep=%+v err=%v", fullOK, err)
 	}
-	if pRep.SharedStaticIndexDigest != fullOK.SharedStaticIndexDigest || rec.StaticScanCount() != 1 {
-		t.Fatalf("expected single shared StaticSpecIndex across partial and full (scanCount=%d)", rec.StaticScanCount())
+	if pRep.SharedStaticIndexDigest != fullOK.SharedStaticIndexDigest || rec.StaticScanCount() != 1 || scanner.FilesRead() != 5 {
+		t.Fatalf("expected single real filesystem scan shared across partial and full (scanCount=%d filesRead=%d)", rec.StaticScanCount(), scanner.FilesRead())
 	}
-	RecordScenario(t, "R58", "partial TestSpecCoverage and SPEC_COV_FULL_SUITE=1 share one immutable StaticSpecIndex and partial NEVER discharges full reconciliation")
+	RecordSubcheck(t, "R58", "single_real_fs_scan_shared", "real filesystem StaticIndexScanner read 5 *_test.go files once (ScanCount==1) across distinct partial and full runs")
+	RecordScenario(t, "R58", "partial TestSpecCoverage and SPEC_COV_FULL_SUITE=1 share one real filesystem StaticSpecIndex (ScanCount==1) and partial NEVER discharges full reconciliation")
 
-	// R59 Negative Assertion 1 (Freeze-Review §4): removed required claim mapping blocks even with green outer Go test.
-	catMissingClaim := makeFullCat()
+	// R59 Negative Assertion 1: removed required claim mapping blocks even with green outer Go test.
+	catMissingClaim := makeFullCat("run-neg-claim")
 	delete(catMissingClaim.ClaimMappings, "C2")
 	repClaim, err := rec.ReconcileFull(map[string]string{"SPEC_COV_FULL_SUITE": "1"}, catMissingClaim)
 	if err != nil || repClaim.Passed || len(repClaim.MissingClaimMappings) == 0 {
 		t.Fatalf("R59 neg #1: removed required claim mapping must block even with green outer test, got rep=%+v err=%v", repClaim, err)
 	}
+	RecordSubcheck(t, "R59", "missing_claim_mapping_blocks", "removed required claim mapping blocked despite green outer Go test")
 
-	// R59 Negative Assertion 2 (Freeze-Review §4): removed required fixture comparison blocks even with green outer Go test.
-	catMissingFixture := makeFullCat()
+	// R59 Negative Assertion 2: removed direct Go fixture blocks even with green outer Go test.
+	catMissingFixture := makeFullCat("run-neg-direct")
 	delete(catMissingFixture.DirectFixtureResults, "dir_30")
 	repFix, err := rec.ReconcileFull(map[string]string{"SPEC_COV_FULL_SUITE": "1"}, catMissingFixture)
 	if err != nil || repFix.Passed || len(repFix.MissingDirectFixtures) == 0 {
 		t.Fatalf("R59 neg #2: removed required direct fixture must block even with green outer test, got rep=%+v err=%v", repFix, err)
 	}
+	RecordSubcheck(t, "R59", "missing_direct_fixture_blocks", "removed 1 of 30 direct Go fixtures blocked despite green outer Go test")
 
-	// Exact 30 direct + 5 Hub non-direct fixture scope also enforced when a Hub fixture is dropped.
-	catMissingHub := makeFullCat()
-	delete(catMissingHub.HubBehavioralResults, "hub_05")
+	// R59 Negative Assertion 3: removed Hub behavioral fixture blocks!
+	catMissingHub := makeFullCat("run-neg-hub")
+	delete(catMissingHub.HubBehavioralResults, "hub-f5-reporter-blocked")
 	repHub, err := rec.ReconcileFull(map[string]string{"SPEC_COV_FULL_SUITE": "1"}, catMissingHub)
 	if err != nil || repHub.Passed || len(repHub.MissingHubFixtures) == 0 {
-		t.Fatalf("R59 hub scope: missing Hub fixture must block, got rep=%+v err=%v", repHub, err)
+		t.Fatalf("R59 neg #3: missing Hub behavioral fixture must block, got rep=%+v err=%v", repHub, err)
 	}
-	RecordScenario(t, "R59", "separate negative assertions verified removed claim mapping and removed fixture comparison each block despite green outer test, preserving exact 30 direct + 5 Hub scope")
+	RecordSubcheck(t, "R59", "missing_hub_fixture_blocks", "removed 1 of 4 Hub behavioral fixtures blocked despite green outer Go test")
+
+	// R59 Negative Assertion 4: removed gate-record-approve runtime persistence fixture blocks!
+	catMissingGate := makeFullCat("run-neg-gaterecord")
+	delete(catMissingGate.GateRecordRuntimeResults, "gate-record-approve")
+	repGate, err := rec.ReconcileFull(map[string]string{"SPEC_COV_FULL_SUITE": "1"}, catMissingGate)
+	if err != nil || repGate.Passed || len(repGate.MissingGateRecordFixtures) == 0 {
+		t.Fatalf("R59 neg #4: missing gate-record-approve runtime fixture must block, got rep=%+v err=%v", repGate, err)
+	}
+	RecordSubcheck(t, "R59", "missing_gate_record_fixture_blocks", "removed gate-record-approve runtime persistence fixture blocked despite green outer Go test")
+
+	RecordScenario(t, "R59", "four separate negative assertions verified removed claim mapping, direct Go fixture, Hub behavioral fixture, and gate-record-approve runtime fixture each block despite green outer test (30+4+1=35)")
 }

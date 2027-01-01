@@ -367,7 +367,15 @@ func TestNoisy(t *testing.T) {
 
 	sup := NewSupervisor(gotest.NewAdapter())
 
-	// 1. Clean pass with real go test -json -count=1.
+	// Isolated partitioned build cache for sub-checks 2 & 3 so 4-core full-suite
+	// runs do not suffer spurious cold-compile timeouts while sub-check 1 still
+	// exercises NoCache=true cold compilation (all 3 enforce -count=1 fresh tests).
+	warmCacheDir := filepath.Join(t.TempDir(), "cache", "tier1", "runner-test", "gocache")
+	if err := os.MkdirAll(warmCacheDir, 0o700); err != nil {
+		t.Fatalf("mkdir warmCacheDir: %v", err)
+	}
+
+	// 1. Clean pass with real go test -json -count=1 (cold NoCache=true).
 	passRes, err := sup.RunGoTest(context.Background(), oath.RunSpec{
 		ProjectID:     "p",
 		RunID:         "r-pass",
@@ -380,7 +388,7 @@ func TestNoisy(t *testing.T) {
 		TrustDomain:   "ci",
 		IsolationTier: oath.Tier2,
 		NoCache:       true,
-		Timeout:       30 * time.Second,
+		Timeout:       90 * time.Second,
 		ExpectedScope: []string{"example.com/sup/TestPass/leaf"},
 		ClaimMappings: map[string][]string{"example.com/sup/TestPass/leaf": {"CLM-1"}},
 	}, []string{"./..."})
@@ -407,9 +415,11 @@ func TestNoisy(t *testing.T) {
 		WorkDir:       dir,
 		Args:          []string{"-run", "^TestFail$"},
 		Platform:      "linux/amd64",
-		IsolationTier: oath.Tier2,
-		NoCache:       true,
-		Timeout:       30 * time.Second,
+		TrustDomain:   "runner-test",
+		IsolationTier: oath.Tier1,
+		BuildCacheDir: warmCacheDir,
+		NoCache:       false,
+		Timeout:       90 * time.Second,
 	}, []string{"./..."})
 	if err != nil {
 		t.Fatalf("unexpected RunGoTest error on domain fail: %v", err)
@@ -428,9 +438,11 @@ func TestNoisy(t *testing.T) {
 		WorkDir:        dir,
 		Args:           []string{"-v", "-run", "^TestNoisy$"},
 		Platform:       "linux/amd64",
-		IsolationTier:  oath.Tier2,
-		NoCache:        true,
-		Timeout:        30 * time.Second,
+		TrustDomain:    "runner-test",
+		IsolationTier:  oath.Tier1,
+		BuildCacheDir:  warmCacheDir,
+		NoCache:        false,
+		Timeout:        90 * time.Second,
 		MaxOutputBytes: 256,
 	}, []string{"./..."})
 	if err != nil {

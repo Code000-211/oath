@@ -4,13 +4,17 @@ import (
 	"bytes"
 	"crypto/sha256"
 	"crypto/x509"
+	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
 	"encoding/pem"
 	"fmt"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -630,6 +634,7 @@ func TestCLIFormalSubcommands(t *testing.T) {
 		OriginalFormulaBytes:               []byte("(>= x 0)"),
 		BlindBacktranslation:               "x is non-negative",
 		ReconstructedFormulaBytes:          []byte("(not (< x 0))"),
+		PremiseFormulaBytes:                []byte("(>= x 0)"),
 		OriginalExcludedFromReconstruction: true,
 		StatementMappings: []spec.StatementMapping{
 			{StatementID: "s1", NodeID: "leaf-1", FormulaTerm: "(>= x 0)", Kind: "guarantee"},
@@ -1332,6 +1337,473 @@ func TestCLINeonAuditRegressions(t *testing.T) {
 		}
 		if _, err := os.Stat(markerPath); !os.IsNotExist(err) {
 			t.Fatalf("P0-R2-01 REGRESSION: check --classify-only executed candidate func init() and wrote %s!", markerPath)
+		}
+	})
+}
+
+func TestExternalReviewRemediationsCLI(t *testing.T) {
+	t.Run("SAT_Premise_Implication_Reviewer_Repro", func(t *testing.T) {
+		extDir := t.TempDir()
+		// Exact reviewer repro: implication with unsatisfiable premise (x > 0 && x < 0) without premise_formula_bytes MUST fail closed!
+		implyNoPremise := spec.RoundtripInput{
+			LeafID:                             "leaf-vacuous",
+			SharedSignature:                    "(declare-const x Int) (declare-const y Int)",
+			Domain:                             "QF_LIA",
+			OriginalFormulaBytes:               []byte("(=> (and (> x 0) (< x 0)) (>= y 0))"),
+			BlindBacktranslation:               "If x > 0 and x < 0 then y >= 0.",
+			ReconstructedFormulaBytes:          []byte("(=> (and (> x 0) (< x 0)) (>= y 0))"),
+			OriginalExcludedFromReconstruction: true,
+			StatementMappings: []spec.StatementMapping{
+				{StatementID: "s1", NodeID: "leaf-vacuous", FormulaTerm: "(=> (and (> x 0) (< x 0)) (>= y 0))", Kind: "guarantee"},
+			},
+		}
+		pNoPrem := filepath.Join(extDir, "rt-noprem.json")
+		rawNoPrem, _ := json.Marshal(implyNoPremise)
+		writeFile(t, pNoPrem, rawNoPrem)
+		{
+			var out, errBuf bytes.Buffer
+			code := run([]string{"formal", "--json", "--roundtrip", pNoPrem}, nil, &out, &errBuf)
+			if code == int(oath.ExitSuccess) {
+				t.Fatalf("implication without premise_formula_bytes MUST fail closed, got exit 0 out=%s", out.String())
+			}
+		}
+		// Marking an implication with premise_free_rule=true MUST also fail closed!
+		implyClaimedFree := implyNoPremise
+		implyClaimedFree.PremiseFreeRule = true
+		pClaimFree := filepath.Join(extDir, "rt-claimfree.json")
+		rawClaimFree, _ := json.Marshal(implyClaimedFree)
+		writeFile(t, pClaimFree, rawClaimFree)
+		{
+			var out, errBuf bytes.Buffer
+			code := run([]string{"formal", "--json", "--roundtrip", pClaimFree}, nil, &out, &errBuf)
+			if code != int(oath.ExitPolicyViolation) {
+				t.Fatalf("implication marked premise_free_rule=true MUST return exit 5, got %d out=%s", code, out.String())
+			}
+		}
+		// Explicit premise succeeds and generates a genuine SAT check strictly on the premise (not the full vacuous implication)!
+		implyWithPrem := implyNoPremise
+		implyWithPrem.PremiseFormulaBytes = []byte("(and (> x 0) (< x 0))")
+		pWithPrem := filepath.Join(extDir, "rt-withprem.json")
+		rawWithPrem, _ := json.Marshal(implyWithPrem)
+		writeFile(t, pWithPrem, rawWithPrem)
+		{
+			var out, errBuf bytes.Buffer
+			code := run([]string{"formal", "--json", "--roundtrip", pWithPrem}, nil, &out, &errBuf)
+			if code != int(oath.ExitSuccess) {
+				t.Fatalf("implication with explicit premise failed: exit=%d out=%s err=%s", code, out.String(), errBuf.String())
+			}
+			var sum formalSummary
+			mustDecodeSingleJSON(t, out.Bytes(), &sum)
+			if sum.Roundtrip == nil || !strings.Contains(sum.Roundtrip.PremiseSATQuery, "(and (> x 0) (< x 0))") || strings.Contains(sum.Roundtrip.PremiseSATQuery, "=>") {
+				t.Fatalf("PremiseSATQuery did not assert premise strictly: %+v", sum.Roundtrip)
+			}
+		}
+	})
+
+	t.Run("Local_ModeA_Cache_SelectedScope_And_SpecGraphDerivation", func(t *testing.T) {
+		repoDir := t.TempDir()
+		runGitCmd(t, repoDir, "init", "-b", "main")
+		writeFile(t, filepath.Join(repoDir, "go.mod"), []byte("module example.com/localcache\n\ngo 1.21\n"))
+		writeFile(t, filepath.Join(repoDir, "sub", "calc.go"), []byte("package sub\nfunc Add(a, b int) int { return a + b }\n"))
+		writeFile(t, filepath.Join(repoDir, "sub", "calc_test.go"), []byte("package sub\nimport \"testing\"\nfunc TestAdd(t *testing.T) { if Add(1, 2) != 3 { t.Fatal(\"bad\") } }\n"))
+		runGitCmd(t, repoDir, "add", ".")
+		runGitCmd(t, repoDir, "commit", "-m", "init")
+		baseOID := runGitCmd(t, repoDir, "rev-parse", "HEAD")
+
+		// Selected package run sets selected_packages & full_scope=false and creates private 0700 local cache.
+		{
+			var out, errBuf bytes.Buffer
+			code := run([]string{"check", "--json", "--repo", repoDir, "--base", baseOID, "--candidate", baseOID, "--", "./sub"}, nil, &out, &errBuf)
+			if code != int(oath.ExitSuccess) {
+				t.Fatalf("check ./sub failed: exit=%d out=%s err=%s", code, out.String(), errBuf.String())
+			}
+			var sum oath.CLISummary
+			mustDecodeSingleJSON(t, out.Bytes(), &sum)
+			if len(sum.SelectedPackages) != 1 || sum.SelectedPackages[0] != "./sub" || sum.FullScope == nil || *sum.FullScope {
+				t.Fatalf("expected selected_packages=['./sub'] and full_scope=false, got %+v", sum)
+			}
+			cacheDir := filepath.Join(repoDir, ".oath-local", "cache", "tier1", "local-advisory", "gocache")
+			st, err := os.Stat(cacheDir)
+			if err != nil || !st.IsDir() || st.Mode().Perm()&0o077 != 0 {
+				t.Fatalf("expected private 0700 local Mode-A build cache at %s: err=%v mode=%v", cacheDir, err, st)
+			}
+		}
+
+		// Spec preview without packages reports local_status="preview_only" AND derives real formal obligations from ContractGraph!
+		specProp := specProposalRequest{
+			ProjectID: "demo-graph",
+			Graph: &spec.ContractGraph{
+				SchemaVersion: spec.SchemaVersionSpecChange,
+				ProjectID:     "demo-graph",
+				GraphID:       "g1",
+				Revision:      "rev-1",
+				Nodes: []spec.Node{
+					{ID: "leaf-sort", Type: spec.NodeFormalLeaf, Statement: "sort preserves duplicates", RequiredCases: []string{"TestSort"}},
+				},
+			},
+		}
+		propRaw, _ := json.Marshal(specProp)
+		{
+			var out, errBuf bytes.Buffer
+			code := run([]string{"check", "--spec", "-", "--json", "--repo", repoDir}, bytes.NewReader(propRaw), &out, &errBuf)
+			if code != int(oath.ExitSuccess) {
+				t.Fatalf("check --spec - with ContractGraph failed: exit=%d out=%s err=%s", code, out.String(), errBuf.String())
+			}
+			var ssum specCheckSummary
+			mustDecodeSingleJSON(t, out.Bytes(), &ssum)
+			if ssum.LocalStatus != "preview_only" {
+				t.Fatalf("spec preview without packages must report local_status='preview_only', got %q", ssum.LocalStatus)
+			}
+			if len(ssum.DerivedObligations) == 0 || len(ssum.OpenDecisions) == 0 {
+				t.Fatalf("expected real derived obligations and open decisions from ContractGraph: %+v", ssum)
+			}
+		}
+	})
+
+	t.Run("Probe_GitHub_User_vs_Qualified_Org", func(t *testing.T) {
+		repoDir := t.TempDir()
+		runGitCmd(t, repoDir, "init", "-b", "main")
+		writeFile(t, filepath.Join(repoDir, "a.txt"), []byte("hi\n"))
+		runGitCmd(t, repoDir, "add", ".")
+		runGitCmd(t, repoDir, "commit", "-m", "init")
+
+		var modeOrg atomic.Bool
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			switch {
+			case strings.HasSuffix(r.URL.Path, "/repos/acme/demo"):
+				ownerType := "User"
+				if modeOrg.Load() {
+					ownerType = "Organization"
+				}
+				_, _ = fmt.Fprintf(w, `{"node_id":"R_1","name":"demo","full_name":"acme/demo","default_branch":"main","allow_merge_commit":false,"allow_squash_merge":false,"allow_rebase_merge":false,"owner":{"login":"acme","type":%q}}`, ownerType)
+			case strings.HasSuffix(r.URL.Path, "/branches/main/protection"):
+				if modeOrg.Load() {
+					_, _ = w.Write([]byte(`{"enforce_admins":{"enabled":true},"required_pull_request_reviews":{"required_approving_review_count":1},"allow_force_pushes":{"enabled":false},"allow_deletions":{"enabled":false},"restrictions":{"users":[],"teams":[],"apps":[{"slug":"oath-publisher"}]}}`))
+				} else {
+					w.WriteHeader(http.StatusNotFound)
+				}
+			case strings.HasSuffix(r.URL.Path, "/rules/branches/main"):
+				if modeOrg.Load() {
+					_, _ = w.Write([]byte(`[{"type":"merge_queue"},{"type":"non_fast_forward"},{"type":"deletion"},{"type":"pull_request"}]`))
+				} else {
+					_, _ = w.Write([]byte(`[]`))
+				}
+			default:
+				w.WriteHeader(http.StatusNotFound)
+			}
+		}))
+		defer srv.Close()
+
+		// 1. Personal User repo with --require-qualified -> exit 2 (B1, qualified=false).
+		modeOrg.Store(false)
+		{
+			var out, errBuf bytes.Buffer
+			code := run([]string{"probe", "--json", "--repo", repoDir, "--github-owner", "acme", "--github-repo", "demo", "--github-api-url", srv.URL, "--require-qualified"}, nil, &out, &errBuf)
+			if code != int(oath.ExitIncomplete) {
+				t.Fatalf("personal User repo --require-qualified expected exit 2, got %d out=%s err=%s", code, out.String(), errBuf.String())
+			}
+			var sum probeSummary
+			mustDecodeSingleJSON(t, out.Bytes(), &sum)
+			if sum.Qualified || sum.Mode != oath.ModeObserve || sum.OwnerType != "User" {
+				t.Fatalf("unexpected User probe summary: %+v", sum)
+			}
+		}
+
+		// 2. Qualified Org repo with merge queue + rulesets + sole publisher -> exit 0 (B2, qualified=true).
+		modeOrg.Store(true)
+		{
+			var out, errBuf bytes.Buffer
+			code := run([]string{"probe", "--json", "--repo", repoDir, "--github-owner", "acme", "--github-repo", "demo", "--github-api-url", srv.URL, "--publisher-actor", "oath-publisher", "--require-qualified"}, nil, &out, &errBuf)
+			if code != int(oath.ExitSuccess) {
+				t.Fatalf("qualified Org repo --require-qualified expected exit 0, got %d out=%s err=%s", code, out.String(), errBuf.String())
+			}
+			var sum probeSummary
+			mustDecodeSingleJSON(t, out.Bytes(), &sum)
+			if !sum.Qualified || sum.Mode != oath.ModeEnforced || sum.OwnerType != "Organization" {
+				t.Fatalf("unexpected Org probe summary: %+v", sum)
+			}
+		}
+	})
+
+	t.Run("Attest_ExpectedPackage_ClaimMap_Scheduler_And_Gate_GitHub_Publish_Drift", func(t *testing.T) {
+		repoDir := t.TempDir()
+		extDir := t.TempDir()
+		runGitCmd(t, repoDir, "init", "-b", "main")
+
+		_, verPriv, verPubLine, err := receipt.GenerateEd25519Keypair()
+		if err != nil {
+			t.Fatalf("keygen verifier: %v", err)
+		}
+		_, verKeyID, _ := receipt.ParseOpenSSHPublicKey(verPubLine)
+		verKeyPath := filepath.Join(extDir, "verifier.pem")
+		writeEd25519KeyPEM(t, verKeyPath, verPriv)
+
+		_, pubPriv, pubPubLine, err := receipt.GenerateEd25519Keypair()
+		if err != nil {
+			t.Fatalf("keygen publisher: %v", err)
+		}
+		_, pubKeyID, _ := receipt.ParseOpenSSHPublicKey(pubPubLine)
+		pubKeyPath := filepath.Join(extDir, "publisher.pem")
+		writeEd25519KeyPEM(t, pubKeyPath, pubPriv)
+
+		pol := oath.Policy{
+			SchemaVersion:     oath.SchemaVersionPolicy,
+			ProjectID:         "github.com/acme/demo",
+			TargetRef:         "refs/heads/main",
+			Mode:              oath.ModeEnforced,
+			TrustEpoch:        1,
+			Salt:              "cli-rem-salt",
+			DefaultProfile:    "go-core",
+			RequiredProfiles:  []string{"go-core"},
+			RequiredVerifiers: []string{"gotest-tier2"},
+			HardFloors: oath.AssuranceDimensions{
+				MinIsolationTier:     oath.Tier2,
+				RequireVerifiedTier2: true,
+				OracleIndependence:   "protected_blackbox",
+				EvidenceKind:         "go_test_json",
+				CoverageMode:         "enumerated",
+				MinBound:             1,
+			},
+			DefaultNewCaseFloor: oath.AssuranceDimensions{
+				MinIsolationTier:     oath.Tier2,
+				RequireVerifiedTier2: true,
+				OracleIndependence:   "protected_blackbox",
+				EvidenceKind:         "go_test_json",
+				CoverageMode:         "enumerated",
+				MinBound:             1,
+			},
+			RequiredReviewQuorum: 1,
+		}
+		polBytes, _ := json.MarshalIndent(pol, "", "  ")
+		invB := oath.Inventory{
+			SchemaVersion: "oath.inventory/v1",
+			Profile:       "go-core",
+			Platform:      defaultPlatform(),
+			Cases: []oath.InventoryCase{{
+				ID:         "example.com/rem/TestDyn/case_a",
+				Suite:      "example.com/rem",
+				Leaf:       "TestDyn/case_a",
+				Purpose:    "contract",
+				Profile:    "go-core",
+				ClaimIDs:   []string{"CLAIM-A"},
+				Commitment: pol.HardFloors,
+			}},
+		}
+		invBytes, _ := json.MarshalIndent(invB, "", "  ")
+		signersRaw := []byte(fmt.Sprintf("verifier@acme.dev,role=verifier %s\npublisher@acme.dev,role=publisher %s\n", verPubLine, pubPubLine))
+
+		oraclesBytes, _ := json.MarshalIndent([]oath.OracleControl{{
+			OracleID:             "orc-rem-1",
+			GoodWitnessPassed:    true,
+			BadVariantPassed:     false,
+			BadVariantFailReason: "assertion_failed",
+			ExpectedFailReason:   "assertion_failed",
+			PremisesSatisfiable:  true,
+		}}, "", "  ")
+		writeFile(t, filepath.Join(repoDir, ".oath", "policy.json"), polBytes)
+		writeFile(t, filepath.Join(repoDir, ".oath", "inventory.json"), invBytes)
+		writeFile(t, filepath.Join(repoDir, ".oath", "oracles.json"), oraclesBytes)
+		writeFile(t, filepath.Join(repoDir, ".oath", "allowed_signers"), signersRaw)
+		writeFile(t, filepath.Join(repoDir, "go.mod"), []byte("module example.com/rem\n\ngo 1.21\n"))
+		writeFile(t, filepath.Join(repoDir, "dyn_test.go"), []byte("package rem\nimport \"testing\"\nfunc TestDyn(t *testing.T) { t.Run(\"case_a\", func(t *testing.T) {}) }\n"))
+		runGitCmd(t, repoDir, "add", ".")
+		runGitCmd(t, repoDir, "commit", "-m", "base B")
+		baseOID := runGitCmd(t, repoDir, "rev-parse", "HEAD")
+
+		// Candidate C adds a brand-new dynamic child "case_b" WITHOUT editing .oath/inventory.json!
+		runGitCmd(t, repoDir, "checkout", "-b", "feat-c")
+		writeFile(t, filepath.Join(repoDir, "dyn_test.go"), []byte("package rem\nimport \"testing\"\nfunc TestDyn(t *testing.T) {\n\tt.Run(\"case_a\", func(t *testing.T) {})\n\tt.Run(\"case_b\", func(t *testing.T) {})\n}\n"))
+		runGitCmd(t, repoDir, "add", "dyn_test.go")
+		runGitCmd(t, repoDir, "commit", "-m", "candidate C adds case_b")
+		candOID := runGitCmd(t, repoDir, "rev-parse", "HEAD")
+
+		// Candidate Fail has a genuine failing test to verify R44 persistent scheduler blocks automatic re-run!
+		runGitCmd(t, repoDir, "checkout", "-b", "feat-fail", baseOID)
+		writeFile(t, filepath.Join(repoDir, "dyn_test.go"), []byte("package rem\nimport \"testing\"\nfunc TestDyn(t *testing.T) { t.Run(\"case_a\", func(t *testing.T) { t.Fatal(\"domain bug\") }) }\n"))
+		runGitCmd(t, repoDir, "add", "dyn_test.go")
+		runGitCmd(t, repoDir, "commit", "-m", "candidate Fail")
+		failOID := runGitCmd(t, repoDir, "rev-parse", "HEAD")
+		runGitCmd(t, repoDir, "checkout", "main")
+
+		// 1. attest with auto-loaded .oath/inventory.json + --expected-package + --claim-map + --scheduler-state!
+		claimMapPath := filepath.Join(extDir, "claims.json")
+		writeFile(t, claimMapPath, []byte(`{"example.com/rem/TestDyn/case_b":["CLAIM-B"]}`))
+		schedPath := filepath.Join(extDir, "sched.json")
+		outcomesDir := filepath.Join(extDir, "outcomes")
+		if err := os.MkdirAll(outcomesDir, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		outEnvPath := filepath.Join(outcomesDir, "outcome.json")
+		{
+			var out, errBuf bytes.Buffer
+			code := run([]string{
+				"attest", "--json",
+				"--repo", repoDir,
+				"--base", baseOID,
+				"--candidate", candOID,
+				"--key", verKeyPath,
+				"--key-id", verKeyID,
+				"--expected-package", "example.com/rem",
+				"--claim-map", claimMapPath,
+				"--scheduler-state", schedPath,
+				"--out", outEnvPath,
+				"--", "./...",
+			}, nil, &out, &errBuf)
+			if code != int(oath.ExitSuccess) {
+				t.Fatalf("attest C failed: exit=%d out=%s err=%s", code, out.String(), errBuf.String())
+			}
+			// Decode signed VerifierOutcome and verify BOTH CLAIM-A (from .oath/inventory.json) and CLAIM-B (from --claim-map) are linked!
+			rawEnv, err := os.ReadFile(outEnvPath)
+			if err != nil {
+				t.Fatalf("read outcome envelope: %v", err)
+			}
+			var dsseEnv oath.DSSEEnvelope
+			mustDecodeSingleJSON(t, rawEnv, &dsseEnv)
+			stmtBytes, err := base64.StdEncoding.DecodeString(dsseEnv.Payload)
+			if err != nil {
+				t.Fatalf("decode DSSE payload: %v", err)
+			}
+			var stmt oath.InTotoStatement
+			mustDecodeSingleJSON(t, stmtBytes, &stmt)
+			var vo oath.VerifierOutcome
+			mustDecodeSingleJSON(t, stmt.Predicate, &vo)
+			if vo.Implementation == nil || len(vo.Implementation.CaseClaimLinks) < 2 {
+				t.Fatalf("expected CaseClaimLinks for both CLAIM-A and CLAIM-B, got %+v", vo.Implementation)
+			}
+		}
+
+		// 2. R44 Persistent domain failure across two CLI attest invocations on identical effective inputs!
+		failSchedPath := filepath.Join(extDir, "sched-fail.json")
+		{
+			var out, errBuf bytes.Buffer
+			code := run([]string{
+				"attest", "--json", "--repo", repoDir, "--base", baseOID, "--candidate", failOID,
+				"--key", verKeyPath, "--key-id", verKeyID, "--expected-package", "example.com/rem",
+				"--scheduler-state", failSchedPath, "--out", filepath.Join(extDir, "fail1.json"), "--", "./...",
+			}, nil, &out, &errBuf)
+			if code != int(oath.ExitFailed) {
+				t.Fatalf("first failing attest expected exit 1, got %d out=%s", code, out.String())
+			}
+		}
+		{
+			var out, errBuf bytes.Buffer
+			code := run([]string{
+				"attest", "--json", "--repo", repoDir, "--base", baseOID, "--candidate", failOID,
+				"--key", verKeyPath, "--key-id", verKeyID, "--expected-package", "example.com/rem",
+				"--scheduler-state", failSchedPath, "--out", filepath.Join(extDir, "fail2.json"), "--", "./...",
+			}, nil, &out, &errBuf)
+			if code != int(oath.ExitFailed) {
+				t.Fatalf("second failing attest on identical inputs must remain blocked (exit 1), got %d out=%s", code, out.String())
+			}
+		}
+
+		// 3. Mock GitHub REST + GraphQL server for live gate --github-pr + publish --github-update-refs + R42 drift!
+		var reviewDrifted atomic.Bool
+		var gqlCalled atomic.Int32
+		ghSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			switch {
+			case r.Method == http.MethodGet && strings.HasSuffix(r.URL.Path, "/repos/acme/demo"):
+				_, _ = w.Write([]byte(`{"node_id":"R_ACME_DEMO","name":"demo","full_name":"acme/demo","default_branch":"main","owner":{"login":"acme","type":"Organization"}}`))
+			case r.Method == http.MethodGet && strings.HasSuffix(r.URL.Path, "/repos/acme/demo/pulls/42"):
+				_, _ = fmt.Fprintf(w, `{"number":42,"state":"open","merged":false,"html_url":"https://github.com/acme/demo/pull/42","user":{"login":"dev"},"head":{"sha":%q,"ref":"feat-c"},"base":{"sha":%q,"ref":"main"},"updated_at":"2027-01-01T12:00:00Z"}`, candOID, baseOID)
+			case r.Method == http.MethodGet && strings.HasSuffix(r.URL.Path, "/repos/acme/demo/pulls/42/reviews"):
+				if reviewDrifted.Load() {
+					// Simulate maintainer submitting a changes-requested/new review event between gate and publish!
+					_, _ = fmt.Fprintf(w, `[{"id":9001,"state":"CHANGES_REQUESTED","commit_id":%q,"submitted_at":"2027-01-01T12:05:00Z","user":{"login":"reviewer"}}]`, candOID)
+				} else {
+					// Authoritative absence of spec-change assignment for ordinary fix.
+					_, _ = w.Write([]byte(`[]`))
+				}
+			case r.Method == http.MethodPost && strings.HasSuffix(r.URL.Path, "/graphql"):
+				gqlCalled.Add(1)
+				_, _ = fmt.Fprintf(w, `{"data":{"updateRefs":{"clientMutationId":"oath-test","refUpdates":[{"name":"refs/heads/main","target":{"oid":%q}}]}}}`, candOID)
+			default:
+				w.WriteHeader(http.StatusNotFound)
+			}
+		}))
+		defer ghSrv.Close()
+
+		// 3a. R13/R14 enrollment CLI flag check: --baseline-lost MUST block with exit 2 (baseline_unavailable).
+		{
+			var out, errBuf bytes.Buffer
+			code := run([]string{
+				"gate", "--mode", "B2", "--json",
+				"--repo", repoDir, "--base", baseOID, "--candidate", candOID,
+				"--outcomes-dir", outcomesDir,
+				"--github-owner", "acme", "--github-repo", "demo", "--github-pr", "42", "--github-api-url", ghSrv.URL,
+				"--baseline-lost",
+			}, nil, &out, &errBuf)
+			if code != int(oath.ExitIncomplete) {
+				t.Fatalf("gate --baseline-lost expected exit 2, got %d out=%s err=%s", code, out.String(), errBuf.String())
+			}
+		}
+
+		// 3b. Live B2 gate fetches GitHub PR assignments, auto-loads .oath/inventory.json from B, emits DSSE-signed AdmissionReceipt!
+		receiptPath := filepath.Join(extDir, "admission.dsse.json")
+		assignOutPath := filepath.Join(extDir, "assignments.json")
+		{
+			var out, errBuf bytes.Buffer
+			code := run([]string{
+				"gate", "--mode", "B2", "--json",
+				"--repo", repoDir, "--base", baseOID, "--candidate", candOID,
+				"--outcomes-dir", outcomesDir,
+				"--github-owner", "acme", "--github-repo", "demo", "--github-pr", "42", "--github-api-url", ghSrv.URL,
+				"--out-assignments", assignOutPath,
+				"--out-receipt", receiptPath,
+				"--receipt-key", pubKeyPath, "--receipt-key-id", pubKeyID,
+			}, nil, &out, &errBuf)
+			if code != int(oath.ExitSuccess) {
+				t.Fatalf("gate B2 with live GitHub PR failed: exit=%d out=%s err=%s", code, out.String(), errBuf.String())
+			}
+		}
+
+		// 3c. R42 Live review-assignment drift BEFORE publish -> publish MUST fence with exit 4 (stale/assignment_advanced) and NOT call GraphQL!
+		reviewDrifted.Store(true)
+		bindStorePath := filepath.Join(extDir, "bindings-gh.json")
+		{
+			var out, errBuf bytes.Buffer
+			code := run([]string{
+				"publish", "--json",
+				"--repo", repoDir,
+				"--receipt", receiptPath,
+				"--binding-store", bindStorePath,
+				"--github-update-refs",
+				"--github-owner", "acme", "--github-repo", "demo", "--github-pr", "42",
+				"--github-api-url", ghSrv.URL, "--github-graphql-url", ghSrv.URL + "/graphql",
+			}, nil, &out, &errBuf)
+			if code != int(oath.ExitStale) {
+				t.Fatalf("publish under live PR review drift MUST return exit 4 (stale), got %d out=%s err=%s", code, out.String(), errBuf.String())
+			}
+			var sum publishSummary
+			mustDecodeSingleJSON(t, out.Bytes(), &sum)
+			if sum.Reason != oath.ReasonAssignmentAdvanced || gqlCalled.Load() != 0 {
+				t.Fatalf("expected assignment_advanced with 0 GraphQL calls, got sum=%+v gql=%d", sum, gqlCalled.Load())
+			}
+		}
+
+		// 3d. Without drift -> publish via GitHub GraphQL updateRefs succeeds and lands exact C!
+		reviewDrifted.Store(false)
+		{
+			var out, errBuf bytes.Buffer
+			code := run([]string{
+				"publish", "--json",
+				"--repo", repoDir,
+				"--receipt", receiptPath,
+				"--binding-store", bindStorePath,
+				"--github-update-refs",
+				"--github-owner", "acme", "--github-repo", "demo", "--github-pr", "42",
+				"--github-api-url", ghSrv.URL, "--github-graphql-url", ghSrv.URL + "/graphql",
+			}, nil, &out, &errBuf)
+			if code != int(oath.ExitSuccess) {
+				t.Fatalf("publish --github-update-refs failed: exit=%d out=%s err=%s", code, out.String(), errBuf.String())
+			}
+			var sum publishSummary
+			mustDecodeSingleJSON(t, out.Bytes(), &sum)
+			if !sum.Landed || sum.Status != oath.StatusLanded || gqlCalled.Load() != 1 {
+				t.Fatalf("expected landed via GraphQL updateRefs: sum=%+v gql=%d", sum, gqlCalled.Load())
+			}
 		}
 	})
 }

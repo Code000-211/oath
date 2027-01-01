@@ -56,6 +56,16 @@ func cmdPublish(args []string, stdout, stderr io.Writer) int {
 	regressionPtrPath := fs.String("regression-pointer", "", "optional DSSE-signed RegressionSetPointer envelope JSON path")
 	allowFileProto := fs.Bool("allow-file-protocol", false, "explicitly allow file:// protocol for local bare remotes")
 
+	// Live GitHub GraphQL updateRefs publisher + optional live review-assignment re-check (R42, R49).
+	ghUpdateRefs := fs.Bool("github-update-refs", false, "publish atomically via GitHub GraphQL updateRefs (verified exact-C)")
+	ghOwner := fs.String("github-owner", "", "GitHub repository owner (for --github-update-refs or --github-pr)")
+	ghRepo := fs.String("github-repo", "", "GitHub repository name (for --github-update-refs or --github-pr)")
+	ghAPIURL := fs.String("github-api-url", "", "GitHub REST API base URL (defaults to https://api.github.com)")
+	ghGraphQLURL := fs.String("github-graphql-url", "", "GitHub GraphQL endpoint URL (defaults to https://api.github.com/graphql)")
+	ghTokenEnv := fs.String("github-token-env", "GITHUB_TOKEN", "environment variable holding GitHub publisher token")
+	ghPR := fs.Int("github-pr", 0, "optional GitHub PR number to re-verify live review assignments before publishing (R42)")
+	assignmentsPath := fs.String("assignments", "", "optional live AssignmentSnapshot JSON path to re-verify before publishing (R42)")
+
 	if err := fs.Parse(args); err != nil {
 		return int(oath.ExitIncomplete)
 	}
@@ -449,11 +459,66 @@ func cmdPublish(args []string, stdout, stderr io.Writer) int {
 		}
 	}
 
+	if *atomicPush && *ghUpdateRefs {
+		logDiag(stderr, *quiet, "cannot combine --atomic-push and --github-update-refs")
+		sum.Status = oath.StatusPolicyViolation
+		sum.Reason = oath.ReasonPolicyViolation
+		return emitPublishResult(*jsonOut, *quiet, stdout, stderr, sum)
+	}
 	if *atomicPush {
 		if sum.Remote == "" || strings.HasPrefix(sum.Remote, "-") {
 			logDiag(stderr, *quiet, "--atomic-push requires a valid non-empty --remote")
 			sum.Status = oath.StatusInconclusive
 			sum.Reason = oath.ReasonInvalidSignatureOrSchema
+			return emitPublishResult(*jsonOut, *quiet, stdout, stderr, sum)
+		}
+	}
+	if *ghUpdateRefs {
+		if strings.TrimSpace(*ghOwner) == "" || strings.TrimSpace(*ghRepo) == "" {
+			logDiag(stderr, *quiet, "--github-update-refs requires --github-owner and --github-repo")
+			sum.Status = oath.StatusPolicyViolation
+			sum.Reason = oath.ReasonInvalidSignatureOrSchema
+			return emitPublishResult(*jsonOut, *quiet, stdout, stderr, sum)
+		}
+	}
+
+	// R42: Optional live review-assignment re-verification BEFORE binding or publishing.
+	// Detects assignment changes/withdrawals that occurred between gate evaluation and publish.
+	if strings.TrimSpace(*assignmentsPath) != "" || *ghPR > 0 {
+		var liveSnap oath.AssignmentSnapshot
+		if strings.TrimSpace(*assignmentsPath) != "" {
+			receiptSvc := receipt.NewService()
+			loadedSnap, _, loadErr := loadAssignments(*assignmentsPath, receiptSvc)
+			if loadErr != nil {
+				st, rc, retry := gateErrDetails(loadErr, oath.StatusInconclusive, oath.ReasonAssignmentMissing)
+				logDiag(stderr, *quiet, "re-verify --assignments %q: %v", *assignmentsPath, loadErr)
+				sum.Status, sum.Reason, sum.Retryable = st, rc, retry
+				return emitPublishResult(*jsonOut, *quiet, stdout, stderr, sum)
+			}
+			liveSnap = loadedSnap
+		} else {
+			ghClient := &forge.GitHubClient{
+				BaseURL: strings.TrimSpace(*ghAPIURL),
+				Token:   os.Getenv(strings.TrimSpace(*ghTokenEnv)),
+				Owner:   strings.TrimSpace(*ghOwner),
+				Repo:    strings.TrimSpace(*ghRepo),
+			}
+			fetched, fetchErr := ghClient.FetchPullRequestAssignments(ctx, *ghPR, targetRef, allowedSigners)
+			if fetchErr != nil {
+				st, rc, retry := gateErrDetails(fetchErr, oath.StatusInconclusive, oath.ReasonAssignmentMissing)
+				logDiag(stderr, *quiet, "re-verify GitHub PR #%d assignments: %v", *ghPR, fetchErr)
+				sum.Status, sum.Reason, sum.Retryable = st, rc, retry
+				return emitPublishResult(*jsonOut, *quiet, stdout, stderr, sum)
+			}
+			liveSnap = fetched
+		}
+		liveDigest, _ := receipt.SHA256Canonical(liveSnap)
+		recSnapDigest, _ := receipt.SHA256Canonical(rec.AssignmentSnapshot)
+		if !liveSnap.AuthoritativeLookup || liveDigest != recSnapDigest {
+			logDiag(stderr, *quiet, "live assignment snapshot changed since admission receipt (R42)")
+			sum.Status = oath.StatusStale
+			sum.Reason = oath.ReasonAssignmentAdvanced
+			sum.Retryable = true
 			return emitPublishResult(*jsonOut, *quiet, stdout, stderr, sum)
 		}
 	}
@@ -467,24 +532,48 @@ func cmdPublish(args []string, stdout, stderr io.Writer) int {
 		return emitPublishResult(*jsonOut, *quiet, stdout, stderr, sum)
 	}
 
-	// P1-12: Atomically check one-use waivers, bind write-once eligible transition, and
-	// mark waivers consumed under cross-process Flock in BOTH local CAS and --atomic-push modes.
+	// Phase 1 of unified 2-phase one-use waiver lifecycle (R47, R50, P1-12):
+	// Atomically check & exclusively reserve waivers + bind write-once eligible transition
+	// under cross-process Flock BEFORE updating the ref. Waivers are committed consumed
+	// strictly AFTER confirmed publication (or crash reconciliation proving landing).
 	key := oath.ReceiptBindingKey{
 		ProjectID:       rec.ProjectID,
 		TargetRef:       targetRef,
 		BaseCommit:      rec.BaseCommit,
 		CandidateCommit: rec.CandidateCommit,
 	}
-	_, created, err := store.BindEligibleWithWaivers(key, rec, receiptDigest, rec.WaiverRefs)
+	_, created, err := store.ReserveBindingAndWaivers(key, rec, receiptDigest, rec.WaiverRefs)
 	if err != nil {
 		st, rc, retry := gateErrDetails(err, oath.StatusPolicyViolation, oath.ReasonReceiptAlreadyBound)
-		logDiag(stderr, *quiet, "bind eligible receipt with waivers: %v", err)
+		logDiag(stderr, *quiet, "reserve binding and waivers: %v", err)
 		sum.Status, sum.Reason, sum.Retryable = st, rc, retry
 		return emitPublishResult(*jsonOut, *quiet, stdout, stderr, sum)
 	}
 	sum.BindingCreated = created
 
-	if *atomicPush {
+	if *ghUpdateRefs {
+		ghClient := &forge.GitHubClient{
+			BaseURL:    strings.TrimSpace(*ghAPIURL),
+			GraphQLURL: strings.TrimSpace(*ghGraphQLURL),
+			Token:      os.Getenv(strings.TrimSpace(*ghTokenEnv)),
+			Owner:      strings.TrimSpace(*ghOwner),
+			Repo:       strings.TrimSpace(*ghRepo),
+		}
+		updRes, updErr := ghClient.PublishUpdateRefs(ctx, forge.UpdateRefsRequest{
+			TargetRef:     targetRef,
+			BaseOID:       rec.BaseCommit,
+			CandOID:       rec.CandidateCommit,
+			LedgerRef:     cleanLedgerRef,
+			LedgerPrevOID: cleanLedgerPrev,
+			LedgerNextOID: cleanLedgerNext,
+		})
+		if updErr != nil || updRes == nil || !updRes.VerifiedExact {
+			st, rc, retry := gateErrDetails(updErr, oath.StatusInconclusive, oath.ReasonInfraFault)
+			logDiag(stderr, *quiet, "github updateRefs failed: %v", updErr)
+			sum.Status, sum.Reason, sum.Retryable = st, rc, retry
+			return emitPublishResult(*jsonOut, *quiet, stdout, stderr, sum)
+		}
+	} else if *atomicPush {
 		pusher := &forge.AtomicPushPublisher{
 			RepoDir:           gp.RepoRoot(),
 			AllowFileProtocol: isLocalGitRemote(ctx, gp.RepoRoot(), sum.Remote, *allowFileProto),
@@ -499,6 +588,8 @@ func cmdPublish(args []string, stdout, stderr io.Writer) int {
 			LedgerNextOID: strings.TrimSpace(*ledgerNext),
 		})
 		if err != nil {
+			// Leave in-flight reservation intact on ambiguous push failure until reconciliation
+			// proves remote state (preventing concurrent waiver replay across processes).
 			st, rc, retry := gateErrDetails(err, oath.StatusInconclusive, oath.ReasonInfraFault)
 			logDiag(stderr, *quiet, "atomic push failed: %v", err)
 			sum.Status, sum.Reason, sum.Retryable = st, rc, retry
@@ -506,18 +597,44 @@ func cmdPublish(args []string, stdout, stderr io.Writer) int {
 		}
 	} else {
 		if err := gp.ConditionalUpdateRef(ctx, targetRef, rec.CandidateCommit, rec.BaseCommit); err != nil {
-			if postHead, revErr := gp.RevParse(ctx, targetRef); revErr == nil && postHead != rec.BaseCommit {
-				sum.Status = oath.StatusStale
-				sum.Reason = oath.ReasonHeadAdvanced
-				sum.Retryable = true
-				logDiag(stderr, *quiet, "target ref moved during conditional update; run crash reconciliation")
-				return emitPublishResult(*jsonOut, *quiet, stdout, stderr, sum)
+			if postHead, revErr := gp.RevParse(ctx, targetRef); revErr == nil {
+				if postHead == rec.CandidateCommit {
+					_ = store.CommitWaiversConsumed(key, receiptDigest, rec.WaiverRefs)
+					sum.Status = oath.StatusLanded
+					sum.Reason = oath.ReasonOK
+					sum.Landed = true
+					return emitPublishResult(*jsonOut, *quiet, stdout, stderr, sum)
+				}
+				if isAnc, ancErr := gp.IsAncestor(ctx, rec.CandidateCommit, postHead); ancErr == nil && isAnc {
+					_ = store.CommitWaiversConsumed(key, receiptDigest, rec.WaiverRefs)
+					sum.Status = oath.StatusLanded
+					sum.Reason = oath.ReasonOK
+					sum.Landed = true
+					return emitPublishResult(*jsonOut, *quiet, stdout, stderr, sum)
+				}
+				// Proven NOT landed on local ref: release in-flight reservations cleanly.
+				_ = store.ReleaseWaiverReservations(key, receiptDigest, rec.WaiverRefs)
+				if postHead != rec.BaseCommit {
+					sum.Status = oath.StatusStale
+					sum.Reason = oath.ReasonHeadAdvanced
+					sum.Retryable = true
+					logDiag(stderr, *quiet, "target ref moved during conditional update; run crash reconciliation")
+					return emitPublishResult(*jsonOut, *quiet, stdout, stderr, sum)
+				}
 			}
 			st, rc, retry := gateErrDetails(err, oath.StatusInconclusive, oath.ReasonInfraFault)
 			logDiag(stderr, *quiet, "conditional ref update failed: %v", err)
 			sum.Status, sum.Reason, sum.Retryable = st, rc, retry
 			return emitPublishResult(*jsonOut, *quiet, stdout, stderr, sum)
 		}
+	}
+
+	// Phase 2a: Durably commit reserved waivers as consumed strictly after confirmed publication (R47).
+	if err := store.CommitWaiversConsumed(key, receiptDigest, rec.WaiverRefs); err != nil {
+		st, rc, retry := gateErrDetails(err, oath.StatusInconclusive, oath.ReasonInfraFault)
+		logDiag(stderr, *quiet, "commit consumed waivers after publish: %v", err)
+		sum.Status, sum.Reason, sum.Retryable = st, rc, retry
+		return emitPublishResult(*jsonOut, *quiet, stdout, stderr, sum)
 	}
 
 	sum.Status = oath.StatusLanded

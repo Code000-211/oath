@@ -375,6 +375,7 @@ func TestGenerateRoundtripQueries_R16(t *testing.T) {
 		OriginalFormulaBytes:               []byte("(>= (+ x 1) 2)"),
 		BlindBacktranslation:               "x plus one is at least two",
 		ReconstructedFormulaBytes:          []byte("(>= (+ x 1) 2)"),
+		PremiseFormulaBytes:                []byte("(> x 0)"),
 		OriginalExcludedFromReconstruction: true,
 		ReconstructionContextIncluded:      []string{"shared_signature", "domain", "blind_backtranslation"},
 		StatementMappings: []StatementMapping{
@@ -583,6 +584,7 @@ func TestSpecAuditRegressions_P0_26_P1_13(t *testing.T) {
 		BlindBacktranslation:               "x is strictly positive",
 		OriginalExcludedFromReconstruction: true,
 		ReconstructedFormulaBytes:          []byte("(> x 0)"),
+		PremiseFreeRule:                    true,
 		RequiredStatementIDs:               []string{"stmt-1"},
 		StatementMappings: []StatementMapping{
 			{StatementID: "stmt-1", NodeID: "leaf-a", FormulaTerm: "(> x 0)", Kind: "guarantee"},
@@ -606,12 +608,45 @@ func TestSpecAuditRegressions_P0_26_P1_13(t *testing.T) {
 		BlindBacktranslation:               "x is positive",
 		OriginalExcludedFromReconstruction: true,
 		ReconstructedFormulaBytes:          []byte("(> x 0)"),
+		PremiseFormulaBytes:                []byte("(> x 0)"),
 		RequiredStatementIDs:               []string{"stmt-1"},
 		StatementMappings: []StatementMapping{
 			{StatementID: "stmt-1", NodeID: "leaf-a", FormulaTerm: "(> x 0)", Kind: "guarantee"},
 		},
 	})
 	assertGateErr(t, dupLogicErr, oath.StatusPolicyViolation, oath.ReasonInvalidSignatureOrSchema)
+
+	// External review regression (R03/R06/R16): implication with impossible precondition
+	// `(=> (and (> x 0) (< x 0)) (>= y 0))` MUST NOT silently fall back to the whole implication!
+	implicationInput := RoundtripInput{
+		LeafID:                             "leaf-imp",
+		SharedSignature:                    "(declare-const x Int)\n(declare-const y Int)",
+		Domain:                             "QF_LIA",
+		OriginalFormulaBytes:               []byte("(=> (and (> x 0) (< x 0)) (>= y 0))"),
+		BlindBacktranslation:               "if x > 0 and x < 0 then y >= 0",
+		OriginalExcludedFromReconstruction: true,
+		ReconstructedFormulaBytes:          []byte("(=> (and (> x 0) (< x 0)) (>= y 0))"),
+		RequiredStatementIDs:               []string{"stmt-imp"},
+		StatementMappings: []StatementMapping{
+			{StatementID: "stmt-imp", NodeID: "leaf-imp", FormulaTerm: "(=> (and (> x 0) (< x 0)) (>= y 0))", Kind: "guarantee"},
+		},
+	}
+	// 1. Missing PremiseFormulaBytes without PremiseFreeRule -> rejected fail-closed!
+	assertGateErr(t, errOf(GenerateRoundtripQueries(implicationInput)), oath.StatusPolicyViolation, oath.ReasonRequiredCaseMissing)
+	// 2. Setting PremiseFreeRule=true on an implication formula -> rejected fail-closed!
+	impFree := implicationInput
+	impFree.PremiseFreeRule = true
+	assertGateErr(t, errOf(GenerateRoundtripQueries(impFree)), oath.StatusPolicyViolation, oath.ReasonPolicyViolation)
+	// 3. Explicit PremiseFormulaBytes produces exact precondition SAT query (not the vacuous implication).
+	impExplicit := implicationInput
+	impExplicit.PremiseFormulaBytes = []byte("(and (> x 0) (< x 0))")
+	rqImp, err := GenerateRoundtripQueries(impExplicit)
+	if err != nil {
+		t.Fatalf("implication with explicit premise_formula_bytes failed: %v", err)
+	}
+	if !strings.Contains(rqImp.PremiseSATQuery, "(and (> x 0) (< x 0))") || strings.Contains(rqImp.PremiseSATQuery, "=>") {
+		t.Fatalf("premise_sat query must assert only the explicit precondition, got:\n%s", rqImp.PremiseSATQuery)
+	}
 }
 
 func errOf(_ any, err error) error { return err }

@@ -184,7 +184,8 @@ type RunSpec struct {
 	BuildCacheDir        string
 	Timeout              time.Duration
 	MaxOutputBytes       int
-	ExpectedScope        []string
+	ExpectedPackages     []string            // authorized Go package search scope (R33)
+	ExpectedScope        []string            // inherited required case IDs
 	PreDeclaredPlatforms map[string]PlatformRule
 	ClaimMappings        map[string][]string // caseID -> claimIDs
 }

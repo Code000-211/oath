@@ -10,9 +10,11 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"strings"
 	"time"
 
 	"github.com/Code000-211/oath/internal/adapter/gotest"
+	"github.com/Code000-211/oath/internal/forge"
 	"github.com/Code000-211/oath/internal/gate"
 	"github.com/Code000-211/oath/internal/gitplumb"
 	"github.com/Code000-211/oath/internal/policy"
@@ -54,6 +56,22 @@ func cmdGate(args []string, stdout, stderr io.Writer) int {
 	outEval := fs.String("out-eval", "", "write GateEvaluation JSON here (when not eligible)")
 	platformFlag := fs.String("platform", defaultPlatform(), "target platform (os/arch)")
 	liveHeadFlag := fs.String("live-head", "", "optional explicit live head OID for staleness check")
+
+	// Live GitHub PR assignment resolution (R37-R42) so CI workflows do not need manual snapshot files.
+	ghOwner := fs.String("github-owner", "", "GitHub repository owner for authoritative PR review assignment fetch")
+	ghRepo := fs.String("github-repo", "", "GitHub repository name for authoritative PR review assignment fetch")
+	ghPR := fs.Int("github-pr", 0, "GitHub pull request number for authoritative review assignment fetch")
+	ghAPIURL := fs.String("github-api-url", "", "GitHub REST API base URL (defaults to https://api.github.com)")
+	ghTokenEnv := fs.String("github-token-env", "GITHUB_TOKEN", "environment variable holding GitHub API token")
+	outAssignments := fs.String("out-assignments", "", "optional path to persist fetched AssignmentSnapshot JSON")
+
+	// Explicit 3-path profile enrollment flags wired to polEngine.ValidateEnrollment (R13, R14).
+	baselineRanOnB := fs.Bool("baseline-ran-on-b", false, "attest that baseline inventory ran on protected base B (R13/R14)")
+	baselineLost := fs.Bool("baseline-lost", false, "mark predecessor baseline as lost (blocks greenfield enrollment, R13/R14)")
+	baselineTimedOut := fs.Bool("baseline-timed-out", false, "mark baseline execution on B as timed out (blocks enrollment, R13/R14)")
+	newArea := fs.Bool("new-area", false, "request Path-2 enrollment for genuinely new area absent on B (R13/R14)")
+	hasPredecessor := fs.Bool("has-predecessor", false, "indicate predecessor or inherited obligations exist for the profile (R13/R14)")
+	impossibilityEvidence := fs.String("impossibility-evidence", "", "signed/documented technical impossibility evidence for non-B enrollment (R13/R14)")
 
 	if err := fs.Parse(args); err != nil {
 		return int(oath.ExitIncomplete)
@@ -314,11 +332,13 @@ func cmdGate(args []string, stdout, stderr io.Writer) int {
 	}
 
 	// Load accepted inventory strictly via duplicate-key-rejecting decoder.
+	// Auto-loads committed `.oath/inventory.json` from protected base B when --inventory is omitted.
 	acceptedInv := oath.Inventory{
 		SchemaVersion: "oath.inventory/v1",
 		Profile:       pol.DefaultProfile,
 		Platform:      *platformFlag,
 	}
+	invLoaded := false
 	if *inventoryPath != "" {
 		rawInv, err := readFileBounded(*inventoryPath, maxInputFileBytes)
 		if err != nil {
@@ -340,11 +360,78 @@ func cmdGate(args []string, stdout, stderr io.Writer) int {
 				fmt.Sprintf("decode --inventory %q: %v", *inventoryPath, err),
 			)
 		}
+		invLoaded = len(acceptedInv.Cases) > 0
+	} else {
+		baseInvRaw, baseInvErr := gp.ReadBlobAt(ctx, baseOID, ".oath/inventory.json")
+		if baseInvErr == nil && len(baseInvRaw) > 0 {
+			if err := receiptSvc.DecodeStrictJSON(baseInvRaw, &acceptedInv); err != nil {
+				st, rc, retry := gateErrDetails(err, oath.StatusPolicyViolation, oath.ReasonInvalidSignatureOrSchema)
+				return emitGateEarly(
+					*jsonOut, *quiet, stdout, stderr,
+					mode, st, rc, retry,
+					pol.ProjectID, targetRef, baseOID, candOID, candManifest.TreeOID, pol.Digest,
+					*outEval, nil,
+					fmt.Sprintf("decode protected .oath/inventory.json on base %s: %v", baseOID, err),
+				)
+			}
+			invLoaded = len(acceptedInv.Cases) > 0
+		} else if baseInvErr != nil && !errors.Is(baseInvErr, os.ErrNotExist) {
+			st, rc, retry := gateErrDetails(baseInvErr, oath.StatusPolicyViolation, oath.ReasonEscapingSymlinkOrCollision)
+			return emitGateEarly(
+				*jsonOut, *quiet, stdout, stderr,
+				mode, st, rc, retry,
+				pol.ProjectID, targetRef, baseOID, candOID, candManifest.TreeOID, pol.Digest,
+				*outEval, nil,
+				fmt.Sprintf("read protected .oath/inventory.json on base %s failed: %v", baseOID, baseInvErr),
+			)
+		}
 	}
 
-	// Load assignment snapshot (supports review.Store JSON or direct oath.AssignmentSnapshot JSON).
+	// Wire 3-path profile enrollment validation (R13/R14) whenever explicit enrollment
+	// flags are supplied (first enrollment, lost baseline, timeout, or migration).
+	if *baselineRanOnB || *baselineLost || *baselineTimedOut || *newArea || *hasPredecessor || strings.TrimSpace(*impossibilityEvidence) != "" {
+		var indepInv *oath.Inventory
+		if invLoaded {
+			cp := acceptedInv
+			indepInv = &cp
+		}
+		enrollReq := oath.EnrollmentRequest{
+			Profile:                 defaultProfileOrFallback(pol),
+			RootManifestAbsentOnB:   *newArea,
+			HasPredecessorOrHistory: *hasPredecessor,
+			HasInheritedObligations: *hasPredecessor,
+			BaselineLost:            *baselineLost,
+			TechnicalImpossibility:  strings.TrimSpace(*impossibilityEvidence) != "",
+			ImpossibilityEvidence:   strings.TrimSpace(*impossibilityEvidence),
+			BaselineRanOnB:          *baselineRanOnB,
+			BaselineTimedOut:        *baselineTimedOut,
+			IndependentInventory:    indepInv,
+		}
+		if _, enrErr := polEngine.ValidateEnrollment(enrollReq); enrErr != nil {
+			st, rc, retry := gateErrDetails(enrErr, oath.StatusInconclusive, oath.ReasonBaselineUnavailable)
+			return emitGateEarly(
+				*jsonOut, *quiet, stdout, stderr,
+				mode, st, rc, retry,
+				pol.ProjectID, targetRef, baseOID, candOID, candManifest.TreeOID, pol.Digest,
+				*outEval, nil,
+				fmt.Sprintf("profile enrollment blocked (R13/R14): %v", enrErr),
+			)
+		}
+	}
+
+	// Load assignment snapshot (from --assignments file OR live GitHub PR review API).
 	var resolver *review.Resolver
 	snap := oath.AssignmentSnapshot{AuthoritativeLookup: false}
+	wantGHAssign := strings.TrimSpace(*ghOwner) != "" || strings.TrimSpace(*ghRepo) != "" || *ghPR > 0
+	if *assignmentsPath != "" && wantGHAssign {
+		return emitGateEarly(
+			*jsonOut, *quiet, stdout, stderr,
+			mode, oath.StatusPolicyViolation, oath.ReasonPolicyViolation, false,
+			pol.ProjectID, targetRef, baseOID, candOID, candManifest.TreeOID, pol.Digest,
+			*outEval, nil,
+			"cannot combine --assignments with --github-owner/--github-repo/--github-pr",
+		)
+	}
 	if *assignmentsPath != "" {
 		loadedSnap, loadedResolver, err := loadAssignments(*assignmentsPath, receiptSvc)
 		if err != nil {
@@ -373,6 +460,49 @@ func cmdGate(args []string, stdout, stderr io.Writer) int {
 							pol.ProjectID, targetRef, baseOID, candOID, candManifest.TreeOID, pol.Digest,
 							*outEval, nil,
 							fmt.Sprintf("verify assignment authorization_proof for %q: %v", rec.Key.ChangeID, proofErr),
+						)
+					}
+				}
+			}
+		}
+	} else if wantGHAssign {
+		ghClient := &forge.GitHubClient{
+			BaseURL: strings.TrimSpace(*ghAPIURL),
+			Token:   os.Getenv(strings.TrimSpace(*ghTokenEnv)),
+			Owner:   strings.TrimSpace(*ghOwner),
+			Repo:    strings.TrimSpace(*ghRepo),
+		}
+		ghSnap, ghErr := ghClient.FetchPullRequestAssignments(ctx, *ghPR, targetRef, allowedSigners)
+		if ghErr != nil {
+			st, rc, retry := gateErrDetails(ghErr, oath.StatusInconclusive, oath.ReasonAssignmentMissing)
+			return emitGateEarly(
+				*jsonOut, *quiet, stdout, stderr,
+				mode, st, rc, retry,
+				pol.ProjectID, targetRef, baseOID, candOID, candManifest.TreeOID, pol.Digest,
+				*outEval, nil,
+				fmt.Sprintf("fetch GitHub PR #%d assignments: %v", *ghPR, ghErr),
+			)
+		}
+		snap = ghSnap
+		resolver = review.NewResolver(nil)
+		if *outAssignments != "" {
+			if rawSnap, mErr := json.MarshalIndent(snap, "", "  "); mErr == nil {
+				_ = writeFileAtomic(*outAssignments, append(rawSnap, '\n'), 0o600)
+			}
+		}
+		// Enforce personal cryptographic SSHSIG when RequirePersonalSig is set in Mode B2.
+		if mode == oath.ModeEnforced && pol.RequirePersonalSig {
+			for _, rec := range snap.Assignments {
+				switch rec.State {
+				case oath.AssignmentApproved, oath.AssignmentReturnedToParent, oath.AssignmentWithdrawn, oath.AssignmentSuperseded:
+					if proofErr := review.VerifyAssignmentApprovalProof(rec, allowedSigners, now); proofErr != nil {
+						st, rc, retry := gateErrDetails(proofErr, oath.StatusPolicyViolation, oath.ReasonAssignmentInvalid)
+						return emitGateEarly(
+							*jsonOut, *quiet, stdout, stderr,
+							mode, st, rc, retry,
+							pol.ProjectID, targetRef, baseOID, candOID, candManifest.TreeOID, pol.Digest,
+							*outEval, nil,
+							fmt.Sprintf("verify GitHub assignment personal signature for %q: %v", rec.Key.ChangeID, proofErr),
 						)
 					}
 				}

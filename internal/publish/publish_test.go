@@ -415,3 +415,97 @@ func TestPublishTransitionAndRecovery(t *testing.T) {
 		t.Fatalf("expected old-epoch receipt invalidated after Resume, got res=%+v err=%v", res, err)
 	}
 }
+
+func TestTwoPhaseWaiverLifecycleAndProcessRestart(t *testing.T) {
+	ctx := context.Background()
+	ref := "refs/heads/main"
+	now := time.Date(2027, 1, 1, 12, 0, 0, 0, time.UTC)
+	future := now.Add(time.Hour)
+	storePath := filepath.Join(t.TempDir(), "bindings-2phase.json")
+
+	// 1. Proven non-landed failure releases in-flight waiver reservation so another valid transition can use it.
+	gitFail := newMockGit(ref, "commitB")
+	gitFail.parents["commitC1"] = []string{"commitB"}
+	gitFail.parents["commitC2"] = []string{"commitB"}
+	gitFail.updateErr = errors.New("simulated pre-landing CAS failure")
+
+	store1, err := NewBindingStore(storePath)
+	if err != nil {
+		t.Fatalf("NewBindingStore: %v", err)
+	}
+	pub1 := NewPublisher(gitFail, store1, 1)
+	viewB := oath.AuthoritativeView{Mode: "git_only", BaseCommit: "commitB", ViewDigest: "view-b"}
+	rec1 := makeEligibleReceipt(ref, "commitB", "commitC1", "view-b", 1, &future)
+	rec1.WaiverRefs = []string{"w-2phase"}
+	dig1 := mustCanonicalDigest(t, rec1)
+
+	if _, err := pub1.PublishTransition(ctx, ref, rec1, dig1, viewB, 1, now); err == nil {
+		t.Fatal("expected simulated updateErr to fail PublishTransition")
+	}
+	if store1.IsWaiverConsumed("w-2phase") {
+		t.Fatal("proven non-landed transition must NOT consume one-use waiver")
+	}
+	if _, reserved := store1.IsWaiverReserved("w-2phase"); reserved {
+		t.Fatal("proven non-landed transition must release waiver reservation")
+	}
+
+	// 2. Crash between Phase-1 reservation and ref update: another transition is blocked while reserved;
+	// once ref actually lands (response lost) and a NEW process reloads the store and reconciles,
+	// ReconcileAfterCrash commits the waiver consumed and blocks all future replay!
+	storePath2 := filepath.Join(t.TempDir(), "bindings-crash.json")
+	storeCrash, err := NewBindingStore(storePath2)
+	if err != nil {
+		t.Fatalf("NewBindingStore crash: %v", err)
+	}
+	key1 := oath.ReceiptBindingKey{ProjectID: "proj-oath", TargetRef: ref, BaseCommit: "commitB", CandidateCommit: "commitC1"}
+	key2 := oath.ReceiptBindingKey{ProjectID: "proj-oath", TargetRef: ref, BaseCommit: "commitB", CandidateCommit: "commitC2"}
+	if _, created, err := storeCrash.ReserveBindingAndWaivers(key1, rec1, dig1, rec1.WaiverRefs); err != nil || !created {
+		t.Fatalf("ReserveBindingAndWaivers failed: created=%v err=%v", created, err)
+	}
+	if storeCrash.IsWaiverConsumed("w-2phase") {
+		t.Fatal("Phase-1 reservation must NOT mark waiver consumed prematurely")
+	}
+	if _, reserved := storeCrash.IsWaiverReserved("w-2phase"); !reserved {
+		t.Fatal("Phase-1 must record exclusive waiver reservation")
+	}
+
+	// Concurrent/competing transition C2 attempting to reuse reserved waiver fails closed!
+	rec2 := makeEligibleReceipt(ref, "commitB", "commitC2", "view-b", 1, &future)
+	rec2.WaiverRefs = []string{"w-2phase"}
+	dig2 := mustCanonicalDigest(t, rec2)
+	if _, _, err := storeCrash.ReserveBindingAndWaivers(key2, rec2, dig2, rec2.WaiverRefs); err == nil {
+		t.Fatal("competing transition must be blocked while waiver is exclusively reserved")
+	}
+
+	// Simulate ref actually landing to commitC1 (lost response) + fresh process restart!
+	gitCrash := newMockGit(ref, "commitC1")
+	gitCrash.parents["commitC1"] = []string{"commitB"}
+	storeRestarted, err := NewBindingStore(storePath2)
+	if err != nil {
+		t.Fatalf("reload storeRestarted: %v", err)
+	}
+	pubRestarted := NewPublisher(gitCrash, storeRestarted, 1)
+	recOut, err := pubRestarted.ReconcileAfterCrash(ctx, ref, key1, dig1)
+	if err != nil || recOut.State != ReconcileLanded || !recOut.BindingMatched {
+		t.Fatalf("expected ReconcileLanded after restart: %+v err=%v", recOut, err)
+	}
+	if !storeRestarted.IsWaiverConsumed("w-2phase") {
+		t.Fatal("ReconcileAfterCrash on landed transition must durably commit waiver consumed")
+	}
+	if _, reserved := storeRestarted.IsWaiverReserved("w-2phase"); reserved {
+		t.Fatal("committed waiver should no longer remain in reserved map")
+	}
+
+	// Second restart confirms replay on C1->C3 is permanently blocked!
+	storePost, err := NewBindingStore(storePath2)
+	if err != nil {
+		t.Fatalf("reload storePost: %v", err)
+	}
+	rec3 := makeEligibleReceipt(ref, "commitC1", "commitC3", "view-c1", 1, &future)
+	rec3.WaiverRefs = []string{"w-2phase"}
+	dig3 := mustCanonicalDigest(t, rec3)
+	key3 := oath.ReceiptBindingKey{ProjectID: "proj-oath", TargetRef: ref, BaseCommit: "commitC1", CandidateCommit: "commitC3"}
+	if _, _, err := storePost.ReserveBindingAndWaivers(key3, rec3, dig3, rec3.WaiverRefs); err == nil {
+		t.Fatal("replayed waiver must remain permanently blocked after restart")
+	}
+}

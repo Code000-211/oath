@@ -1,6 +1,6 @@
 name: oath-gate
 
-# Phase 2 B2 Enforcement Workflow (docs/SPEC.md §2, §6, R27, R31, R49-R52).
+# Phase 2 B2 Enforcement Workflow (docs/SPEC.md §2, §6, R27, R31, R33, R37-R43, R49-R52).
 # Security invariants enforced:
 #   - Every third-party action is pinned by full 40-hex commit SHA.
 #   - bin/oath is ALWAYS built strictly from the protected base commit using a
@@ -9,28 +9,39 @@ name: oath-gate
 #     checked out into the trusted build tree; it runs ONLY inside bwrap Tier-2
 #     via `oath attest`, emitting a signed DSSE VerifierOutcome in the same
 #     protected job (zero unsigned cross-job candidate stream artifacts).
-#   - Pre-flight diff classification is non-cancellable (cancel-in-progress: false).
-#   - Gate verification and publication are serialized per target branch with
-#     cancel-in-progress: false and fail closed via `./bin/oath gate --mode B2`.
+#   - Pre-flight diff classification is non-cancellable (cancel-in-progress: false)
+#     and uses --classify-only (zero candidate code execution).
+#   - pull_request_review (submitted/dismissed) resumes gate evaluation on the
+#     same candidate C without requiring a new push (R43).
+#   - Gate evaluation fetches authoritative PR assignments directly from GitHub,
+#     loads protected inventory/package scope from base B, signs AdmissionReceipt
+#     as DSSE when OATH_ADMISSION_ED25519_KEY_B64 is provisioned, and publishes
+#     via `oath publish --github-update-refs` ONLY when explicitly enabled after
+#     provider qualification (`oath probe --require-qualified`).
 
 on:
   pull_request_target:
     branches: [main]
     types: [opened, synchronize, reopened]
+  pull_request_review:
+    types: [submitted, dismissed]
 
 permissions:
   contents: read
+  pull-requests: read
 
 jobs:
   # Non-cancellable fast pre-flight capability probe and diff classification (R52).
   preflight:
     name: oath-preflight (non-cancellable)
+    if: ${{ github.event.pull_request.base.ref == 'main' }}
     runs-on: ubuntu-latest
     concurrency:
-      group: oath-gate-preflight-${{ github.base_ref }}-${{ github.event.pull_request.head.sha }}
+      group: oath-gate-preflight-${{ github.event.pull_request.base.ref }}-${{ github.event.pull_request.head.sha }}
       cancel-in-progress: false
     permissions:
       contents: read
+      pull-requests: read
     steps:
       - name: Checkout protected base
         uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
@@ -57,24 +68,46 @@ jobs:
       - name: Build protected oath binary from base
         run: CGO_ENABLED=0 GOTOOLCHAIN=local go build -trimpath -o bin/oath ./cmd/oath
 
-      - name: Probe target branch capabilities
+      - name: Probe target branch capabilities against GitHub
         env:
           BASE_REF: ${{ github.event.pull_request.base.ref }}
-        run: ./bin/oath probe --repo . --ref "refs/heads/${BASE_REF}" --json
+          GH_OWNER: ${{ github.repository_owner }}
+          GH_REPO: ${{ github.event.repository.name }}
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          PUBLISHER_ACTOR: ${{ vars.OATH_PUBLISHER_ACTOR }}
+        run: |
+          ./bin/oath probe \
+            --repo . \
+            --ref "refs/heads/${BASE_REF}" \
+            --github-owner "$GH_OWNER" \
+            --github-repo "$GH_REPO" \
+            --publisher-actor "$PUBLISHER_ACTOR" \
+            --json
 
       - name: Classify transition diff (B -> C, non-cancellable classify-only per R52)
         env:
           BASE_SHA: ${{ github.event.pull_request.base.sha }}
           CAND_SHA: ${{ github.event.pull_request.head.sha }}
-        run: ./bin/oath check --classify-only --repo . --base "$BASE_SHA" --candidate "$CAND_SHA" --no-cache --json
+        run: |
+          set -euo pipefail
+          set +e
+          ./bin/oath check --classify-only --repo . --base "$BASE_SHA" --candidate "$CAND_SHA" --no-cache --json
+          rc=$?
+          set -e
+          # Exit 0 (ordinary/pre-authorized) and Exit 3 (review_required: resolved against
+          # authoritative PR review assignments in verify-and-publish, R43) proceed.
+          # Exit 5 (policy_violation) and any other failure block immediately!
+          if [ "$rc" -ne 0 ] && [ "$rc" -ne 3 ]; then
+            echo "preflight blocked with exit code $rc" >&2
+            exit "$rc"
+          fi
 
-  # Protected Tier-2 verification, DSSE attestation, and fail-closed B2 gate evaluation.
-  # Executes in a single protected job so no unsigned candidate artifact ever crosses
-  # a job boundary (R27, R31), and runs candidate tests strictly inside bwrap Tier-2.
+  # Protected Tier-2 verification, DSSE attestation, fail-closed B2 gate evaluation,
+  # and opt-in qualified exact-C publication.
   verify-and-publish:
     name: oath-verify-and-publish (protected B2)
     needs: [preflight]
-    if: ${{ success() && github.event_name == 'pull_request_target' }}
+    if: ${{ success() && github.event.pull_request.base.ref == 'main' }}
     runs-on: ubuntu-latest
     environment: oath-b2-publisher
     concurrency:
@@ -82,6 +115,7 @@ jobs:
       cancel-in-progress: false
     permissions:
       contents: write
+      pull-requests: read
     steps:
       - name: Checkout protected base
         uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
@@ -115,7 +149,7 @@ jobs:
       - name: Build protected oath binary from base
         run: CGO_ENABLED=0 GOTOOLCHAIN=local go build -trimpath -o bin/oath ./cmd/oath
 
-      - name: Run sandboxed Tier-2 attestation and emit signed DSSE VerifierOutcome
+      - name: Run sandboxed Tier-2 attestation with protected package scope & DSSE signing
         env:
           BASE_SHA: ${{ github.event.pull_request.base.sha }}
           CAND_SHA: ${{ github.event.pull_request.head.sha }}
@@ -131,45 +165,111 @@ jobs:
           mkdir -p .oath-run/outcomes .oath-run/keys
           trap 'rm -rf .oath-run/keys' EXIT
           printf '%s' "$OATH_VERIFIER_KEY_B64" | base64 -d > .oath-run/keys/verifier.pem
+          chmod 0600 .oath-run/keys/verifier.pem
+
+          # Derive authorized Go package search scope strictly from protected base B (R33).
+          PKG_ARGS=()
+          while IFS= read -r pkg; do
+            if [ -n "$pkg" ]; then
+              PKG_ARGS+=(--expected-package "$pkg")
+            fi
+          done < <(CGO_ENABLED=0 GOTOOLCHAIN=local go list ./...)
+
           ./bin/oath attest \
             --repo . \
             --base "$BASE_SHA" \
             --candidate "$CAND_SHA" \
             --key .oath-run/keys/verifier.pem \
             --key-id "${OATH_VERIFIER_KEY_ID:-ci-verifier}" \
+            --scheduler-state .oath-run/scheduler.json \
+            "${PKG_ARGS[@]}" \
             --no-cache \
             --out .oath-run/outcomes/gotest.dsse.json \
             --json \
             -- ./...
 
-      - name: Evaluate B2 gate (fail-closed)
+      - name: Evaluate B2 gate with live GitHub assignments & signed DSSE AdmissionReceipt
         env:
           BASE_SHA: ${{ github.event.pull_request.base.sha }}
           CAND_SHA: ${{ github.event.pull_request.head.sha }}
           TARGET_REF: refs/heads/${{ github.event.pull_request.base.ref }}
+          GH_OWNER: ${{ github.repository_owner }}
+          GH_REPO: ${{ github.event.repository.name }}
+          PR_NUM: ${{ github.event.pull_request.number }}
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          OATH_ADMISSION_KEY_B64: ${{ secrets.OATH_ADMISSION_ED25519_KEY_B64 }}
+          OATH_ADMISSION_KEY_ID: ${{ vars.OATH_ADMISSION_KEY_ID }}
         run: |
           set -euo pipefail
+          umask 077
+          mkdir -p .oath-run/keys
+          trap 'rm -rf .oath-run/keys' EXIT
+          RECEIPT_ARGS=(--out-receipt .oath-run/admission-receipt.dsse.json)
+          if [ -n "${OATH_ADMISSION_KEY_B64}" ]; then
+            printf '%s' "$OATH_ADMISSION_KEY_B64" | base64 -d > .oath-run/keys/admission.pem
+            chmod 0600 .oath-run/keys/admission.pem
+            RECEIPT_ARGS+=(--receipt-key .oath-run/keys/admission.pem --receipt-key-id "${OATH_ADMISSION_KEY_ID:-ci-gate}")
+          fi
           ./bin/oath gate \
             --mode B2 \
             --repo . \
             --ref "$TARGET_REF" \
             --base "$BASE_SHA" \
             --candidate "$CAND_SHA" \
+            --github-owner "$GH_OWNER" \
+            --github-repo "$GH_REPO" \
+            --github-pr "$PR_NUM" \
+            --out-assignments .oath-run/assignments.json \
             --outcomes-dir .oath-run/outcomes \
             --binding-store .oath-run/binding-store.json \
             --no-cache \
-            --out-receipt .oath-run/admission-receipt.json \
+            "${RECEIPT_ARGS[@]}" \
             --out-eval .oath-run/gate-eval.json \
             --json
 
-      - name: Upload verified DSSE outcome and gate evaluation
+      - name: Publish exact C via GitHub updateRefs (strictly opt-in after provider qualification)
+        if: ${{ success() && vars.OATH_ENABLE_B2_PUBLISH == 'true' }}
+        env:
+          TARGET_REF: refs/heads/${{ github.event.pull_request.base.ref }}
+          GH_OWNER: ${{ github.repository_owner }}
+          GH_REPO: ${{ github.event.repository.name }}
+          PR_NUM: ${{ github.event.pull_request.number }}
+          GITHUB_TOKEN: ${{ secrets.OATH_PUBLISHER_TOKEN || secrets.GITHUB_TOKEN }}
+          PUBLISHER_ACTOR: ${{ vars.OATH_PUBLISHER_ACTOR }}
+        run: |
+          set -euo pipefail
+          # Gate publication strictly on live target qualification (R49).
+          ./bin/oath probe \
+            --repo . \
+            --ref "$TARGET_REF" \
+            --github-owner "$GH_OWNER" \
+            --github-repo "$GH_REPO" \
+            --publisher-actor "$PUBLISHER_ACTOR" \
+            --require-qualified \
+            --json
+
+          # Publish exact C atomically with live PR assignment re-verification (R42, R47, R49, R50).
+          ./bin/oath publish \
+            --repo . \
+            --ref "$TARGET_REF" \
+            --receipt .oath-run/admission-receipt.dsse.json \
+            --binding-store .oath-run/binding-store.json \
+            --github-update-refs \
+            --github-owner "$GH_OWNER" \
+            --github-repo "$GH_REPO" \
+            --github-pr "$PR_NUM" \
+            --json
+
+      - name: Upload verified DSSE outcome, assignments, and gate evaluation
         if: always()
         uses: actions/upload-artifact@65c4c4a1ddee5b72f698fdd19549f0f0fb45cf08 # v4.6.0
         with:
           name: oath-gate-evidence-${{ github.event.pull_request.head.sha }}
           path: |
-            .oath-run/outcomes/gotest.dsse.json
+            .oath-run/outcomes/*.json
+            .oath-run/assignments.json
             .oath-run/gate-eval.json
-            .oath-run/admission-receipt.json
+            .oath-run/admission-receipt.dsse.json
+            .oath-run/scheduler.json
           if-no-files-found: warn
-          retention-days: 7
+          retention-days: 30

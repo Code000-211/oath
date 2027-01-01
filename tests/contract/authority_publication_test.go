@@ -360,19 +360,56 @@ func TestR47_WaiverRestrictionsQuorumPersonalProofAndOneUse(t *testing.T) {
 		t.Fatal("meaning approval offered as waiver must be rejected")
 	}
 
-	// One-use waiver accepted once, rejected when already consumed (replayed).
+	// One-use waiver lifecycle via durable BindingStore across process restart:
+	// Phase 1 reserves exclusively before ref update (not yet consumed); confirmed landing commits consumed;
+	// reloaded store after restart rejects replay with ReasonWaiverAlreadyConsumed!
 	in1 := e.baseGateInput(base, cand, specDigest, m, d, inv, out)
 	in1.Waivers = []*oath.Waiver{valid}
 	in1.VerifiedWaiverSigners = map[string][]oath.SignerIdentity{valid.WaiverID: {e.maintID}}
-	assertGateStatus(t, e.evaluator.Evaluate(in1), oath.StatusEligible, oath.ReasonOK)
+	res1 := e.evaluator.Evaluate(in1)
+	assertGateStatus(t, res1, oath.StatusEligible, oath.ReasonOK)
 
+	storePath := filepath.Join(t.TempDir(), "r47-bindings.json")
+	bStore, err := publish.NewBindingStore(storePath)
+	if err != nil {
+		t.Fatalf("NewBindingStore: %v", err)
+	}
+	rec1 := res1.Receipt
+	rec1Dig, err := receipt.SHA256Canonical(rec1)
+	if err != nil {
+		t.Fatalf("SHA256Canonical: %v", err)
+	}
+	key1 := oath.ReceiptBindingKey{ProjectID: testProjectID, TargetRef: testTargetRef, BaseCommit: base, CandidateCommit: cand}
+	if _, created, err := bStore.ReserveBindingAndWaivers(key1, rec1, rec1Dig, rec1.WaiverRefs); err != nil || !created {
+		t.Fatalf("ReserveBindingAndWaivers failed: created=%v err=%v", created, err)
+	}
+	if bStore.IsWaiverConsumed(valid.WaiverID) {
+		t.Fatal("Phase-1 reservation must NOT mark one-use waiver consumed before landing")
+	}
+	if _, reserved := bStore.IsWaiverReserved(valid.WaiverID); !reserved {
+		t.Fatal("Phase-1 must record exclusive reservation for one-use waiver")
+	}
+	RecordSubcheck(t, "R47", "one_use_waiver_reserved_before_commit", "one-use waiver reserved exclusively before ref commit without premature consumption")
+
+	if err := bStore.CommitWaiversConsumed(key1, rec1Dig, rec1.WaiverRefs); err != nil {
+		t.Fatalf("CommitWaiversConsumed: %v", err)
+	}
+	// Simulate fresh process restart by reloading BindingStore from disk!
+	bStoreReloaded, err := publish.NewBindingStore(storePath)
+	if err != nil {
+		t.Fatalf("reload BindingStore post-restart: %v", err)
+	}
+	if !bStoreReloaded.IsWaiverConsumed(valid.WaiverID) {
+		t.Fatal("reloaded BindingStore lost consumed waiver state across restart")
+	}
 	in2 := e.baseGateInput(base, cand, specDigest, m, d, inv, out)
 	in2.Waivers = []*oath.Waiver{valid}
 	in2.VerifiedWaiverSigners = map[string][]oath.SignerIdentity{valid.WaiverID: {e.maintID}}
-	in2.ConsumedWaiverIDs = map[string]bool{valid.WaiverID: true}
+	in2.ConsumedWaiverIDs = bStoreReloaded.ConsumedWaivers()
 	assertGateStatus(t, e.evaluator.Evaluate(in2), oath.StatusReviewRequired, oath.ReasonWaiverAlreadyConsumed)
+	RecordSubcheck(t, "R47", "replayed_waiver_blocked_post_restart", "reloaded BindingStore durably blocked replayed one-use waiver after process restart")
 
-	RecordScenario(t, "R47", "strict role allowlist, no wildcard/empty control bypass, cryptographic quorum, meaning distinctness, and one-use consumption verified")
+	RecordScenario(t, "R47", "strict role allowlist, no wildcard/empty control bypass, cryptographic quorum, meaning distinctness, and 2-phase one-use consumption across restart verified")
 }
 
 // R48: Real Git head advance during evaluation -> StatusStale / ReasonHeadAdvanced preserving valid semantic approval.
@@ -487,34 +524,62 @@ func TestR50_CrashBeforeAndAfterPublishReconciliation(t *testing.T) {
 		t.Fatal("P0-14 regression: receipt with mismatched CandidateTree must be rejected by PublishTransition")
 	}
 
-	// 1. Crash before publication: binding exists, targetRef still at B -> retryable_after_revalidation.
-	if _, created, err := bStore.BindEligible(key, rec, recDigest); err != nil || !created {
-		t.Fatalf("BindEligible: created=%v err=%v", created, err)
+	// 1. Crash before publication: binding + waiver reservation exist, targetRef still at B -> retryable_after_revalidation,
+	// AND conflicting write-once re-bind on same (B, C) is rejected!
+	rec.WaiverRefs = []string{"w-r50-crash"}
+	recDigest, _ = receipt.SHA256Canonical(rec)
+	storePath50 := filepath.Join(t.TempDir(), "b50-durable.json")
+	bStore, err = publish.NewBindingStore(storePath50)
+	if err != nil {
+		t.Fatalf("NewBindingStore durable: %v", err)
 	}
+	pub = publish.NewPublisher(e.git, bStore, e.pol.TrustEpoch)
+
+	if _, created, err := bStore.ReserveBindingAndWaivers(key, rec, recDigest, rec.WaiverRefs); err != nil || !created {
+		t.Fatalf("ReserveBindingAndWaivers: created=%v err=%v", created, err)
+	}
+	conflictRec := *rec
+	conflictRec.SealedRunIDs = []string{"run-other-conflict"}
+	conflictDig, _ := receipt.SHA256Canonical(&conflictRec)
+	if _, _, err := bStore.ReserveBindingAndWaivers(key, &conflictRec, conflictDig, nil); err == nil {
+		t.Fatal("write-once binding must reject conflicting receipt digest on same (B, C)")
+	}
+	RecordSubcheck(t, "R50", "write_once_binding_enforced", "write-once eligible slot enforced and conflicting receipt rejected")
+
 	recBefore, err := pub.ReconcileAfterCrash(context.Background(), testTargetRef, key, recDigest)
 	if err != nil || recBefore.State != publish.ReconcileRetryableAfterReval {
 		t.Fatalf("crash-before-publish expected retryable_after_revalidation: %+v err=%v", recBefore, err)
 	}
-
-	// 2. Real conditional publish B -> C succeeds (simulating response loss after ref update).
-	pubRes, err := pub.PublishTransition(context.Background(), testTargetRef, rec, recDigest, view, e.pol.TrustEpoch, e.now)
-	if err != nil || !pubRes.Landed || pubRes.Status != oath.StatusLanded {
-		t.Fatalf("PublishTransition failed: %+v err=%v", pubRes, err)
+	if bStore.IsWaiverConsumed("w-r50-crash") {
+		t.Fatal("crash before publication must NOT mark reserved waiver consumed yet")
 	}
-	recAtC, err := pub.ReconcileAfterCrash(context.Background(), testTargetRef, key, recDigest)
+
+	// 2. Simulate targetRef landing to C with lost ack followed by a FRESH process restart:
+	// reloaded BindingStore + ReconcileAfterCrash identifies landed transition AND commits w-r50-crash consumed!
+	runGit(t, e.repoDir, "update-ref", testTargetRef, cand, base)
+	bStoreRestart, err := publish.NewBindingStore(storePath50)
+	if err != nil {
+		t.Fatalf("reload bStoreRestart: %v", err)
+	}
+	pubRestart := publish.NewPublisher(e.git, bStoreRestart, e.pol.TrustEpoch)
+	recAtC, err := pubRestart.ReconcileAfterCrash(context.Background(), testTargetRef, key, recDigest)
 	if err != nil || recAtC.State != publish.ReconcileLanded || recAtC.Status != oath.StatusLanded || !recAtC.BindingMatched {
 		t.Fatalf("crash-after-publish at C expected landed: %+v err=%v", recAtC, err)
 	}
+	if !bStoreRestart.IsWaiverConsumed("w-r50-crash") {
+		t.Fatal("post-restart ReconcileAfterCrash on landed C must commit reserved waiver consumed")
+	}
+	RecordSubcheck(t, "R50", "crash_reconcile_commits_waiver_post_restart", "post-restart crash reconciliation confirmed landed transition and durably committed reserved one-use waiver consumed")
 
 	// 3. Even after subsequent commit C2 lands on top of C, reconciliation still returns StatusLanded!
 	c2 := commitFiles(t, e.repoDir, "c2 subsequent merge", map[string]string{"r2.go": "package r\n"})
 	runGit(t, e.repoDir, "update-ref", testTargetRef, c2)
-	recAfterC2, err := pub.ReconcileAfterCrash(context.Background(), testTargetRef, key, recDigest)
+	recAfterC2, err := pubRestart.ReconcileAfterCrash(context.Background(), testTargetRef, key, recDigest)
 	if err != nil || recAfterC2.State != publish.ReconcileLanded || recAfterC2.Status != oath.StatusLanded || !recAfterC2.BindingMatched {
 		t.Fatalf("crash-after-publish after C2 expected landed: %+v err=%v", recAfterC2, err)
 	}
 
-	RecordScenario(t, "R50", "stripped/wrong-tree receipts rejected; crash-before-publish retryable at B; crash-after-publish reconciled landed at C and after C2")
+	RecordScenario(t, "R50", "stripped/wrong-tree receipts rejected; write-once binding enforced; crash-before-publish retryable at B; post-restart crash reconciliation landed at C/C2 and committed waiver consumed")
 }
 
 // R51: Revocation/expiry at publication blocks; AdminRecover suspends & bumps trust epoch.

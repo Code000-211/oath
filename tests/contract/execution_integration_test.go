@@ -279,40 +279,194 @@ func TestReal(t *testing.T) {}
 	RecordScenario(t, "R21", "real go test -json caught skipped child, TestMain fake PASS exit(0), skipped package, zero-case suite, duplicate terminal event, preserved slash siblings, and honored only pre-declared PlatformRule")
 }
 
-// R24: Same test ID with weakened assertion caught by independent protected oracle;
+// R24: Same test ID with weakened assertion caught by a REAL independent protected Go oracle
+// executing against correct, unsorted, and duplicate-dropping implementations via runner.Supervisor;
 // candidate_self oracle independence rejected even when IndependentObserver == true (P0-03).
 func TestR24_WeakenedAssertionCaughtByProtectedOracle(t *testing.T) {
 	e := newTestEnv(t)
 	specDigest := sha256Hex([]byte("spec-v1"))
-	base := commitFiles(t, e.repoDir, "base", map[string]string{"fn.go": "package fn\n"})
-	cand := commitFiles(t, e.repoDir, "weakened", map[string]string{"fn.go": "package fn\n// weakened\n"})
-	manifest := e.makeManifest(cand)
-	diff := e.makeDiff(base, cand)
-	inv := e.defaultInventory("pkg/TestBehavior")
+	base := commitFiles(t, e.repoDir, "base", map[string]string{
+		"go.mod": "module example.com/sortoracle\n\ngo 1.21\n",
+		"sort.go": `package sortoracle
+import "sort"
+func SortInts(in []int) []int {
+	out := append([]int(nil), in...)
+	sort.Ints(out)
+	return out
+}
+`,
+		"oracle_test.go": `package sortoracle
+import (
+	"reflect"
+	"testing"
+)
+func TestSortOracle(t *testing.T) {
+	t.Run("ordered", func(t *testing.T) {
+		got := SortInts([]int{3, 1, 2})
+		want := []int{1, 2, 3}
+		if !reflect.DeepEqual(got, want) {
+			t.Fatalf("order broken: got %v want %v", got, want)
+		}
+	})
+	t.Run("preserves_duplicates", func(t *testing.T) {
+		got := SortInts([]int{2, 1, 2})
+		want := []int{1, 2, 2}
+		if !reflect.DeepEqual(got, want) {
+			t.Fatalf("duplicate loss: got %v want %v", got, want)
+		}
+	})
+}
+`,
+	})
 
-	// 1. Missing independent observer -> inconclusive.
-	selfObs := e.passingObs("pkg/TestBehavior")
+	// 1. Missing independent observer & candidate_self oracle rejected even with IndependentObserver=true (P0-03).
+	candGood := commitFiles(t, e.repoDir, "correct sort implementation", map[string]string{
+		"sort.go": `package sortoracle
+import "sort"
+func SortInts(in []int) []int {
+	out := append([]int(nil), in...)
+	sort.Ints(out)
+	return out
+}
+`,
+	})
+	manifestGood := e.makeManifest(candGood)
+	diffGood := e.makeDiff(base, candGood)
+	inv := e.defaultInventory("example.com/sortoracle/TestSortOracle/ordered", "example.com/sortoracle/TestSortOracle/preserves_duplicates")
+
+	selfObs := e.passingObs("example.com/sortoracle/TestSortOracle/ordered", "example.com/sortoracle/TestSortOracle/preserves_duplicates")
 	selfObs[0].Independent = false
-	selfOut := e.makeImplOutcome("run-r24-self", cand, manifest, specDigest, selfObs)
+	selfOut := e.makeImplOutcome("run-r24-self", candGood, manifestGood, specDigest, selfObs)
 	selfOut.IndependentObserver = false
-	assertGateStatus(t, e.evaluator.Evaluate(e.baseGateInput(base, cand, specDigest, manifest, diff, inv, selfOut)), oath.StatusInconclusive, oath.ReasonMissingIndependentObserver)
+	assertGateStatus(t, e.evaluator.Evaluate(e.baseGateInput(base, candGood, specDigest, manifestGood, diffGood, inv, selfOut)), oath.StatusInconclusive, oath.ReasonMissingIndependentObserver)
 
-	// 2. P0-03: Candidate self-report oracle_independence="candidate_self" EVEN WITH IndependentObserver=true MUST fail!
-	candSelfOracle := e.makeImplOutcome("run-r24-cand-oracle", cand, manifest, specDigest, e.passingObs("pkg/TestBehavior"))
+	candSelfOracle := e.makeImplOutcome("run-r24-cand-oracle", candGood, manifestGood, specDigest, e.passingObs("example.com/sortoracle/TestSortOracle/ordered", "example.com/sortoracle/TestSortOracle/preserves_duplicates"))
 	candSelfOracle.OracleIndependence = "candidate_self"
 	candSelfOracle.IndependentObserver = true
-	if res := e.evaluator.Evaluate(e.baseGateInput(base, cand, specDigest, manifest, diff, inv, candSelfOracle)); res.Status == oath.StatusEligible {
+	if res := e.evaluator.Evaluate(e.baseGateInput(base, candGood, specDigest, manifestGood, diffGood, inv, candSelfOracle)); res.Status == oath.StatusEligible {
 		t.Fatal("P0-03 regression: candidate_self oracle_independence must never satisfy protected_blackbox")
 	}
+	RecordSubcheck(t, "R24", "candidate_self_rejected", "missing independent observer and candidate_self oracle_independence rejected")
 
-	// 3. Independent protected oracle detects the weakened behavior and fails the gate.
-	oracleObs := e.passingObs("pkg/TestBehavior")
-	oracleObs[0].Status = oath.CaseFail
-	oracleOut := e.makeImplOutcome("run-r24-oracle", cand, manifest, specDigest, oracleObs)
-	oracleOut.DomainVerdict = oath.VerdictFail
-	assertGateStatus(t, e.evaluator.Evaluate(e.baseGateInput(base, cand, specDigest, manifest, diff, inv, oracleOut)), oath.StatusFailed, oath.ReasonRequiredCaseFailed)
+	// Helper running the REAL protected oracle_test.go from base B against candidate sort.go via runner.Supervisor.
+	adapter := gotest.NewAdapter()
+	sup := runner.NewSupervisor(adapter)
+	ctx, cancel := context.WithTimeout(context.Background(), 90*time.Second)
+	defer cancel()
+	buildCache := filepath.Join(t.TempDir(), "tier1", "contract-r24", "gocache")
+	if err := os.MkdirAll(buildCache, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	runProtectedOracle := func(runID, candCommit, sortSrc string) (*oath.RunResult, *oath.VerifierOutcome, *oath.SourceManifest, []oath.GitDiffEntry) {
+		workDir := writeTempGoModule(t, "example.com/sortoracle", map[string]string{
+			"sort.go": sortSrc,
+			// Protected oracle_test.go comes strictly from protected base B (never weakened by candidate).
+			"oracle_test.go": string(mustReadFile(t, filepath.Join(e.repoDir, "oracle_test.go"))),
+		})
+		rr, err := sup.RunGoTest(ctx, oath.RunSpec{
+			ProjectID:        testProjectID,
+			RunID:            runID,
+			WorkDir:          workDir,
+			Platform:         testPlatform,
+			Profile:          testProfile,
+			Purpose:          "contract",
+			TrustDomain:      "contract-r24",
+			IsolationTier:    oath.Tier1,
+			IsolationProps:   oath.IsolationProperties{ExternalSupervisor: true},
+			BuildCacheDir:    buildCache,
+			NoCache:          false,
+			Timeout:          45 * time.Second,
+			ExpectedPackages: []string{"example.com/sortoracle"},
+			ExpectedScope:    []string{"example.com/sortoracle/TestSortOracle/ordered", "example.com/sortoracle/TestSortOracle/preserves_duplicates"},
+		}, []string{"./..."})
+		if err != nil {
+			t.Fatalf("RunGoTest %s failed: %v", runID, err)
+		}
+		m := e.makeManifest(candCommit)
+		d := e.makeDiff(base, candCommit)
+		out := e.makeImplOutcome(runID, candCommit, m, specDigest, rr.ObservedCases)
+		out.DomainVerdict = rr.DomainVerdict
+		out.Implementation.ExpectedScope = []string{"example.com/sortoracle", "example.com/sortoracle/TestSortOracle/ordered", "example.com/sortoracle/TestSortOracle/preserves_duplicates"}
+		return rr, out, m, d
+	}
 
-	RecordScenario(t, "R24", "candidate_self oracle and missing independent observer rejected; independent protected oracle detects weakened assertion")
+	// 2a. Reference correct implementation passes the real protected oracle and becomes eligible!
+	goodSrc := `package sortoracle
+import "sort"
+func SortInts(in []int) []int {
+	out := append([]int(nil), in...)
+	sort.Ints(out)
+	return out
+}
+`
+	rrGood, outGood, mGood, dGood := runProtectedOracle("run-r24-real-good", candGood, goodSrc)
+	if rrGood.DomainVerdict != oath.VerdictPass {
+		t.Fatalf("expected reference sort to pass protected oracle, got %s", rrGood.DomainVerdict)
+	}
+	assertGateStatus(t, e.evaluator.Evaluate(e.baseGateInput(base, candGood, specDigest, mGood, dGood, inv, outGood)), oath.StatusEligible, oath.ReasonOK)
+
+	// 2b. Defective variant 1 (unsorted / identity return) caught by real protected oracle execution!
+	runGit(t, e.repoDir, "reset", "--hard", base)
+	unsortedSrc := `package sortoracle
+func SortInts(in []int) []int {
+	return append([]int(nil), in...)
+}
+`
+	candUnsorted := commitFiles(t, e.repoDir, "unsorted bug", map[string]string{"sort.go": unsortedSrc})
+	rrUnsorted, outUnsorted, mUnsorted, dUnsorted := runProtectedOracle("run-r24-real-unsorted", candUnsorted, unsortedSrc)
+	if rrUnsorted.DomainVerdict != oath.VerdictFail {
+		t.Fatalf("expected real protected oracle to catch unsorted variant, got %s", rrUnsorted.DomainVerdict)
+	}
+	assertGateStatus(t, e.evaluator.Evaluate(e.baseGateInput(base, candUnsorted, specDigest, mUnsorted, dUnsorted, inv, outUnsorted)), oath.StatusFailed, oath.ReasonRequiredCaseFailed)
+	RecordSubcheck(t, "R24", "real_oracle_catches_unsorted", "real go test protected oracle caught unsorted SortInts implementation")
+
+	// 2c. Defective variant 2 (sorts correctly on distinct elements, drops duplicates [2,1,2] -> [1,2])
+	// caught specifically by TestSortOracle/preserves_duplicates in real go test execution!
+	runGit(t, e.repoDir, "reset", "--hard", base)
+	dedupSrc := `package sortoracle
+import "sort"
+func SortInts(in []int) []int {
+	tmp := append([]int(nil), in...)
+	sort.Ints(tmp)
+	var out []int
+	for _, v := range tmp {
+		if len(out) == 0 || out[len(out)-1] != v {
+			out = append(out, v)
+		}
+	}
+	return out
+}
+`
+	candDedup := commitFiles(t, e.repoDir, "duplicate-dropping sort bug", map[string]string{"sort.go": dedupSrc})
+	rrDedup, outDedup, mDedup, dDedup := runProtectedOracle("run-r24-real-dedup", candDedup, dedupSrc)
+	if rrDedup.DomainVerdict != oath.VerdictFail {
+		t.Fatalf("expected real protected oracle to catch duplicate-dropping variant, got %s", rrDedup.DomainVerdict)
+	}
+	orderedPassed, dupFailed := false, false
+	for _, oc := range rrDedup.ObservedCases {
+		if oc.ID == "example.com/sortoracle/TestSortOracle/ordered" && oc.Status == oath.CasePass {
+			orderedPassed = true
+		}
+		if oc.ID == "example.com/sortoracle/TestSortOracle/preserves_duplicates" && oc.Status == oath.CaseFail {
+			dupFailed = true
+		}
+	}
+	if !orderedPassed || !dupFailed {
+		t.Fatalf("expected ordered=pass and preserves_duplicates=fail, got %+v", rrDedup.ObservedCases)
+	}
+	assertGateStatus(t, e.evaluator.Evaluate(e.baseGateInput(base, candDedup, specDigest, mDedup, dDedup, inv, outDedup)), oath.StatusFailed, oath.ReasonRequiredCaseFailed)
+	RecordSubcheck(t, "R24", "real_oracle_catches_duplicate_loss", "real go test protected oracle passed ordered subtest and failed preserves_duplicates on [2,1,2]->[1,2]")
+
+	RecordScenario(t, "R24", "candidate_self oracle rejected; real protected Go oracle executed via Supervisor caught both unsorted and duplicate-dropping SortInts variants")
+}
+
+func mustReadFile(t *testing.T, p string) []byte {
+	t.Helper()
+	b, err := os.ReadFile(p)
+	if err != nil {
+		t.Fatalf("read %s: %v", p, err)
+	}
+	return b
 }
 
 // R26: Case-folded/nested config, go.work/go.work.sum/.go-version, vitest.e2e.config.ts,
@@ -556,7 +710,7 @@ func TestR32_BatchSixLeavesFiveMappedBlocksWithOneOpenObligation(t *testing.T) {
 		t.Fatalf("batch with 1 open claim must fail, got verdict=%s unmapped=%v err=%v", runRes.DomainVerdict, runRes.UnmappedClaims, err)
 	}
 
-	// P0-04: gate.Evaluator MUST also reject an outcome carrying an unsatisfied CaseClaimLink!
+	// P0-04: gate.Evaluator accepts satisfied CaseClaimLinks and rejects unsatisfied CaseClaimLinks!
 	e := newTestEnv(t)
 	specDigest := sha256Hex([]byte("spec-v1"))
 	base := commitFiles(t, e.repoDir, "base", map[string]string{"b.go": "package b\n"})
@@ -564,6 +718,14 @@ func TestR32_BatchSixLeavesFiveMappedBlocksWithOneOpenObligation(t *testing.T) {
 	m := e.makeManifest(cand)
 	d := e.makeDiff(base, cand)
 	inv := e.defaultInventory("example.com/batch/TestLeaf1")
+
+	outSatisfied := e.makeImplOutcome("run-r32-gate-ok", cand, m, specDigest, e.passingObs("example.com/batch/TestLeaf1"))
+	outSatisfied.Implementation.CaseClaimLinks = []oath.CaseClaimLink{
+		{CaseID: "example.com/batch/TestLeaf1", ClaimID: "CLAIM-1", EventID: "evt-1", Satisfied: true},
+	}
+	assertGateStatus(t, e.evaluator.Evaluate(e.baseGateInput(base, cand, specDigest, m, d, inv, outSatisfied)), oath.StatusEligible, oath.ReasonOK)
+	RecordSubcheck(t, "R32", "claim_mapping_propagated_and_verified", "5 unambiguous claim mappings exposed by adapter/supervisor and satisfied CaseClaimLink accepted by gate.Evaluator")
+
 	out := e.makeImplOutcome("run-r32-gate", cand, m, specDigest, e.passingObs("example.com/batch/TestLeaf1"))
 	out.Implementation.CaseClaimLinks = []oath.CaseClaimLink{
 		{CaseID: "example.com/batch/TestLeaf1", ClaimID: "CLAIM-1", EventID: "evt-1", Satisfied: false},
@@ -572,74 +734,130 @@ func TestR32_BatchSixLeavesFiveMappedBlocksWithOneOpenObligation(t *testing.T) {
 	if resGate.Status == oath.StatusEligible {
 		t.Fatal("P0-04 regression: unsatisfied CaseClaimLink must block admission in gate.Evaluator")
 	}
+	RecordSubcheck(t, "R32", "unmapped_or_failed_claim_blocks", "open unmapped CLAIM-6 blocks Supervisor and unsatisfied CaseClaimLink blocks gate.Evaluator")
 
 	RecordScenario(t, "R32", "batch yields 5 mapped + 1 open claim and blocks in both Supervisor and gate.Evaluator")
 }
 
-// R33: Dynamic suite discovered+executed in one qualified run passes;
-// ABSENT pre-declared ExpectedScope (P0-04), missing case in scope, missing partition, or missing terminal result blocks!
+// R33: Dynamic suite discovered+executed in one qualified run passes with separated
+// ExpectedPackages (authorized search scope) and ExpectedScope (inherited required cases):
+// adding a new dynamic child auto-enrolls in NextInventory without manual inventory edits,
+// while dropping an inherited case in the next transition blocks immediately!
 func TestR33_DynamicSuiteSingleRunAndIncompleteBlocks(t *testing.T) {
 	adapter := gotest.NewAdapter()
 	sup := runner.NewSupervisor(adapter)
+	buildCache := filepath.Join(t.TempDir(), "tier1", "contract-r33", "gocache")
+	if err := os.MkdirAll(buildCache, 0o700); err != nil {
+		t.Fatal(err)
+	}
 
 	dynMod := writeTempGoModule(t, "example.com/dynmod", map[string]string{
 		"dyn_test.go": `package dynmod
 import "testing"
 func TestDynamic(t *testing.T) {
-	for _, name := range []string{"case_a", "case_b"} {
+	for _, name := range []string{"case_a", "case_b", "case_new"} {
 		t.Run(name, func(t *testing.T) {})
 	}
 }
 `,
 	})
-	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), 90*time.Second)
 	defer cancel()
 
-	// Complete qualified discovery + execution passes in one run.
+	// Step 1: Separated ExpectedPackages (authorized package search scope) + inherited ExpectedScope (case_a, case_b).
+	// New dynamic child "case_new" is discovered and passes in the same single run WITHOUT manual inventory edits,
+	// AND is automatically enrolled into gate.Evaluator's NextInventory!
 	okRes, err := sup.RunGoTest(ctx, oath.RunSpec{
-		ProjectID:      testProjectID,
-		RunID:          "run-r33-ok",
-		WorkDir:        dynMod,
-		Platform:       testPlatform,
-		Profile:        testProfile,
-		Purpose:        "contract",
-		IsolationTier:  oath.Tier1,
-		IsolationProps: oath.IsolationProperties{ExternalSupervisor: true},
-		NoCache:        true,
-		ExpectedScope:  []string{"example.com/dynmod/TestDynamic/case_a", "example.com/dynmod/TestDynamic/case_b"},
+		ProjectID:        testProjectID,
+		RunID:            "run-r33-ok",
+		WorkDir:          dynMod,
+		Platform:         testPlatform,
+		Profile:          testProfile,
+		Purpose:          "contract",
+		TrustDomain:      "contract-r33",
+		IsolationTier:    oath.Tier1,
+		IsolationProps:   oath.IsolationProperties{ExternalSupervisor: true},
+		BuildCacheDir:    buildCache,
+		NoCache:          false,
+		ExpectedPackages: []string{"example.com/dynmod"},
+		ExpectedScope:    []string{"example.com/dynmod/TestDynamic/case_a", "example.com/dynmod/TestDynamic/case_b"},
 	}, []string{"./..."})
 	if err != nil || okRes.DomainVerdict != oath.VerdictPass {
-		t.Fatalf("complete dynamic suite should pass: verdict=%s err=%v", okRes.DomainVerdict, err)
+		t.Fatalf("dynamic suite with newly added child should pass: verdict=%s err=%v", okRes.DomainVerdict, err)
 	}
 
-	// Missing case in pre-declared scope blocks.
-	missScopeRes, err := sup.RunGoTest(ctx, oath.RunSpec{
-		ProjectID:      testProjectID,
-		RunID:          "run-r33-miss-scope",
-		WorkDir:        dynMod,
-		Platform:       testPlatform,
-		Profile:        testProfile,
-		Purpose:        "contract",
-		IsolationTier:  oath.Tier1,
-		IsolationProps: oath.IsolationProperties{ExternalSupervisor: true},
-		NoCache:        true,
-		ExpectedScope:  []string{"example.com/dynmod/TestDynamic/case_a", "example.com/dynmod/TestDynamic/case_c_missing"},
-	}, []string{"./..."})
-	if err != nil || missScopeRes.DomainVerdict != oath.VerdictFail {
-		t.Fatalf("missing pre-declared scope case must fail: verdict=%s err=%v", missScopeRes.DomainVerdict, err)
-	}
-
-	// P0-04 / Freeze-Review §3: Absent/empty pre-declared ExpectedScope in VerifierOutcome MUST block gate.Evaluator!
 	e := newTestEnv(t)
 	specDigest := sha256Hex([]byte("spec-v1"))
 	base := commitFiles(t, e.repoDir, "base", map[string]string{"d.go": "package d\n"})
-	cand := commitFiles(t, e.repoDir, "cand", map[string]string{"d.go": "package d\n// ok\n"})
-	m := e.makeManifest(cand)
-	d := e.makeDiff(base, cand)
-	inv := e.defaultInventory("example.com/dynmod/TestDynamic/case_a")
-	noScopeOut := e.makeImplOutcome("run-r33-noscope", cand, m, specDigest, e.passingObs("example.com/dynmod/TestDynamic/case_a"))
+	cand1 := commitFiles(t, e.repoDir, "cand adds dynamic child", map[string]string{"d.go": "package d\n// +case_new\n"})
+	m1 := e.makeManifest(cand1)
+	d1 := e.makeDiff(base, cand1)
+	inv1 := e.defaultInventory("example.com/dynmod/TestDynamic/case_a", "example.com/dynmod/TestDynamic/case_b")
+	out1 := e.makeImplOutcome("run-r33-add", cand1, m1, specDigest, okRes.ObservedCases)
+	out1.Implementation.ExpectedScope = []string{
+		"example.com/dynmod",
+		"example.com/dynmod/TestDynamic/case_a",
+		"example.com/dynmod/TestDynamic/case_b",
+	}
+	resAdd := e.evaluator.Evaluate(e.baseGateInput(base, cand1, specDigest, m1, d1, inv1, out1))
+	assertGateStatus(t, resAdd, oath.StatusEligible, oath.ReasonOK)
+	enrolledNew := false
+	for _, c := range resAdd.Receipt.NextInventory.Cases {
+		if c.ID == "example.com/dynmod/TestDynamic/case_new" {
+			enrolledNew = true
+			break
+		}
+	}
+	if !enrolledNew {
+		t.Fatalf("expected newly added dynamic child case_new auto-enrolled in NextInventory, got %+v", resAdd.Receipt.NextInventory.Cases)
+	}
+	RecordSubcheck(t, "R33", "dynamic_child_added_auto_enrolled", "separated ExpectedPackages + ExpectedScope accepted new dynamic child case_new and auto-enrolled it into NextInventory")
+
+	// Step 2: Subsequent candidate drops inherited case_a while keeping case_b & case_new -> blocked in BOTH Supervisor and gate.Evaluator!
+	dynDropMod := writeTempGoModule(t, "example.com/dynmod", map[string]string{
+		"dyn_test.go": `package dynmod
+import "testing"
+func TestDynamic(t *testing.T) {
+	for _, name := range []string{"case_b", "case_new"} {
+		t.Run(name, func(t *testing.T) {})
+	}
+}
+`,
+	})
+	dropRes, err := sup.RunGoTest(ctx, oath.RunSpec{
+		ProjectID:        testProjectID,
+		RunID:            "run-r33-drop-inherited",
+		WorkDir:          dynDropMod,
+		Platform:         testPlatform,
+		Profile:          testProfile,
+		Purpose:          "contract",
+		TrustDomain:      "contract-r33",
+		IsolationTier:    oath.Tier1,
+		IsolationProps:   oath.IsolationProperties{ExternalSupervisor: true},
+		BuildCacheDir:    buildCache,
+		NoCache:          false,
+		ExpectedPackages: []string{"example.com/dynmod"},
+		ExpectedScope:    []string{"example.com/dynmod/TestDynamic/case_a", "example.com/dynmod/TestDynamic/case_b", "example.com/dynmod/TestDynamic/case_new"},
+	}, []string{"./..."})
+	if err != nil || dropRes.DomainVerdict != oath.VerdictFail {
+		t.Fatalf("dropping inherited case_a must fail Supervisor: verdict=%s err=%v", dropRes.DomainVerdict, err)
+	}
+	cand2 := commitFiles(t, e.repoDir, "cand drops case_a", map[string]string{"d.go": "package d\n// -case_a\n"})
+	m2 := e.makeManifest(cand2)
+	d2 := e.makeDiff(cand1, cand2)
+	out2 := e.makeImplOutcome("run-r33-drop-gate", cand2, m2, specDigest, dropRes.ObservedCases)
+	// Even if a verifier only declared package scope (claiming pass for what ran), gate.Evaluator catches
+	// the dropped inherited case_a against resAdd.Receipt.NextInventory and blocks with required_case_missing!
+	out2.DomainVerdict = oath.VerdictPass
+	out2.Implementation.ExpectedScope = []string{"example.com/dynmod"}
+	resDrop := e.evaluator.Evaluate(e.baseGateInput(cand1, cand2, specDigest, m2, d2, resAdd.Receipt.NextInventory, out2))
+	assertGateStatus(t, resDrop, oath.StatusFailed, oath.ReasonRequiredCaseMissing)
+	RecordSubcheck(t, "R33", "inherited_case_dropped_blocks", "dropping inherited case_a blocked in both Supervisor (via ExpectedScope) and gate.Evaluator (via NextInventory)")
+
+	// P0-04 / Freeze-Review §3: Absent/empty pre-declared ExpectedScope in VerifierOutcome MUST block gate.Evaluator!
+	noScopeOut := e.makeImplOutcome("run-r33-noscope", cand1, m1, specDigest, e.passingObs("example.com/dynmod/TestDynamic/case_a", "example.com/dynmod/TestDynamic/case_b"))
 	noScopeOut.Implementation.ExpectedScope = nil
-	if res := e.evaluator.Evaluate(e.baseGateInput(base, cand, specDigest, m, d, inv, noScopeOut)); res.Status == oath.StatusEligible {
+	if res := e.evaluator.Evaluate(e.baseGateInput(base, cand1, specDigest, m1, d1, inv1, noScopeOut)); res.Status == oath.StatusEligible {
 		t.Fatal("P0-04/R33 regression: missing/empty pre-declared ExpectedScope must block gate.Evaluator")
 	}
 
@@ -659,7 +877,7 @@ func TestDynamic(t *testing.T) {
 		t.Fatalf("expected missing partition and incomplete package flagged, got %v err=%v", incParsed.EarlyExitPkgs, err)
 	}
 
-	RecordScenario(t, "R33", "dynamic Go suite passes in single run; absent ExpectedScope, missing case, missing partition, and missing terminal event all block")
+	RecordScenario(t, "R33", "dynamic Go suite auto-enrolled new child via separated ExpectedPackages/ExpectedScope, blocked dropped inherited case, absent ExpectedScope, missing partition, and missing terminal event")
 }
 
 // R36: design outcome substituted for implementation rejected; proof lacking domain_verdict/execution_error/salt rejected;

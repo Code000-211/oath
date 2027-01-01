@@ -347,29 +347,16 @@ func (p *Publisher) PublishTransition(
 		)
 	}
 
-	// P1-R4: Reject already-consumed one-use waivers BEFORE binding or updating ref.
-	for _, wid := range receipt.WaiverRefs {
-		if wid != "" && p.store.IsWaiverConsumed(wid) {
-			res.Status = oath.StatusPolicyViolation
-			res.ReasonCode = oath.ReasonWaiverAlreadyConsumed
-			return res, oath.NewGateError(
-				oath.StatusPolicyViolation,
-				oath.ReasonWaiverAlreadyConsumed,
-				fmt.Sprintf("waiver %q was already consumed by a previous publication", wid),
-				false,
-				nil,
-			)
-		}
-	}
-
-	// Write-once eligible binding (R50).
+	// Phase 1 of unified 2-phase one-use waiver lifecycle (R47, R50):
+	// Atomically bind write-once slot and exclusively reserve waivers under cross-process Flock
+	// BEFORE updating the target ref (not consumed until transition landing is confirmed).
 	key := oath.ReceiptBindingKey{
 		ProjectID:       receipt.ProjectID,
 		TargetRef:       targetRef,
 		BaseCommit:      receipt.BaseCommit,
 		CandidateCommit: receipt.CandidateCommit,
 	}
-	_, created, err := p.store.BindEligible(key, receipt, receiptDigest)
+	_, created, err := p.store.ReserveBindingAndWaivers(key, receipt, receiptDigest, receipt.WaiverRefs)
 	if err != nil {
 		res.Status = oath.StatusPolicyViolation
 		res.ReasonCode = oath.ReasonReceiptAlreadyBound
@@ -385,12 +372,32 @@ func (p *Publisher) PublishTransition(
 
 	// Conditional forward-only update B -> C (R49, R50).
 	if err := p.git.ConditionalUpdateRef(ctx, targetRef, receipt.CandidateCommit, receipt.BaseCommit); err != nil {
-		// Re-check live head to distinguish concurrent advance/lost-response from infra fault.
-		if postHead, revErr := p.git.RevParse(ctx, targetRef); revErr == nil && postHead != receipt.BaseCommit {
-			res.Status = oath.StatusStale
-			res.ReasonCode = oath.ReasonHeadAdvanced
-			res.Retryable = true
-			return res, oath.NewGateError(oath.StatusStale, oath.ReasonHeadAdvanced, "target ref moved during conditional update; run crash reconciliation", true, err)
+		// Re-check live head to distinguish landed/lost-response vs concurrent advance vs infra fault.
+		if postHead, revErr := p.git.RevParse(ctx, targetRef); revErr == nil {
+			if postHead == receipt.CandidateCommit {
+				// Lost response where C actually landed: commit waivers consumed!
+				_ = p.store.CommitWaiversConsumed(key, receiptDigest, receipt.WaiverRefs)
+				res.Status = oath.StatusLanded
+				res.ReasonCode = oath.ReasonOK
+				res.Landed = true
+				return res, nil
+			}
+			if isAnc, ancErr := p.git.IsAncestor(ctx, receipt.CandidateCommit, postHead); ancErr == nil && isAnc {
+				_ = p.store.CommitWaiversConsumed(key, receiptDigest, receipt.WaiverRefs)
+				res.Status = oath.StatusLanded
+				res.ReasonCode = oath.ReasonOK
+				res.Landed = true
+				return res, nil
+			}
+			// Proven NOT landed (either still at B or moved to an unrelated commit):
+			// release in-flight reservations cleanly without marking waivers consumed.
+			_ = p.store.ReleaseWaiverReservations(key, receiptDigest, receipt.WaiverRefs)
+			if postHead != receipt.BaseCommit {
+				res.Status = oath.StatusStale
+				res.ReasonCode = oath.ReasonHeadAdvanced
+				res.Retryable = true
+				return res, oath.NewGateError(oath.StatusStale, oath.ReasonHeadAdvanced, "target ref moved during conditional update; run crash reconciliation", true, err)
+			}
 		}
 		res.Status = oath.StatusInconclusive
 		res.ReasonCode = oath.ReasonInfraFault
@@ -398,14 +405,12 @@ func (p *Publisher) PublishTransition(
 		return res, oath.NewGateError(oath.StatusInconclusive, oath.ReasonInfraFault, "conditional ref update failed", true, err)
 	}
 
-	// Durably consume waivers strictly upon successful publication (R47, P0-12).
-	for _, wid := range receipt.WaiverRefs {
-		if err := p.store.MarkWaiverConsumed(wid); err != nil {
-			res.Status = oath.StatusInconclusive
-			res.ReasonCode = oath.ReasonInfraFault
-			res.Retryable = true
-			return res, oath.NewGateError(oath.StatusInconclusive, oath.ReasonInfraFault, "mark waiver consumed after publish", true, err)
-		}
+	// Phase 2a: Durably commit reserved waivers as consumed strictly upon confirmed publication (R47).
+	if err := p.store.CommitWaiversConsumed(key, receiptDigest, receipt.WaiverRefs); err != nil {
+		res.Status = oath.StatusInconclusive
+		res.ReasonCode = oath.ReasonInfraFault
+		res.Retryable = true
+		return res, oath.NewGateError(oath.StatusInconclusive, oath.ReasonInfraFault, "commit waivers consumed after publish", true, err)
 	}
 
 	res.Status = oath.StatusLanded
@@ -480,6 +485,7 @@ func (p *Publisher) ReconcileAfterCrash(
 	}
 
 	if head == key.CandidateCommit {
+		_ = p.store.CommitWaiversConsumed(key, binding.ReceiptDigest, binding.Receipt.WaiverRefs)
 		out.State = ReconcileLanded
 		out.Status = oath.StatusLanded
 		out.ReasonCode = oath.ReasonOK
@@ -494,6 +500,7 @@ func (p *Publisher) ReconcileAfterCrash(
 		return out, err
 	}
 	if isAnc {
+		_ = p.store.CommitWaiversConsumed(key, binding.ReceiptDigest, binding.Receipt.WaiverRefs)
 		out.State = ReconcileLanded
 		out.Status = oath.StatusLanded
 		out.ReasonCode = oath.ReasonOK

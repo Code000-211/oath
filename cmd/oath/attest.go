@@ -4,15 +4,18 @@ import (
 	"context"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"flag"
 	"fmt"
 	"io"
+	"os"
 	"strings"
 	"time"
 
 	"github.com/Code000-211/oath/internal/gitplumb"
 	"github.com/Code000-211/oath/internal/policy"
 	"github.com/Code000-211/oath/internal/receipt"
+	"github.com/Code000-211/oath/internal/runner"
 	"github.com/Code000-211/oath/internal/sandbox"
 	"github.com/Code000-211/oath/pkg/oath"
 )
@@ -57,10 +60,14 @@ func cmdAttest(args []string, stdout, stderr io.Writer) int {
 	verifierID := fs.String("verifier-id", "", "verifier identifier (defaults to policy required verifier or gotest-tier2)")
 	profileFlag := fs.String("profile", "", "verification profile (defaults to policy default_profile or go-core)")
 	purposeFlag := fs.String("purpose", "", "verification purpose (defaults to contract)")
-	inventoryPath := fs.String("inventory", "", "optional accepted inventory JSON path to pre-declare ExpectedScope")
+	inventoryPath := fs.String("inventory", "", "optional accepted inventory JSON path (auto-loads .oath/inventory.json from protected base B when omitted)")
+	claimMapPath := fs.String("claim-map", "", "optional JSON path mapping case IDs to claim IDs (R32; merged with inventory claim_ids)")
+	var expectedPkgFlags stringListFlag
+	fs.Var(&expectedPkgFlags, "expected-package", "pre-declared authorized Go package search scope for dynamic subtest discovery (R33, repeatable)")
 	var expectedScopeFlags stringListFlag
-	fs.Var(&expectedScopeFlags, "expected-scope", "pre-declared expected case or package ID for R33 completeness (repeatable)")
+	fs.Var(&expectedScopeFlags, "expected-scope", "pre-declared inherited required case ID for R33 completeness (repeatable)")
 	outPath := fs.String("out", "", "output path for signed DSSE VerifierOutcome envelope JSON")
+	schedulerStatePath := fs.String("scheduler-state", "", "optional persistent GroupScheduler JSON path to coalesce duplicate runs and track retries (R34/R44)")
 	noCache := fs.Bool("no-cache", false, "disable build/test caches (always enforced in Tier-2 sandbox)")
 
 	if err := fs.Parse(args); err != nil {
@@ -329,12 +336,51 @@ func cmdAttest(args []string, stdout, stderr io.Writer) int {
 		})
 	}
 
+	var expectedPackages []string
+	seenPkg := make(map[string]bool)
+	addExpectedPkg := func(pkg string) {
+		if trimmed := strings.TrimSpace(pkg); trimmed != "" && !seenPkg[trimmed] {
+			seenPkg[trimmed] = true
+			expectedPackages = append(expectedPackages, trimmed)
+		}
+	}
+	for _, p := range expectedPkgFlags {
+		addExpectedPkg(p)
+	}
+
 	var expectedScope []string
-	for _, sc := range expectedScopeFlags {
-		if trimmed := strings.TrimSpace(sc); trimmed != "" {
+	seenCase := make(map[string]bool)
+	addExpectedCase := func(id string) {
+		if trimmed := strings.TrimSpace(id); trimmed != "" && !seenCase[trimmed] {
+			seenCase[trimmed] = true
 			expectedScope = append(expectedScope, trimmed)
 		}
 	}
+	for _, sc := range expectedScopeFlags {
+		addExpectedCase(sc)
+	}
+
+	claimMappings := make(map[string][]string)
+	mergeClaims := func(caseID string, claims []string) {
+		cid := strings.TrimSpace(caseID)
+		if cid == "" {
+			return
+		}
+		existing := make(map[string]bool, len(claimMappings[cid]))
+		for _, c := range claimMappings[cid] {
+			existing[c] = true
+		}
+		for _, rawC := range claims {
+			if c := strings.TrimSpace(rawC); c != "" && !existing[c] {
+				existing[c] = true
+				claimMappings[cid] = append(claimMappings[cid], c)
+			}
+		}
+	}
+
+	// Load accepted inventory from --inventory OR committed .oath/inventory.json on protected base B.
+	var invRawBytes []byte
+	var invSource string
 	if strings.TrimSpace(*inventoryPath) != "" {
 		rawInv, invErr := readFileBounded(*inventoryPath, maxInputFileBytes)
 		if invErr != nil {
@@ -350,10 +396,32 @@ func cmdAttest(args []string, stdout, stderr io.Writer) int {
 				NoCache:    *noCache,
 			})
 		}
+		invRawBytes = rawInv
+		invSource = *inventoryPath
+	} else if baseInvRaw, readErr := gp.ReadBlobAt(ctx, baseOID, ".oath/inventory.json"); readErr == nil && len(baseInvRaw) > 0 {
+		invRawBytes = baseInvRaw
+		invSource = ".oath/inventory.json@" + baseOID
+	} else if readErr != nil && !errors.Is(readErr, os.ErrNotExist) {
+		st, rc, retry := gateErrDetails(readErr, oath.StatusPolicyViolation, oath.ReasonEscapingSymlinkOrCollision)
+		logDiag(stderr, *quiet, "read protected .oath/inventory.json on base %s failed: %v", baseOID, readErr)
+		return emitAttestResult(*jsonOut, *quiet, stdout, stderr, attestSummary{
+			Scope:      "attest",
+			Mode:       oath.ModeEnforced,
+			Status:     st,
+			Reason:     rc,
+			Retryable:  retry,
+			ProjectID:  pol.ProjectID,
+			BaseCommit: baseOID,
+			Candidate:  candOID,
+			NoCache:    *noCache,
+		})
+	}
+
+	if len(invRawBytes) > 0 {
 		var inv oath.Inventory
-		if decErr := receipt.DecodeStrictJSON(rawInv, &inv); decErr != nil {
+		if decErr := receipt.DecodeStrictJSON(invRawBytes, &inv); decErr != nil {
 			st, rc, retry := gateErrDetails(decErr, oath.StatusPolicyViolation, oath.ReasonInvalidSignatureOrSchema)
-			logDiag(stderr, *quiet, "decode --inventory %q: %v", *inventoryPath, decErr)
+			logDiag(stderr, *quiet, "decode inventory %q: %v", invSource, decErr)
 			return emitAttestResult(*jsonOut, *quiet, stdout, stderr, attestSummary{
 				Scope:      "attest",
 				Mode:       oath.ModeEnforced,
@@ -366,13 +434,55 @@ func cmdAttest(args []string, stdout, stderr io.Writer) int {
 				NoCache:    *noCache,
 			})
 		}
-		if len(expectedScope) == 0 {
-			for _, c := range inv.Cases {
-				if trimmed := strings.TrimSpace(c.ID); trimmed != "" {
-					expectedScope = append(expectedScope, trimmed)
-				}
+		for _, c := range inv.Cases {
+			addExpectedCase(c.ID)
+			if suite := strings.TrimSpace(c.Suite); suite != "" && suite != strings.TrimSpace(c.ID) {
+				addExpectedPkg(suite)
+			}
+			if len(c.ClaimIDs) > 0 {
+				mergeClaims(c.ID, c.ClaimIDs)
 			}
 		}
+	}
+
+	// Optional explicit --claim-map JSON (map[caseID][]claimID) for R32.
+	if strings.TrimSpace(*claimMapPath) != "" {
+		rawCM, cmErr := readFileBounded(*claimMapPath, maxInputFileBytes)
+		if cmErr != nil {
+			logDiag(stderr, *quiet, "read --claim-map %q: %v", *claimMapPath, cmErr)
+			return emitAttestResult(*jsonOut, *quiet, stdout, stderr, attestSummary{
+				Scope:      "attest",
+				Mode:       oath.ModeEnforced,
+				Status:     oath.StatusInconclusive,
+				Reason:     oath.ReasonInvalidSignatureOrSchema,
+				ProjectID:  pol.ProjectID,
+				BaseCommit: baseOID,
+				Candidate:  candOID,
+				NoCache:    *noCache,
+			})
+		}
+		var cm map[string][]string
+		if decErr := receipt.DecodeStrictJSON(rawCM, &cm); decErr != nil {
+			st, rc, retry := gateErrDetails(decErr, oath.StatusPolicyViolation, oath.ReasonInvalidSignatureOrSchema)
+			logDiag(stderr, *quiet, "decode --claim-map %q: %v", *claimMapPath, decErr)
+			return emitAttestResult(*jsonOut, *quiet, stdout, stderr, attestSummary{
+				Scope:      "attest",
+				Mode:       oath.ModeEnforced,
+				Status:     st,
+				Reason:     rc,
+				Retryable:  retry,
+				ProjectID:  pol.ProjectID,
+				BaseCommit: baseOID,
+				Candidate:  candOID,
+				NoCache:    *noCache,
+			})
+		}
+		for cid, claims := range cm {
+			mergeClaims(cid, claims)
+		}
+	}
+	if len(claimMappings) == 0 {
+		claimMappings = nil
 	}
 
 	var goTestArgs []string
@@ -390,10 +500,13 @@ func cmdAttest(args []string, stdout, stderr io.Writer) int {
 			Platform:             defaultPlatform(),
 			Profile:              prof,
 			Purpose:              purp,
+			ExpectedPackages:     expectedPackages,
 			ExpectedScope:        expectedScope,
 			PreDeclaredPlatforms: pol.PreDeclaredPlatformMap,
+			ClaimMappings:        claimMappings,
 		},
-		AllowSubmodules:    pol.AllowSubmodules,
+		PrecomputedManifest: candManifest,
+		AllowSubmodules:     pol.AllowSubmodules,
 		AllowLFS:           pol.AllowLFS,
 		PolicyDigest:       pol.Digest,
 		SpecIdentity:       specIdentity,
@@ -405,7 +518,163 @@ func cmdAttest(args []string, stdout, stderr io.Writer) int {
 		SigningKey:         privKey, // NEVER enters sandbox env or mounts
 	}
 
+	// Optional persistent GroupScheduler registration (R34/R44) to enforce persistent
+	// domain failures, coalesce duplicate runs, and bound retries across processes.
+	var sched *runner.GroupScheduler
+	var schedKey runner.GroupKey
+	if strings.TrimSpace(*schedulerStatePath) != "" {
+		maxRetries := int(pol.MaxInfraRetries)
+		if maxRetries <= 0 {
+			maxRetries = 1
+		}
+		budget := int(pol.GlobalWorkerBudget)
+		var sErr error
+		sched, sErr = runner.NewPersistentGroupScheduler(*schedulerStatePath, maxRetries, budget)
+		if sErr != nil {
+			logDiag(stderr, *quiet, "open --scheduler-state %q: %v", *schedulerStatePath, sErr)
+			return emitAttestResult(*jsonOut, *quiet, stdout, stderr, attestSummary{
+				Scope:      "attest",
+				Mode:       oath.ModeEnforced,
+				Status:     oath.StatusInconclusive,
+				Reason:     oath.ReasonInfraFault,
+				Retryable:  true,
+				ProjectID:  pol.ProjectID,
+				BaseCommit: baseOID,
+				Candidate:  candOID,
+				NoCache:    *noCache,
+			})
+		}
+		effDigest, _ := receipt.SHA256Canonical(struct {
+			CommitOID        string   `json:"commit_oid"`
+			PolicyDigest     string   `json:"policy_digest"`
+			SpecIdentity     string   `json:"spec_identity"`
+			ManifestDigest   string   `json:"manifest_digest"`
+			Platform         string   `json:"platform"`
+			Packages         []string `json:"packages,omitempty"`
+			ExpectedPackages []string `json:"expected_packages,omitempty"`
+			ExpectedScope    []string `json:"expected_scope,omitempty"`
+		}{
+			CommitOID:        candOID,
+			PolicyDigest:     pol.Digest,
+			SpecIdentity:     specIdentity,
+			ManifestDigest:   candManifest.Digest,
+			Platform:         defaultPlatform(),
+			Packages:         packages,
+			ExpectedPackages: expectedPackages,
+			ExpectedScope:    expectedScope,
+		})
+		schedKey = runner.GroupKey{
+			ProjectID:            pol.ProjectID,
+			EffectiveInputDigest: effDigest,
+			Profile:              prof,
+			Purpose:              purp,
+			Group:                "grp-main",
+		}
+		// Enforce persistent domain failure across process restarts (R44).
+		if hasFail, failedRun := sched.HasPersistentFailure(pol.ProjectID, effDigest); hasFail {
+			logDiag(stderr, *quiet, "persistent domain failure already recorded for effective inputs (run=%s); refusing automatic retry (R44)", failedRun)
+			return emitAttestResult(*jsonOut, *quiet, stdout, stderr, attestSummary{
+				Scope:          "attest",
+				Mode:           oath.ModeEnforced,
+				Status:         oath.StatusFailed,
+				Reason:         oath.ReasonRequiredCaseFailed,
+				ProjectID:      pol.ProjectID,
+				BaseCommit:     baseOID,
+				Candidate:      candOID,
+				CandidateTree:  candManifest.TreeOID,
+				ManifestDigest: candManifest.Digest,
+				SpecIdentity:   specIdentity,
+				PolicyDigest:   pol.Digest,
+				RunID:          failedRun,
+				VerifierID:     vid,
+				Profile:        prof,
+				Purpose:        purp,
+				DomainVerdict:  oath.VerdictFail,
+				NoCache:        *noCache,
+			})
+		}
+		plannedRunID, dup, pErr := sched.Plan(schedKey, runID, vid)
+		if pErr != nil {
+			st, rc, retry := gateErrDetails(pErr, oath.StatusInconclusive, oath.ReasonAuthoritativeConflict)
+			logDiag(stderr, *quiet, "scheduler plan rejected: %v", pErr)
+			return emitAttestResult(*jsonOut, *quiet, stdout, stderr, attestSummary{
+				Scope:      "attest",
+				Mode:       oath.ModeEnforced,
+				Status:     st,
+				Reason:     rc,
+				Retryable:  retry,
+				ProjectID:  pol.ProjectID,
+				BaseCommit: baseOID,
+				Candidate:  candOID,
+				RunID:      runID,
+				NoCache:    *noCache,
+			})
+		}
+		if dup {
+			if recSnap, ok := sched.Snapshot(schedKey); ok && recSnap.PersistentDomainFail {
+				logDiag(stderr, *quiet, "duplicate request hit persistent domain failure (run=%s); blocking (R44)", plannedRunID)
+				return emitAttestResult(*jsonOut, *quiet, stdout, stderr, attestSummary{
+					Scope:         "attest",
+					Mode:          oath.ModeEnforced,
+					Status:        oath.StatusFailed,
+					Reason:        oath.ReasonRequiredCaseFailed,
+					ProjectID:     pol.ProjectID,
+					BaseCommit:    baseOID,
+					Candidate:     candOID,
+					RunID:         plannedRunID,
+					DomainVerdict: oath.VerdictFail,
+					NoCache:       *noCache,
+				})
+			}
+			// If previous attempt was a proven infra fault and retries remain, register explicit retry attempt.
+			if recSnap, ok := sched.Snapshot(schedKey); ok && len(recSnap.Attempts) > 0 {
+				last := recSnap.Attempts[len(recSnap.Attempts)-1]
+				if last.State == runner.AttemptInfraFailed {
+					if rErr := sched.RetryInfraFault(schedKey, last.RunID, runID, vid); rErr != nil {
+						st, rc, retry := gateErrDetails(rErr, oath.StatusInconclusive, oath.ReasonInfraFault)
+						logDiag(stderr, *quiet, "scheduler infra retry denied: %v", rErr)
+						return emitAttestResult(*jsonOut, *quiet, stdout, stderr, attestSummary{
+							Scope:      "attest",
+							Mode:       oath.ModeEnforced,
+							Status:     st,
+							Reason:     rc,
+							Retryable:  retry,
+							ProjectID:  pol.ProjectID,
+							BaseCommit: baseOID,
+							Candidate:  candOID,
+							RunID:      runID,
+							NoCache:    *noCache,
+						})
+					}
+					attestCfg.Run.RunID = runID
+				} else {
+					runID = plannedRunID
+					attestCfg.Run.RunID = plannedRunID
+				}
+			}
+		}
+	}
+
 	outcome, env, err := launcher.AttestRun(ctx, attestCfg)
+	if sched != nil {
+		schedRes := &oath.RunResult{
+			RunID:          runID,
+			ExecutionError: oath.SomeExecutionError(oath.ReasonInfraFault),
+			DomainVerdict:  oath.VerdictUnknown,
+		}
+		if err != nil {
+			schedRes.InfraFault = true
+			schedRes.InfraFaultReason = err.Error()
+		} else if outcome != nil {
+			schedRes.DomainVerdict = outcome.DomainVerdict
+			schedRes.ExecutionError = outcome.ExecutionError
+			schedRes.StreamClosedCleanly = outcome.Complete
+			if outcome.Implementation != nil {
+				schedRes.ObservedCases = outcome.Implementation.ObservedCases
+			}
+		}
+		_ = sched.CompleteAttempt(schedKey, runID, schedRes)
+	}
 	if err != nil {
 		st, rc, retry := gateErrDetails(err, oath.StatusInconclusive, oath.ReasonInfraFault)
 		logDiag(stderr, *quiet, "sandboxed attest failed: %v", err)

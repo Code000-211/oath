@@ -1,12 +1,12 @@
 name: oath-observe
 
-# Phase 2 B1 Observation Workflow (docs/SPEC.md §2, §3, R52, R62).
+# Phase 1/2 B1 Observation Workflow (docs/SPEC.md §2, §3, R52, R62).
 # Security invariants enforced:
 #   - Every third-party action is pinned by full 40-hex commit SHA.
-#   - bin/oath is ALWAYS built strictly from the protected base commit using a
-#     pinned Go toolchain version (never from untrusted PR candidate code).
+#   - bin/oath is built ONCE strictly from the protected base commit using a
+#     pinned Go toolchain version (avoiding redundant multi-job rebuilds/checkouts).
 #   - Candidate commit objects are fetched without checking them out into the
-#     trusted build tree; any test observation executes strictly inside bwrap Tier-2.
+#     trusted build tree; preflight uses --classify-only (zero candidate code execution).
 #   - Zero write permissions, zero signing keys, zero publish authority.
 
 on:
@@ -19,68 +19,14 @@ permissions:
   contents: read
 
 jobs:
-  # Non-cancellable fast pre-flight classification (docs/SPEC.md §3, R52).
-  preflight:
-    name: oath-preflight (non-cancellable)
-    runs-on: ubuntu-latest
-    concurrency:
-      group: oath-observe-preflight-${{ github.ref }}-${{ github.sha }}
-      cancel-in-progress: false
-    permissions:
-      contents: read
-    steps:
-      - name: Checkout protected base
-        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
-        with:
-          ref: ${{ (github.event_name == 'pull_request' && github.event.pull_request.base.sha) || (github.event.before != '0000000000000000000000000000000000000000' && github.event.before) || github.sha }}
-          fetch-depth: 0
-          persist-credentials: false
-
-      - name: Fetch candidate commit object (full history for ancestry, never checked out)
-        env:
-          EVENT_NAME: ${{ github.event_name }}
-          PR_NUM: ${{ github.event.pull_request.number }}
-          CAND_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
-        run: |
-          set -euo pipefail
-          if [ "$EVENT_NAME" = "pull_request" ]; then
-            git fetch --no-tags origin "refs/pull/${PR_NUM}/head"
-            test "$(git rev-parse FETCH_HEAD)" = "$CAND_SHA"
-          else
-            git fetch --no-tags origin "$CAND_SHA"
-          fi
-
-      - name: Setup pinned Go toolchain (no default cache)
-        uses: actions/setup-go@f111f3307d8850f501ac008e886eec1fd1932a34 # v5.3.0
-        with:
-          go-version: "1.27.5"
-          cache: false
-
-      - name: Build static oath binary from protected base
-        run: CGO_ENABLED=0 GOTOOLCHAIN=local go build -trimpath -o bin/oath ./cmd/oath
-
-      - name: Classify transition (B1 observation, non-cancellable per R52)
-        env:
-          BASE_SHA: ${{ github.event.pull_request.base.sha || github.event.before }}
-          CAND_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
-          BASE_REF: ${{ github.event.pull_request.base.ref || github.ref_name }}
-        run: |
-          set -euo pipefail
-          if [ -z "$BASE_SHA" ] || [ "$BASE_SHA" = "0000000000000000000000000000000000000000" ]; then
-            echo "Initial push; skipping diff classification"
-            exit 0
-          fi
-          ./bin/oath probe --repo . --ref "refs/heads/${BASE_REF}" --json
-          ./bin/oath check --classify-only --repo . --base "$BASE_SHA" --candidate "$CAND_SHA" --no-cache --json
-
-  # Isolated B1 observation run (ZERO id-token: write, ZERO signing/publish creds).
+  # Single non-cancellable B1 preflight + observation job (R52):
+  # eliminates duplicate checkout and Go build across separate B1 jobs.
   observe:
-    name: oath-observe (B1, no publish authority)
-    needs: [preflight]
+    name: oath-observe (B1 non-cancellable, no publish authority)
     runs-on: ubuntu-latest
     concurrency:
-      group: oath-observe-${{ github.ref }}
-      cancel-in-progress: true
+      group: oath-observe-${{ github.ref }}-${{ github.event.pull_request.head.sha || github.sha }}
+      cancel-in-progress: false
     permissions:
       contents: read
     steps:
@@ -111,10 +57,10 @@ jobs:
           go-version: "1.27.5"
           cache: false
 
-      - name: Build static oath binary from protected base
+      - name: Build static oath binary once from protected base
         run: CGO_ENABLED=0 GOTOOLCHAIN=local go build -trimpath -o bin/oath ./cmd/oath
 
-      - name: Run B1 policy/diff observation gate (no candidate code execution, no signing/write creds)
+      - name: Classify transition and run B1 observation gate (zero candidate execution)
         env:
           BASE_SHA: ${{ github.event.pull_request.base.sha || github.event.before }}
           CAND_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
@@ -122,10 +68,23 @@ jobs:
         run: |
           set -euo pipefail
           if [ -z "$BASE_SHA" ] || [ "$BASE_SHA" = "0000000000000000000000000000000000000000" ]; then
-            echo "Initial push; skipping B1 observation gate"
+            echo "Initial push; skipping B1 diff classification and observation gate"
             exit 0
           fi
           mkdir -p .oath-run
+          ./bin/oath probe --repo . --ref "refs/heads/${BASE_REF}" --json > .oath-run/probe.json
+          cat .oath-run/probe.json
+
+          set +e
+          ./bin/oath check --classify-only --repo . --base "$BASE_SHA" --candidate "$CAND_SHA" --no-cache --json > .oath-run/classify.json
+          classify_rc=$?
+          set -e
+          cat .oath-run/classify.json
+          if [ "$classify_rc" -gt 5 ]; then
+            echo "error: unexpected oath check crash exit code $classify_rc" >&2
+            exit "$classify_rc"
+          fi
+
           set +e
           ./bin/oath gate \
             --mode B1 \
@@ -136,12 +95,12 @@ jobs:
             --no-cache \
             --out-eval .oath-run/observe-eval.json \
             --json
-          rc=$?
+          gate_rc=$?
           set -e
           # Exit codes 0..5 are normative oath B1 observation outcomes; fail on unexpected crashes.
-          if [ "$rc" -gt 5 ]; then
-            echo "error: unexpected oath gate crash exit code $rc" >&2
-            exit "$rc"
+          if [ "$gate_rc" -gt 5 ]; then
+            echo "error: unexpected oath gate crash exit code $gate_rc" >&2
+            exit "$gate_rc"
           fi
 
       - name: Upload B1 observation report
@@ -149,6 +108,9 @@ jobs:
         uses: actions/upload-artifact@65c4c4a1ddee5b72f698fdd19549f0f0fb45cf08 # v4.6.0
         with:
           name: oath-observe-report-${{ github.event.pull_request.head.sha || github.sha }}
-          path: .oath-run/observe-eval.json
+          path: |
+            .oath-run/probe.json
+            .oath-run/classify.json
+            .oath-run/observe-eval.json
           if-no-files-found: warn
           retention-days: 7
