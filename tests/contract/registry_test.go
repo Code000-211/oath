@@ -162,17 +162,18 @@ func TestMain(m *testing.M) {
 	}
 	forceFull := os.Getenv("OATH_CHECK_FULL_CONTRACT") == "1"
 
-	// Enforce 38/38 Core runtime execution when running full suite or explicitly requested.
+	// Enforce ALL 64/64 scenarios (38 Core + 26 Phase 3/4) runtime execution when running full suite or explicitly requested.
 	if exitCode == 0 && (runFilter == "" || forceFull) {
 		tr.mu.Lock()
 		var missing, failed []string
+		executed := 0
 		coreExecuted := 0
 		coreTotal := 0
+		total := len(tr.catalog.Scenarios)
 		for _, s := range tr.catalog.Scenarios {
-			if !s.CoreRequired {
-				continue
+			if s.CoreRequired {
+				coreTotal++
 			}
-			coreTotal++
 			if tr.failed[s.ID] {
 				failed = append(failed, s.ID)
 				continue
@@ -181,19 +182,23 @@ func TestMain(m *testing.M) {
 				missing = append(missing, s.ID)
 				continue
 			}
-			coreExecuted++
+			executed++
+			if s.CoreRequired {
+				coreExecuted++
+			}
 		}
 		tr.mu.Unlock()
 
 		sort.Strings(missing)
 		sort.Strings(failed)
-		if len(missing) > 0 || len(failed) > 0 || coreExecuted != coreTotal {
+		if len(missing) > 0 || len(failed) > 0 || executed != total {
 			fmt.Fprintf(os.Stderr,
-				"R19 CONTRACT COMPLETENESS FAILED: executed=%d/%d Core scenarios\n  missing: %v\n  failed:  %v\n",
-				coreExecuted, coreTotal, missing, failed)
+				"R19 FULL CONTRACT COMPLETENESS FAILED: executed=%d/%d scenarios (%d/%d Core)\n  missing: %v\n  failed:  %v\n",
+				executed, total, coreExecuted, coreTotal, missing, failed)
 			os.Exit(1)
 		}
-		fmt.Fprintf(os.Stdout, "R19 CONTRACT COMPLETENESS PASSED: %d/%d Core scenarios executed with passing observations\n", coreExecuted, coreTotal)
+		phase34Executed := executed - coreExecuted
+		fmt.Fprintf(os.Stdout, "R19 FULL CONTRACT COMPLETENESS PASSED: %d/%d scenarios (%d Core + %d Phase 3/4) executed with passing observations\n", executed, total, coreExecuted, phase34Executed)
 	}
 
 	os.Exit(exitCode)

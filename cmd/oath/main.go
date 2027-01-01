@@ -27,6 +27,14 @@ func run(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 		return cmdCheck(args[1:], stdin, stdout, stderr)
 	case "gate":
 		return cmdGate(args[1:], stdout, stderr)
+	case "attest":
+		return cmdAttest(args[1:], stdout, stderr)
+	case "publish":
+		return cmdPublish(args[1:], stdout, stderr)
+	case "attempt":
+		return cmdAttempt(args[1:], stdout, stderr)
+	case "formal":
+		return cmdFormal(args[1:], stdout, stderr)
 	case "probe":
 		return cmdProbe(args[1:], stdout, stderr)
 	case "init":
@@ -56,6 +64,10 @@ Usage:
 Commands:
   check    Voluntary local advisory Fast Loop (Mode A)
   gate     Promotion Gate (default Mode B1 observation; B2 enforced)
+  attest   Execute tests in Tier-2 bwrap sandbox & emit signed DSSE outcome
+  publish  Publish a verified AdmissionReceipt (local CAS or atomic push)
+  attempt  Capture, list, or rebuild local Git attempt checkpoints
+  formal   Verify Lean 4.37+ audits, SMT proofs/models, and roundtrip queries
   probe    Phase 0 target capability characterization
   init     Propose a starter .oath/policy.json (grants zero trust)
   waive    Verify or sign a detached scoped Waiver DSSE envelope
