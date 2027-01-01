@@ -1,0 +1,700 @@
+package main
+
+import (
+	"context"
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
+	"flag"
+	"fmt"
+	"io"
+	"os"
+	"time"
+
+	"github.com/Code000-211/oath/internal/adapter/gotest"
+	"github.com/Code000-211/oath/internal/gate"
+	"github.com/Code000-211/oath/internal/gitplumb"
+	"github.com/Code000-211/oath/internal/policy"
+	"github.com/Code000-211/oath/internal/receipt"
+	"github.com/Code000-211/oath/internal/review"
+	"github.com/Code000-211/oath/internal/runner"
+	"github.com/Code000-211/oath/pkg/oath"
+)
+
+func cmdGate(args []string, stdout, stderr io.Writer) int {
+	fs := flag.NewFlagSet("gate", flag.ContinueOnError)
+	fs.SetOutput(stderr)
+
+	jsonOut := fs.Bool("json", false, "emit single bounded JSON object on stdout")
+	quiet := fs.Bool("quiet", false, "suppress non-essential diagnostic logs")
+	modeFlag := fs.String("mode", string(oath.ModeObserve), "deployment mode: B1 (observation) or B2 (enforced)")
+	repoDir := fs.String("repo", ".", "path to Git repository")
+	refFlag := fs.String("ref", "", "target protected ref (defaults to policy target_ref or refs/heads/main)")
+	baseRev := fs.String("base", "", "base commit/rev B")
+	candRev := fs.String("candidate", "", "candidate commit/rev C (defaults to HEAD)")
+	policyPath := fs.String("policy", "", "bootstrap/observation policy path (cannot weaken or override B in B2)")
+	inventoryPath := fs.String("inventory", "", "accepted inventory JSON path")
+	assignmentsPath := fs.String("assignments", "", "review store or AssignmentSnapshot JSON path")
+	outcomesDir := fs.String("outcomes-dir", "", "directory of DSSE-signed VerifierOutcome JSON envelopes")
+	signersPath := fs.String("allowed-signers", "", "OpenSSH allowed_signers path (defaults to .oath/allowed_signers on B)")
+	waiversDir := fs.String("waivers-dir", "", "directory of detached DSSE-signed Waiver JSON envelopes")
+	gotestJSONPath := fs.String("gotest-json", "", "raw go test -json stream path (B1 observation advisory only)")
+	runTests := fs.Bool("run-tests", false, "run go test -json -count=1 locally (B1 observation advisory only)")
+	noCache := fs.Bool("no-cache", false, "bypass result caches and force -count=1")
+	outReceipt := fs.String("out-receipt", "", "write AdmissionReceipt JSON here (only when eligible)")
+	outEval := fs.String("out-eval", "", "write GateEvaluation JSON here (when not eligible)")
+	platformFlag := fs.String("platform", defaultPlatform(), "target platform (os/arch)")
+	liveHeadFlag := fs.String("live-head", "", "optional explicit live head OID for staleness check")
+
+	if err := fs.Parse(args); err != nil {
+		return int(oath.ExitIncomplete)
+	}
+
+	var mode oath.DeploymentMode
+	switch oath.DeploymentMode(*modeFlag) {
+	case oath.ModeObserve:
+		mode = oath.ModeObserve
+	case oath.ModeEnforced:
+		mode = oath.ModeEnforced
+	default:
+		return emitGateEarly(
+			*jsonOut, *quiet, stdout, stderr,
+			oath.ModeObserve, oath.StatusInconclusive, oath.ReasonInvalidSignatureOrSchema, false,
+			"", "", "", "", "", "",
+			*outEval, nil,
+			fmt.Sprintf("invalid --mode %q (must be B1 or B2)", *modeFlag),
+		)
+	}
+
+	ctx := context.Background()
+	now := time.Now().UTC()
+	receiptSvc := receipt.NewService()
+	polEngine := policy.NewEngine()
+
+	gp, err := gitplumb.New(*repoDir)
+	if err != nil {
+		return emitGateEarly(
+			*jsonOut, *quiet, stdout, stderr,
+			mode, oath.StatusInconclusive, oath.ReasonInfraFault, true,
+			"", *refFlag, *baseRev, *candRev, "", "",
+			*outEval, nil,
+			fmt.Sprintf("open repo: %v", err),
+		)
+	}
+
+	candRef := *candRev
+	if candRef == "" {
+		candRef = "HEAD"
+	}
+	candOID, err := gp.RevParse(ctx, candRef)
+	if err != nil {
+		return emitGateEarly(
+			*jsonOut, *quiet, stdout, stderr,
+			mode, oath.StatusInconclusive, oath.ReasonBaselineUnavailable, false,
+			"", *refFlag, *baseRev, "", "", "",
+			*outEval, nil,
+			fmt.Sprintf("resolve candidate %q: %v", candRef, err),
+		)
+	}
+
+	targetRef := *refFlag
+	if targetRef == "" {
+		targetRef = defaultTargetRef
+	}
+
+	baseOID := ""
+	if *baseRev != "" {
+		baseOID, err = gp.RevParse(ctx, *baseRev)
+		if err != nil {
+			return emitGateEarly(
+				*jsonOut, *quiet, stdout, stderr,
+				mode, oath.StatusInconclusive, oath.ReasonBaselineUnavailable, false,
+				"", targetRef, "", candOID, "", "",
+				*outEval, nil,
+				fmt.Sprintf("resolve base %q: %v", *baseRev, err),
+			)
+		}
+	} else {
+		baseOID, err = gp.RevParse(ctx, targetRef)
+		if err != nil {
+			return emitGateEarly(
+				*jsonOut, *quiet, stdout, stderr,
+				mode, oath.StatusInconclusive, oath.ReasonBaselineUnavailable, false,
+				"", targetRef, "", candOID, "", "",
+				*outEval, nil,
+				fmt.Sprintf("resolve base from target ref %q: %v", targetRef, err),
+			)
+		}
+	}
+
+	// Strictly load policy from protected base B (never allowing candidate policy to authorize itself — R01).
+	pol, polSource, err := loadProtectedPolicy(ctx, gp, polEngine, baseOID, *policyPath, mode)
+	if err != nil {
+		st, rc, retry := gateErrDetails(err, oath.StatusInconclusive, oath.ReasonBaselineUnavailable)
+		return emitGateEarly(
+			*jsonOut, *quiet, stdout, stderr,
+			mode, st, rc, retry,
+			"", targetRef, baseOID, candOID, "", "",
+			*outEval, nil,
+			fmt.Sprintf("load policy: %v", err),
+		)
+	}
+	if polSource == "bootstrap" {
+		logDiag(stderr, *quiet, "using explicit bootstrap --policy in mode B1 (no .oath/policy.json on B)")
+	}
+	if *refFlag == "" && pol.TargetRef != "" {
+		targetRef = pol.TargetRef
+	}
+
+	// Build canonical source manifest for C and diff B -> C.
+	candManifest, err := gp.BuildSourceManifest(ctx, candOID, pol.AllowSubmodules, pol.AllowLFS)
+	if err != nil {
+		return emitGateEarly(
+			*jsonOut, *quiet, stdout, stderr,
+			mode, oath.StatusInconclusive, oath.ReasonInfraFault, true,
+			pol.ProjectID, targetRef, baseOID, candOID, "", pol.Digest,
+			*outEval, nil,
+			fmt.Sprintf("build candidate source manifest: %v", err),
+		)
+	}
+	baseManifest, err := gp.BuildSourceManifest(ctx, baseOID, pol.AllowSubmodules, pol.AllowLFS)
+	if err != nil {
+		return emitGateEarly(
+			*jsonOut, *quiet, stdout, stderr,
+			mode, oath.StatusInconclusive, oath.ReasonInfraFault, true,
+			pol.ProjectID, targetRef, baseOID, candOID, candManifest.TreeOID, pol.Digest,
+			*outEval, nil,
+			fmt.Sprintf("build base source manifest: %v", err),
+		)
+	}
+	diffEntries, err := gp.DiffTree(ctx, baseOID, candOID)
+	if err != nil {
+		return emitGateEarly(
+			*jsonOut, *quiet, stdout, stderr,
+			mode, oath.StatusInconclusive, oath.ReasonInfraFault, true,
+			pol.ProjectID, targetRef, baseOID, candOID, candManifest.TreeOID, pol.Digest,
+			*outEval, nil,
+			fmt.Sprintf("diff tree B -> C: %v", err),
+		)
+	}
+
+	// Compute proposed policy digest from C if present, otherwise active policy digest.
+	proposedPolicyDigest := pol.Digest
+	if candPolRaw, candPolErr := gp.ReadBlobAt(ctx, candOID, policyRelPath); candPolErr == nil {
+		if candPol, parseErr := polEngine.ParsePolicy(candPolRaw); parseErr == nil && candPol.Digest != "" {
+			proposedPolicyDigest = candPol.Digest
+		}
+	}
+
+	parentSpecDigest := computeSpecDigest(polEngine, pol, baseManifest)
+	candSpecDigest := computeSpecDigest(polEngine, pol, candManifest)
+
+	view := oath.AuthoritativeView{
+		Mode:       "git_only",
+		BaseCommit: baseOID,
+	}
+	view.ViewDigest = computeViewDigest(view)
+
+	// Load allowed_signers strictly from protected B or explicit --allowed-signers.
+	allowedSigners, err := loadAllowedSigners(ctx, gp, baseOID, *signersPath)
+	if err != nil {
+		st, rc, retry := gateErrDetails(err, oath.StatusPolicyViolation, oath.ReasonInvalidSignatureOrSchema)
+		return emitGateEarly(
+			*jsonOut, *quiet, stdout, stderr,
+			mode, st, rc, retry,
+			pol.ProjectID, targetRef, baseOID, candOID, candManifest.TreeOID, pol.Digest,
+			*outEval, nil,
+			fmt.Sprintf("load allowed_signers: %v", err),
+		)
+	}
+
+	// Load accepted inventory strictly via duplicate-key-rejecting decoder.
+	acceptedInv := oath.Inventory{
+		SchemaVersion: "oath.inventory/v1",
+		Profile:       pol.DefaultProfile,
+		Platform:      *platformFlag,
+	}
+	if *inventoryPath != "" {
+		rawInv, err := readFileBounded(*inventoryPath, maxInputFileBytes)
+		if err != nil {
+			return emitGateEarly(
+				*jsonOut, *quiet, stdout, stderr,
+				mode, oath.StatusInconclusive, oath.ReasonInvalidSignatureOrSchema, false,
+				pol.ProjectID, targetRef, baseOID, candOID, candManifest.TreeOID, pol.Digest,
+				*outEval, nil,
+				fmt.Sprintf("read --inventory %q: %v", *inventoryPath, err),
+			)
+		}
+		if err := receiptSvc.DecodeStrictJSON(rawInv, &acceptedInv); err != nil {
+			st, rc, retry := gateErrDetails(err, oath.StatusPolicyViolation, oath.ReasonInvalidSignatureOrSchema)
+			return emitGateEarly(
+				*jsonOut, *quiet, stdout, stderr,
+				mode, st, rc, retry,
+				pol.ProjectID, targetRef, baseOID, candOID, candManifest.TreeOID, pol.Digest,
+				*outEval, nil,
+				fmt.Sprintf("decode --inventory %q: %v", *inventoryPath, err),
+			)
+		}
+	}
+
+	// Load assignment snapshot (supports review.Store JSON or direct oath.AssignmentSnapshot JSON).
+	var resolver *review.Resolver
+	snap := oath.AssignmentSnapshot{AuthoritativeLookup: false}
+	if *assignmentsPath != "" {
+		loadedSnap, loadedResolver, err := loadAssignments(*assignmentsPath, receiptSvc)
+		if err != nil {
+			st, rc, retry := gateErrDetails(err, oath.StatusInconclusive, oath.ReasonAssignmentInvalid)
+			return emitGateEarly(
+				*jsonOut, *quiet, stdout, stderr,
+				mode, st, rc, retry,
+				pol.ProjectID, targetRef, baseOID, candOID, candManifest.TreeOID, pol.Digest,
+				*outEval, nil,
+				fmt.Sprintf("load --assignments %q: %v", *assignmentsPath, err),
+			)
+		}
+		snap = loadedSnap
+		resolver = loadedResolver
+	} else {
+		resolver = review.NewResolver(nil)
+	}
+
+	// Load and cryptographically verify DSSE VerifierOutcome envelopes from --outcomes-dir.
+	var outcomes []*oath.VerifierOutcome
+	verifiedSigners := make(map[string]oath.SignerIdentity)
+	if *outcomesDir != "" {
+		files, err := listJSONFilesSorted(*outcomesDir)
+		if err != nil {
+			return emitGateEarly(
+				*jsonOut, *quiet, stdout, stderr,
+				mode, oath.StatusInconclusive, oath.ReasonInfraFault, false,
+				pol.ProjectID, targetRef, baseOID, candOID, candManifest.TreeOID, pol.Digest,
+				*outEval, nil,
+				fmt.Sprintf("list --outcomes-dir %q: %v", *outcomesDir, err),
+			)
+		}
+		for _, fp := range files {
+			env, err := loadDSSEEnvelopeFile(fp)
+			if err != nil {
+				st, rc, retry := gateErrDetails(err, oath.StatusPolicyViolation, oath.ReasonInvalidSignatureOrSchema)
+				return emitGateEarly(
+					*jsonOut, *quiet, stdout, stderr,
+					mode, st, rc, retry,
+					pol.ProjectID, targetRef, baseOID, candOID, candManifest.TreeOID, pol.Digest,
+					*outEval, nil,
+					fmt.Sprintf("invalid outcome envelope %q: %v", fp, err),
+				)
+			}
+			stmt, signer, err := receiptSvc.VerifyEnvelope(env, oath.SSHSIGNamespaceVerifier, allowedSigners, []string{"verifier", "publisher"})
+			if err != nil {
+				st, rc, retry := gateErrDetails(err, oath.StatusPolicyViolation, oath.ReasonInvalidSignatureOrSchema)
+				return emitGateEarly(
+					*jsonOut, *quiet, stdout, stderr,
+					mode, st, rc, retry,
+					pol.ProjectID, targetRef, baseOID, candOID, candManifest.TreeOID, pol.Digest,
+					*outEval, nil,
+					fmt.Sprintf("verify outcome envelope %q: %v", fp, err),
+				)
+			}
+			if stmt.PredicateType != oath.PredicateTypeVerifierOutcome {
+				return emitGateEarly(
+					*jsonOut, *quiet, stdout, stderr,
+					mode, oath.StatusPolicyViolation, oath.ReasonInvalidSignatureOrSchema, false,
+					pol.ProjectID, targetRef, baseOID, candOID, candManifest.TreeOID, pol.Digest,
+					*outEval, nil,
+					fmt.Sprintf("outcome envelope %q has unexpected predicateType %q", fp, stmt.PredicateType),
+				)
+			}
+			vo, err := receiptSvc.ValidateVerifierOutcome(stmt.Predicate, pol.Salt, "")
+			if err != nil {
+				st, rc, retry := gateErrDetails(err, oath.StatusPolicyViolation, oath.ReasonInvalidSignatureOrSchema)
+				return emitGateEarly(
+					*jsonOut, *quiet, stdout, stderr,
+					mode, st, rc, retry,
+					pol.ProjectID, targetRef, baseOID, candOID, candManifest.TreeOID, pol.Digest,
+					*outEval, nil,
+					fmt.Sprintf("validate verifier outcome %q: %v", fp, err),
+				)
+			}
+			outcomes = append(outcomes, vo)
+			if signer != nil {
+				verifiedSigners[vo.RunID] = *signer
+			}
+		}
+	}
+
+	// Optional raw --gotest-json or --run-tests (strictly advisory/unverified Tier 1 observation).
+	if *gotestJSONPath != "" || *runTests {
+		if mode == oath.ModeEnforced {
+			return emitGateEarly(
+				*jsonOut, *quiet, stdout, stderr,
+				mode, oath.StatusPolicyViolation, oath.ReasonUnverifiedIsolation, false,
+				pol.ProjectID, targetRef, baseOID, candOID, candManifest.TreeOID, pol.Digest,
+				*outEval, nil,
+				"--gotest-json and --run-tests are not permitted as enforced B2 evidence; provide signed Tier 2+ DSSE envelopes via --outcomes-dir",
+			)
+		}
+		sup := runner.NewSupervisor(gotest.NewAdapter())
+		spec := oath.RunSpec{
+			ProjectID:      pol.ProjectID,
+			RunID:          fmt.Sprintf("b1-obs-%d", now.UnixNano()),
+			ShardID:        "obs-0",
+			WorkDir:        gp.RepoRoot(),
+			Platform:       *platformFlag,
+			Profile:        pol.DefaultProfile,
+			Purpose:        "b1_observation",
+			Group:          "observation",
+			TrustDomain:    "local-observation",
+			IsolationTier:  oath.Tier1,
+			IsolationProps: oath.IsolationProperties{},
+			NoCache:        *noCache,
+			Timeout:        5 * time.Minute,
+		}
+		var runRes *oath.RunResult
+		var runErr error
+		if *gotestJSONPath != "" {
+			f, openErr := os.Open(*gotestJSONPath)
+			if openErr != nil {
+				return emitGateEarly(
+					*jsonOut, *quiet, stdout, stderr,
+					mode, oath.StatusInconclusive, oath.ReasonIncompleteExecution, false,
+					pol.ProjectID, targetRef, baseOID, candOID, candManifest.TreeOID, pol.Digest,
+					*outEval, nil,
+					fmt.Sprintf("open --gotest-json %q: %v", *gotestJSONPath, openErr),
+				)
+			}
+			// Honest advisory parse: ExternalSupervisor is false so raw stream cannot masquerade as independent observation.
+			adp := gotest.NewAdapter()
+			parseRes, parseErr := adp.ParseStream(f, oath.GoTestParseOptions{
+				Platform:             *platformFlag,
+				Purpose:              "b1_observation",
+				IndependentObserver:  false,
+				PreDeclaredPlatforms: pol.PreDeclaredPlatformMap,
+			})
+			_ = f.Close()
+			if parseErr != nil || parseRes == nil || !parseRes.StreamValid {
+				return emitGateEarly(
+					*jsonOut, *quiet, stdout, stderr,
+					mode, oath.StatusInconclusive, oath.ReasonIncompleteExecution, false,
+					pol.ProjectID, targetRef, baseOID, candOID, candManifest.TreeOID, pol.Digest,
+					*outEval, nil,
+					fmt.Sprintf("parse --gotest-json %q failed", *gotestJSONPath),
+				)
+			}
+			verdict := oath.VerdictPass
+			if len(parseRes.BuildFailedPkgs) > 0 || len(parseRes.EarlyExitPkgs) > 0 || parseRes.ZeroCaseSuite || len(parseRes.DuplicateCases) > 0 {
+				verdict = oath.VerdictFail
+			}
+			for _, oc := range parseRes.ObservedCases {
+				if oc.Status != oath.CasePass {
+					verdict = oath.VerdictFail
+					break
+				}
+			}
+			runRes = &oath.RunResult{
+				RunID:          spec.RunID,
+				ObservedCases:  parseRes.ObservedCases,
+				ExecutionError: oath.NullExecutionError(),
+				DomainVerdict:  verdict,
+			}
+		} else {
+			runRes, runErr = sup.RunGoTest(ctx, spec, []string{"./..."})
+			if runErr != nil && runRes == nil {
+				return emitGateEarly(
+					*jsonOut, *quiet, stdout, stderr,
+					mode, oath.StatusInconclusive, oath.ReasonInfraFault, true,
+					pol.ProjectID, targetRef, baseOID, candOID, candManifest.TreeOID, pol.Digest,
+					*outEval, nil,
+					fmt.Sprintf("run tests: %v", runErr),
+				)
+			}
+		}
+		if runRes != nil {
+			outcomes = append(outcomes, &oath.VerifierOutcome{
+				SchemaVersion:            oath.SchemaVersionVerifierOutcome,
+				ProjectID:                pol.ProjectID,
+				SubjectKind:              oath.SubjectKindImplementation,
+				ManifestDigest:           candManifest.Digest,
+				Purpose:                  spec.Purpose,
+				Group:                    spec.Group,
+				ObligationRevision:       "observation",
+				DependencyManifestDigest: candManifest.Digest,
+				PolicyDigest:             pol.Digest,
+				SpecIdentity:             candSpecDigest,
+				TrustEpoch:               pol.TrustEpoch,
+				Salt:                     pol.Salt,
+				ObservableInputsDigest:   candManifest.Digest,
+				RunID:                    runRes.RunID,
+				ShardID:                  spec.ShardID,
+				VerifierID:               "local-gotest-advisory",
+				VerifierBinaryDigest:     runRes.CommandDigest,
+				CheckerID:                "gotest",
+				CheckerDigest:            runRes.CommandDigest,
+				InvocationDigest:         runRes.InvocationDigest,
+				EnvironmentDigest:        runRes.EnvironmentDigest,
+				Platform:                 *platformFlag,
+				Profile:                  pol.DefaultProfile,
+				ActualIsolationTier:      oath.Tier1,
+				ActualIsolationProps:     oath.IsolationProperties{},
+				TrustDomain:              spec.TrustDomain,
+				EvidenceKind:             "go_test_json",
+				OracleIndependence:       "candidate_self",
+				IndependentObserver:      false,
+				Complete:                 true,
+				ReplayStatus:             "not_applicable",
+				DomainVerdict:            runRes.DomainVerdict,
+				ExecutionError:           runRes.ExecutionError,
+				Implementation: &oath.ImplOutcomePayload{
+					ProducingCommit:       candOID,
+					CandidateTree:         candManifest.TreeOID,
+					SourceManifest:        *candManifest,
+					TestedObjectDigest:    candManifest.Digest,
+					EffectiveConfigDigest: pol.Digest,
+					ObservedCases:         runRes.ObservedCases,
+				},
+			})
+		}
+	}
+
+	// Load and cryptographically verify detached DSSE Waiver envelopes from --waivers-dir.
+	var waivers []*oath.Waiver
+	if *waiversDir != "" {
+		files, err := listJSONFilesSorted(*waiversDir)
+		if err != nil {
+			return emitGateEarly(
+				*jsonOut, *quiet, stdout, stderr,
+				mode, oath.StatusInconclusive, oath.ReasonInfraFault, false,
+				pol.ProjectID, targetRef, baseOID, candOID, candManifest.TreeOID, pol.Digest,
+				*outEval, nil,
+				fmt.Sprintf("list --waivers-dir %q: %v", *waiversDir, err),
+			)
+		}
+		for _, fp := range files {
+			env, err := loadDSSEEnvelopeFile(fp)
+			if err != nil {
+				st, rc, retry := gateErrDetails(err, oath.StatusPolicyViolation, oath.ReasonWaiverInvalid)
+				return emitGateEarly(
+					*jsonOut, *quiet, stdout, stderr,
+					mode, st, rc, retry,
+					pol.ProjectID, targetRef, baseOID, candOID, candManifest.TreeOID, pol.Digest,
+					*outEval, nil,
+					fmt.Sprintf("invalid waiver envelope %q: %v", fp, err),
+				)
+			}
+			stmt, _, err := receiptSvc.VerifyEnvelope(env, oath.SSHSIGNamespaceWaiver, allowedSigners, []string{"maintainer", "publisher"})
+			if err != nil {
+				st, rc, retry := gateErrDetails(err, oath.StatusPolicyViolation, oath.ReasonWaiverInvalid)
+				return emitGateEarly(
+					*jsonOut, *quiet, stdout, stderr,
+					mode, st, rc, retry,
+					pol.ProjectID, targetRef, baseOID, candOID, candManifest.TreeOID, pol.Digest,
+					*outEval, nil,
+					fmt.Sprintf("verify waiver envelope %q: %v", fp, err),
+				)
+			}
+			if stmt.PredicateType != oath.PredicateTypeWaiver {
+				return emitGateEarly(
+					*jsonOut, *quiet, stdout, stderr,
+					mode, oath.StatusPolicyViolation, oath.ReasonWaiverInvalid, false,
+					pol.ProjectID, targetRef, baseOID, candOID, candManifest.TreeOID, pol.Digest,
+					*outEval, nil,
+					fmt.Sprintf("waiver envelope %q has unexpected predicateType %q", fp, stmt.PredicateType),
+				)
+			}
+			var w oath.Waiver
+			if err := receiptSvc.DecodeStrictJSON(stmt.Predicate, &w); err != nil {
+				st, rc, retry := gateErrDetails(err, oath.StatusPolicyViolation, oath.ReasonWaiverInvalid)
+				return emitGateEarly(
+					*jsonOut, *quiet, stdout, stderr,
+					mode, st, rc, retry,
+					pol.ProjectID, targetRef, baseOID, candOID, candManifest.TreeOID, pol.Digest,
+					*outEval, nil,
+					fmt.Sprintf("decode waiver payload %q: %v", fp, err),
+				)
+			}
+			waivers = append(waivers, &w)
+		}
+	}
+
+	// Determine live head for staleness check.
+	liveHead := *liveHeadFlag
+	if liveHead == "" {
+		if refOID, refErr := gp.RevParse(ctx, targetRef); refErr == nil {
+			// If --ref was explicitly passed, report it unless it already points at candOID
+			// without an explicit --live-head override (so linear commits on main in local
+			// tests don't trigger false staleness, while advancing main to B2 triggers stale).
+			if refOID != candOID {
+				liveHead = refOID
+			}
+		}
+	}
+
+	ev := gate.NewEvaluator(polEngine, receiptSvc, resolver)
+	out := ev.Evaluate(oath.GateInput{
+		Mode:                mode,
+		Scope:               "gate",
+		ProjectID:           pol.ProjectID,
+		TargetRef:           targetRef,
+		BaseCommit:          baseOID,
+		CandidateCommit:     candOID,
+		View:                view,
+		Policy:              pol,
+		ParentSpecDigest:    parentSpecDigest,
+		CandidateSpecDigest: candSpecDigest,
+		Diff:                diffEntries,
+		SourceManifest:      candManifest,
+		AcceptedInventory:   acceptedInv,
+		AssignmentSnapshot:  snap,
+		VerifierOutcomes:    outcomes,
+		VerifiedSigners:     verifiedSigners,
+		Waivers:             waivers,
+		Platform:            *platformFlag,
+		Now:                 now,
+		LiveHeadCommit:      liveHead,
+	})
+
+	summary := out.CLISummary
+
+	if out.Status == oath.StatusEligible && out.Receipt != nil {
+		if out.Receipt.ProposedPolicyDigest == "" {
+			out.Receipt.ProposedPolicyDigest = proposedPolicyDigest
+		}
+		hash, hashErr := receiptSvc.SHA256Canonical(out.Receipt)
+		if hashErr == nil {
+			summary.ReceiptHash = hash
+		}
+		if *outReceipt != "" {
+			raw, mErr := json.MarshalIndent(out.Receipt, "", "  ")
+			if mErr != nil {
+				logDiag(stderr, *quiet, "marshal receipt: %v", mErr)
+				return int(oath.ExitIncomplete)
+			}
+			if wErr := writeFileAtomic(*outReceipt, append(raw, '\n'), 0o600); wErr != nil {
+				logDiag(stderr, *quiet, "write --out-receipt %q: %v", *outReceipt, wErr)
+				return int(oath.ExitIncomplete)
+			}
+		}
+	} else if out.Evaluation != nil && *outEval != "" {
+		raw, mErr := json.MarshalIndent(out.Evaluation, "", "  ")
+		if mErr != nil {
+			logDiag(stderr, *quiet, "marshal evaluation: %v", mErr)
+			return int(oath.ExitIncomplete)
+		}
+		if wErr := writeFileAtomic(*outEval, append(raw, '\n'), 0o600); wErr != nil {
+			logDiag(stderr, *quiet, "write --out-eval %q: %v", *outEval, wErr)
+			return int(oath.ExitIncomplete)
+		}
+	}
+
+	if *jsonOut {
+		if err := emitJSON(stdout, summary); err != nil {
+			logDiag(stderr, *quiet, "encode JSON output: %v", err)
+			return int(oath.ExitIncomplete)
+		}
+	} else if !*quiet {
+		fmt.Fprintf(stdout, "gate (mode=%s): status=%s reason=%s", summary.Mode, summary.Status, summary.Reason)
+		if summary.CaseID != "" {
+			fmt.Fprintf(stdout, " case=%s", summary.CaseID)
+		}
+		if summary.ReceiptHash != "" {
+			fmt.Fprintf(stdout, " receipt=%s", summary.ReceiptHash[:12])
+		}
+		fmt.Fprintln(stdout)
+	}
+	return int(out.ExitCode)
+}
+
+func loadAssignments(path string, receiptSvc *receipt.Service) (oath.AssignmentSnapshot, *review.Resolver, error) {
+	raw, err := readFileBounded(path, maxInputFileBytes)
+	if err != nil {
+		return oath.AssignmentSnapshot{}, nil, err
+	}
+	if err := receipt.RejectDuplicateKeys(raw); err != nil {
+		return oath.AssignmentSnapshot{}, nil, err
+	}
+	var peek map[string]json.RawMessage
+	if err := json.Unmarshal(raw, &peek); err != nil {
+		return oath.AssignmentSnapshot{}, nil, oath.NewGateError(oath.StatusPolicyViolation, oath.ReasonInvalidSignatureOrSchema, "invalid assignments JSON", false, err)
+	}
+	// Direct AssignmentSnapshot format?
+	if _, hasLookup := peek["authoritative_lookup"]; hasLookup {
+		var snap oath.AssignmentSnapshot
+		if err := receiptSvc.DecodeStrictJSON(raw, &snap); err != nil {
+			return oath.AssignmentSnapshot{}, nil, err
+		}
+		return snap, review.NewResolver(nil), nil
+	}
+	// review.Store format.
+	store, err := review.NewStore(path)
+	if err != nil {
+		return oath.AssignmentSnapshot{}, nil, err
+	}
+	sum := sha256.Sum256(raw)
+	snap := store.Snapshot("snap-"+hex.EncodeToString(sum[:8]), nil)
+	return snap, review.NewResolver(store), nil
+}
+
+func emitGateEarly(
+	jsonOut, quiet bool,
+	stdout, stderr io.Writer,
+	mode oath.DeploymentMode,
+	status oath.GateStatus,
+	reason string,
+	retryable bool,
+	projectID, targetRef, baseOID, candOID, candTree, policyDigest string,
+	outEval string,
+	findings []oath.DiagnosticFinding,
+	diagMsg string,
+) int {
+	logDiag(stderr, quiet, "%s", diagMsg)
+	safeReason := oath.SafeReasonCode(reason)
+	if len(findings) == 0 {
+		findings = []oath.DiagnosticFinding{{ReasonCode: safeReason, Retryable: retryable}}
+	}
+	if outEval != "" {
+		now := time.Now().UTC()
+		view := oath.AuthoritativeView{
+			Mode:       "git_only",
+			BaseCommit: baseOID,
+		}
+		view.ViewDigest = computeViewDigest(view)
+		idSum := sha256.Sum256([]byte(projectID + "|" + targetRef + "|" + baseOID + "|" + candOID + "|" + safeReason))
+		ev := &oath.GateEvaluation{
+			SchemaVersion:      oath.SchemaVersionGateEvaluation,
+			EvalID:             "eval-" + hex.EncodeToString(idSum[:12]),
+			ProjectID:          projectID,
+			TargetRef:          targetRef,
+			BaseCommit:         baseOID,
+			CandidateCommit:    candOID,
+			CandidateTree:      candTree,
+			View:               view,
+			Status:             status,
+			ReasonCode:         safeReason,
+			Retryable:          retryable,
+			ActivePolicyDigest: policyDigest,
+			Findings:           findings,
+			EvaluatedAt:        now,
+		}
+		if raw, err := json.MarshalIndent(ev, "", "  "); err == nil {
+			_ = writeFileAtomic(outEval, append(raw, '\n'), 0o600)
+		}
+	}
+	summary := oath.CLISummary{
+		Scope:      "gate",
+		Mode:       mode,
+		Status:     status,
+		Reason:     safeReason,
+		Retryable:  retryable,
+		BaseCommit: baseOID,
+		Candidate:  candOID,
+		Findings:   findings,
+	}
+	if jsonOut {
+		if err := emitJSON(stdout, summary); err != nil {
+			logDiag(stderr, quiet, "encode JSON output: %v", err)
+			return int(oath.ExitIncomplete)
+		}
+	} else if !quiet {
+		fmt.Fprintf(stdout, "gate (mode=%s): status=%s reason=%s\n", mode, status, safeReason)
+	}
+	return int(oath.ExitCodeForStatus(status))
+}

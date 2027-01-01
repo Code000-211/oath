@@ -366,6 +366,17 @@ func (e *Evaluator) Evaluate(in oath.GateInput) *oath.GateOutput {
 
 	// 9. Exact 3-Record emission: ALL conjuncts hold -> AdmissionReceipt only (Evaluation == nil).
 	requiredSigners := collectRequiredSigners(in)
+	proposedPolicyDigest := in.Policy.Digest
+	for _, w := range in.Waivers {
+		if w != nil && w.NewPolicyDigest != "" {
+			for _, ref := range waiverRefs {
+				if ref == w.WaiverID {
+					proposedPolicyDigest = w.NewPolicyDigest
+					break
+				}
+			}
+		}
+	}
 	receipt := &oath.AdmissionReceipt{
 		SchemaVersion:         oath.SchemaVersionAdmission,
 		ProjectID:             in.ProjectID,
@@ -376,6 +387,7 @@ func (e *Evaluator) Evaluate(in oath.GateInput) *oath.GateOutput {
 		SourceManifestDigest:  manifestDigest,
 		View:                  in.View,
 		ActivePolicyDigest:    in.Policy.Digest,
+		ProposedPolicyDigest:  proposedPolicyDigest,
 		ExpectedSpecDigest:    expectedSpec,
 		ActualSpecDigest:      actualSpec,
 		TrustEpoch:            in.Policy.TrustEpoch,
