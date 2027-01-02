@@ -1,3 +1,5 @@
+mod perf;
+
 use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
 use base64::Engine as _;
 use git_core::{DiffBackendPolicy, GitSession};
@@ -726,6 +728,16 @@ fn main() -> ExitCode {
     let mut base_arg: Option<String> = None;
     let mut cand_arg: Option<String> = None;
     let mut verify_r19_ledger: Option<PathBuf> = None;
+    let mut export_contracts_csv: Option<PathBuf> = None;
+    let mut export_contracts_json: Option<PathBuf> = None;
+    let mut revision_arg: Option<String> = None;
+    let mut profile_arg: Option<String> = None;
+    let mut platform_arg: Option<String> = None;
+    let mut verifier_arg: Option<String> = None;
+    let mut perf_trials = false;
+    let mut perf_json: Option<PathBuf> = None;
+    let mut perf_iters: usize = 15;
+    let mut perf_warmups: usize = 3;
 
     let mut i = 1;
     while i < args.len() {
@@ -788,6 +800,91 @@ fn main() -> ExitCode {
                 }
                 verify_r19_ledger = Some(PathBuf::from(&args[i]));
             }
+            "--export-contracts-csv" => {
+                i += 1;
+                if i >= args.len() {
+                    eprintln!("missing value for --export-contracts-csv");
+                    return ExitCode::from(2);
+                }
+                export_contracts_csv = Some(PathBuf::from(&args[i]));
+            }
+            "--export-contracts-json" => {
+                i += 1;
+                if i >= args.len() {
+                    eprintln!("missing value for --export-contracts-json");
+                    return ExitCode::from(2);
+                }
+                export_contracts_json = Some(PathBuf::from(&args[i]));
+            }
+            "--revision" => {
+                i += 1;
+                if i >= args.len() {
+                    eprintln!("missing value for --revision");
+                    return ExitCode::from(2);
+                }
+                revision_arg = Some(args[i].clone());
+            }
+            "--profile" => {
+                i += 1;
+                if i >= args.len() {
+                    eprintln!("missing value for --profile");
+                    return ExitCode::from(2);
+                }
+                profile_arg = Some(args[i].clone());
+            }
+            "--platform" => {
+                i += 1;
+                if i >= args.len() {
+                    eprintln!("missing value for --platform");
+                    return ExitCode::from(2);
+                }
+                platform_arg = Some(args[i].clone());
+            }
+            "--verifier" => {
+                i += 1;
+                if i >= args.len() {
+                    eprintln!("missing value for --verifier");
+                    return ExitCode::from(2);
+                }
+                verifier_arg = Some(args[i].clone());
+            }
+            "--perf-trials" => perf_trials = true,
+            "--perf-json" => {
+                i += 1;
+                if i >= args.len() {
+                    eprintln!("missing value for --perf-json");
+                    return ExitCode::from(2);
+                }
+                perf_json = Some(PathBuf::from(&args[i]));
+            }
+            "--perf-iters" => {
+                i += 1;
+                if i >= args.len() {
+                    eprintln!("missing value for --perf-iters");
+                    return ExitCode::from(2);
+                }
+                perf_iters = match args[i].parse::<usize>() {
+                    Ok(v) if v >= 1 => v,
+                    _ => {
+                        eprintln!("invalid value for --perf-iters: {}", args[i]);
+                        return ExitCode::from(2);
+                    }
+                };
+            }
+            "--perf-warmups" => {
+                i += 1;
+                if i >= args.len() {
+                    eprintln!("missing value for --perf-warmups");
+                    return ExitCode::from(2);
+                }
+                perf_warmups = match args[i].parse::<usize>() {
+                    Ok(v) => v,
+                    Err(_) => {
+                        eprintln!("invalid value for --perf-warmups: {}", args[i]);
+                        return ExitCode::from(2);
+                    }
+                };
+            }
             other => {
                 eprintln!("unknown argument: {other}");
                 return ExitCode::from(2);
@@ -796,18 +893,77 @@ fn main() -> ExitCode {
         i += 1;
     }
 
+    if (export_contracts_csv.is_some() || export_contracts_json.is_some())
+        && verify_r19_ledger.is_none()
+    {
+        eprintln!("--export-contracts-csv and --export-contracts-json require --verify-r19-ledger");
+        return ExitCode::from(2);
+    }
+
+    if perf_trials {
+        let cfg = perf::PerfConfig {
+            go_bin: go_bin.clone(),
+            rust_bin: rust_bin.clone(),
+            iters: perf_iters,
+            warmups: perf_warmups,
+            json_out: perf_json,
+        };
+        if let Err(err) = perf::run_perf_trials(&cfg) {
+            eprintln!("PERF TRIALS FAILED: {err}");
+            return ExitCode::from(1);
+        }
+        if verify_r19_ledger.is_none() && !self_test && !full_parity {
+            return ExitCode::SUCCESS;
+        }
+    }
+
     if let Some(ledger_path) = verify_r19_ledger.as_deref() {
         let catalog_path = default_scenarios_json_path();
-        match verify_r19_ledger_file(ledger_path, &catalog_path) {
-            Ok(sum) => {
+        let meta = R19EvidenceMeta {
+            revision: revision_arg.unwrap_or_else(default_git_revision),
+            profile: profile_arg.unwrap_or_else(|| "rust-full".to_string()),
+            platform: platform_arg
+                .unwrap_or_else(|| format!("{}-{}", std::env::consts::OS, std::env::consts::ARCH)),
+            verifier: verifier_arg.unwrap_or_else(|| "oath-conformance".to_string()),
+        };
+        match evaluate_r19_ledger_file(ledger_path, &catalog_path, &meta) {
+            Ok(report) => {
+                if let Some(csv_path) = export_contracts_csv.as_deref()
+                    && let Err(e) = write_contracts_csv(csv_path, &report)
+                {
+                    eprintln!("failed to write contracts CSV {}: {e}", csv_path.display());
+                    return ExitCode::from(1);
+                }
+                if let Some(json_path) = export_contracts_json.as_deref()
+                    && let Err(e) = write_contracts_json(json_path, &report)
+                {
+                    eprintln!("failed to write contracts JSON {}: {e}", json_path.display());
+                    return ExitCode::from(1);
+                }
+                if !report.complete {
+                    eprintln!(
+                        "R19 FULL CONTRACT COMPLETENESS FAILED: {}/{} scenarios ({}/{} Core + {}/{} Phase 3/4), {}/{} required subchecks\n  missing_scenarios: {:?}\n  missing_subchecks: {:?}",
+                        report.executed_total,
+                        report.total,
+                        report.executed_core,
+                        report.core_total,
+                        report.executed_phase34,
+                        report.total - report.core_total,
+                        report.passed_subchecks,
+                        report.total_subchecks,
+                        report.missing_scenarios,
+                        report.missing_subchecks
+                    );
+                    return ExitCode::from(1);
+                }
                 println!(
                     "R19 FULL CONTRACT COMPLETENESS PASSED: {}/{} scenarios ({} Core + {} Phase 3/4) and {}/{} required subchecks executed with passing observations",
-                    sum.executed_total,
-                    sum.total,
-                    sum.executed_core,
-                    sum.executed_phase34,
-                    sum.passed_subchecks,
-                    sum.total_subchecks
+                    report.executed_total,
+                    report.total,
+                    report.executed_core,
+                    report.executed_phase34,
+                    report.passed_subchecks,
+                    report.total_subchecks
                 );
             }
             Err(err) => {
@@ -951,6 +1107,7 @@ struct R19LedgerEntry {
     detail: String,
 }
 
+#[cfg(test)]
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct R19CompletenessSummary {
     executed_total: usize,
@@ -1022,10 +1179,152 @@ fn validate_r19_catalog(cat: &ScenarioCatalog) -> Result<usize, String> {
     Ok(total_subchecks)
 }
 
-fn verify_r19_ledger_file(
+pub const SCHEMA_VERSION_CONTRACTS_EVIDENCE: &str = "oath.contracts-evidence/v1";
+
+#[derive(Debug, Clone)]
+struct R19EvidenceMeta {
+    revision: String,
+    profile: String,
+    platform: String,
+    verifier: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct R19EvidenceRow {
+    scenario_id: String,
+    gate: String,
+    core_required: bool,
+    required_subchecks: Vec<String>,
+    rust_status: String,
+    executed_observations: usize,
+    passed_subchecks: usize,
+    revision: String,
+    profile: String,
+    platform: String,
+    verifier: String,
+    evidence_detail: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct R19ContractsReport {
+    schema_version: String,
+    revision: String,
+    profile: String,
+    platform: String,
+    verifier: String,
+    executed_total: usize,
+    total: usize,
+    executed_core: usize,
+    core_total: usize,
+    executed_phase34: usize,
+    passed_subchecks: usize,
+    total_subchecks: usize,
+    complete: bool,
+    missing_scenarios: Vec<String>,
+    missing_subchecks: Vec<String>,
+    scenarios: Vec<R19EvidenceRow>,
+}
+
+fn default_git_revision() -> String {
+    let repo_root = conformance_dir()
+        .parent()
+        .and_then(|p| p.parent())
+        .map(Path::to_path_buf);
+    let Some(root) = repo_root else {
+        return "unknown".to_string();
+    };
+    Command::new("git")
+        .arg("-C")
+        .arg(root)
+        .args(["rev-parse", "HEAD"])
+        .output()
+        .ok()
+        .filter(|o| o.status.success())
+        .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "unknown".to_string())
+}
+
+fn csv_escape(field: &str) -> String {
+    if field.contains([',', '"', '\n', '\r']) {
+        let mut out = String::with_capacity(field.len() + 2);
+        out.push('"');
+        for ch in field.chars() {
+            if ch == '"' {
+                out.push('"');
+            }
+            out.push(ch);
+        }
+        out.push('"');
+        out
+    } else {
+        field.to_string()
+    }
+}
+
+fn write_contracts_csv(path: &Path, report: &R19ContractsReport) -> Result<(), String> {
+    if let Some(parent) = path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        std::fs::create_dir_all(parent)
+            .map_err(|e| format!("create dir {}: {e}", parent.display()))?;
+    }
+    let mut csv = String::from(
+        "scenario_id,gate,core_required,required_subchecks,rust_status,executed_observations,passed_subchecks,revision,profile,platform,verifier,evidence_detail\n",
+    );
+    for row in &report.scenarios {
+        let subs = row.required_subchecks.join(";");
+        let fields = [
+            row.scenario_id.as_str(),
+            row.gate.as_str(),
+            if row.core_required { "true" } else { "false" },
+            subs.as_str(),
+            row.rust_status.as_str(),
+        ];
+        for f in fields {
+            csv.push_str(&csv_escape(f));
+            csv.push(',');
+        }
+        csv.push_str(&row.executed_observations.to_string());
+        csv.push(',');
+        csv.push_str(&row.passed_subchecks.to_string());
+        csv.push(',');
+        let tail = [
+            row.revision.as_str(),
+            row.profile.as_str(),
+            row.platform.as_str(),
+            row.verifier.as_str(),
+            row.evidence_detail.as_str(),
+        ];
+        for (idx, f) in tail.iter().enumerate() {
+            if idx > 0 {
+                csv.push(',');
+            }
+            csv.push_str(&csv_escape(f));
+        }
+        csv.push('\n');
+    }
+    std::fs::write(path, csv).map_err(|e| format!("write {}: {e}", path.display()))
+}
+
+fn write_contracts_json(path: &Path, report: &R19ContractsReport) -> Result<(), String> {
+    if let Some(parent) = path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        std::fs::create_dir_all(parent)
+            .map_err(|e| format!("create dir {}: {e}", parent.display()))?;
+    }
+    let mut raw = serde_json::to_vec_pretty(report)
+        .map_err(|e| format!("serialize contracts JSON: {e}"))?;
+    raw.push(b'\n');
+    std::fs::write(path, raw).map_err(|e| format!("write {}: {e}", path.display()))
+}
+
+fn evaluate_r19_ledger_file(
     ledger_path: &Path,
     catalog_path: &Path,
-) -> Result<R19CompletenessSummary, String> {
+    meta: &R19EvidenceMeta,
+) -> Result<R19ContractsReport, String> {
     let raw_cat = std::fs::read(catalog_path)
         .map_err(|e| format!("read {}: {e}", catalog_path.display()))?;
     let catalog: ScenarioCatalog = oath_evidence::decode_strict_json(&raw_cat)
@@ -1089,6 +1388,7 @@ fn verify_r19_ledger_file(
 
     let mut missing = Vec::new();
     let mut missing_subs = Vec::new();
+    let mut rows = Vec::with_capacity(catalog.scenarios.len());
     let mut executed = 0usize;
     let mut executed_core = 0usize;
     let mut executed_phase34 = 0usize;
@@ -1097,11 +1397,14 @@ fn verify_r19_ledger_file(
     let core_total = catalog.core_scenarios;
 
     for s in &catalog.scenarios {
-        let has_obs = obs.get(&s.id).is_some_and(|v| !v.is_empty());
+        let obs_list = obs.get(&s.id);
+        let obs_count = obs_list.map_or(0, Vec::len);
+        let has_obs = obs_count > 0;
         if !has_obs {
             missing.push(s.id.clone());
         }
-        let mut all_sub_ok = true;
+        let mut sc_passed_subs = 0usize;
+        let mut sc_missing_subs = Vec::new();
         for sub in &s.required_subchecks {
             let ok = subs
                 .get(&s.id)
@@ -1109,12 +1412,14 @@ fn verify_r19_ledger_file(
                 .is_some_and(|v| !v.is_empty());
             if ok {
                 passed_subchecks += 1;
+                sc_passed_subs += 1;
             } else {
                 missing_subs.push(format!("{}.{}", s.id, sub));
-                all_sub_ok = false;
+                sc_missing_subs.push(sub.clone());
             }
         }
-        if has_obs && all_sub_ok {
+        let row_ok = has_obs && sc_missing_subs.is_empty();
+        if row_ok {
             executed += 1;
             if s.core_required {
                 executed_core += 1;
@@ -1122,27 +1427,103 @@ fn verify_r19_ledger_file(
                 executed_phase34 += 1;
             }
         }
+
+        let evidence_detail = if row_ok {
+            obs_list
+                .and_then(|v| v.first())
+                .cloned()
+                .unwrap_or_else(|| "passed".to_string())
+        } else {
+            let mut parts = Vec::new();
+            if !has_obs {
+                parts.push("missing scenario observation".to_string());
+            }
+            if !sc_missing_subs.is_empty() {
+                parts.push(format!("missing subchecks: {}", sc_missing_subs.join(",")));
+            }
+            parts.join("; ")
+        };
+
+        rows.push(R19EvidenceRow {
+            scenario_id: s.id.clone(),
+            gate: s.gate.clone(),
+            core_required: s.core_required,
+            required_subchecks: s.required_subchecks.clone(),
+            rust_status: if row_ok {
+                "passed".to_string()
+            } else {
+                "unverified".to_string()
+            },
+            executed_observations: obs_count,
+            passed_subchecks: sc_passed_subs,
+            revision: meta.revision.clone(),
+            profile: meta.profile.clone(),
+            platform: meta.platform.clone(),
+            verifier: meta.verifier.clone(),
+            evidence_detail,
+        });
     }
 
-    if !missing.is_empty()
-        || !missing_subs.is_empty()
-        || executed != total
-        || executed_core != core_total
-        || passed_subchecks != total_subchecks
-    {
-        return Err(format!(
-            "R19 FULL CONTRACT COMPLETENESS FAILED: {executed}/{total} scenarios ({executed_core}/{core_total} Core + {executed_phase34}/{} Phase 3/4), {passed_subchecks}/{total_subchecks} required subchecks\n  missing_scenarios: {missing:?}\n  missing_subchecks: {missing_subs:?}",
-            total - core_total
-        ));
-    }
+    let complete = missing.is_empty()
+        && missing_subs.is_empty()
+        && executed == total
+        && executed_core == core_total
+        && passed_subchecks == total_subchecks;
 
-    Ok(R19CompletenessSummary {
+    Ok(R19ContractsReport {
+        schema_version: SCHEMA_VERSION_CONTRACTS_EVIDENCE.to_string(),
+        revision: meta.revision.clone(),
+        profile: meta.profile.clone(),
+        platform: meta.platform.clone(),
+        verifier: meta.verifier.clone(),
         executed_total: executed,
         total,
         executed_core,
+        core_total,
         executed_phase34,
         passed_subchecks,
         total_subchecks,
+        complete,
+        missing_scenarios: missing,
+        missing_subchecks: missing_subs,
+        scenarios: rows,
+    })
+}
+
+#[cfg(test)]
+fn verify_r19_ledger_file(
+    ledger_path: &Path,
+    catalog_path: &Path,
+) -> Result<R19CompletenessSummary, String> {
+    let meta = R19EvidenceMeta {
+        revision: "test".to_string(),
+        profile: "rust-full".to_string(),
+        platform: format!("{}-{}", std::env::consts::OS, std::env::consts::ARCH),
+        verifier: "oath-conformance".to_string(),
+    };
+    let report = evaluate_r19_ledger_file(ledger_path, catalog_path, &meta)?;
+    if !report.complete {
+        return Err(format!(
+            "R19 FULL CONTRACT COMPLETENESS FAILED: {}/{} scenarios ({}/{} Core + {}/{} Phase 3/4), {}/{} required subchecks\n  missing_scenarios: {:?}\n  missing_subchecks: {:?}",
+            report.executed_total,
+            report.total,
+            report.executed_core,
+            report.core_total,
+            report.executed_phase34,
+            report.total - report.core_total,
+            report.passed_subchecks,
+            report.total_subchecks,
+            report.missing_scenarios,
+            report.missing_subchecks
+        ));
+    }
+    Ok(R19CompletenessSummary {
+        executed_total: report.executed_total,
+        total: report.total,
+        executed_core: report.executed_core,
+        executed_phase34: report.executed_phase34,
+        passed_subchecks: report.passed_subchecks,
+        total_subchecks: report.total_subchecks,
     })
 }
 

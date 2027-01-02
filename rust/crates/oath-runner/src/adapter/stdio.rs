@@ -23,6 +23,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Write};
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+use std::os::unix::process::CommandExt;
 use std::path::{Component, Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::{Arc, Mutex};
@@ -251,7 +252,8 @@ impl Adapter {
             .envs(env_entries_to_pairs(&env))
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
-            .stderr(Stdio::piped());
+            .stderr(Stdio::piped())
+            .process_group(0);
         if let Some(ref wd) = safe_work_dir {
             cmd.current_dir(wd);
         }
@@ -308,6 +310,12 @@ impl Adapter {
                 Ok(None) => {
                     if Instant::now() >= deadline {
                         timed_out = true;
+                        let pid = child.id() as libc::pid_t;
+                        if pid > 0 {
+                            unsafe {
+                                libc::kill(-pid, libc::SIGKILL);
+                            }
+                        }
                         let _ = child.kill();
                         break child.wait();
                     }
