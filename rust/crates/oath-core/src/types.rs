@@ -362,13 +362,21 @@ pub struct SourceManifest {
     pub digest: String,
 }
 
+fn opt_vec_is_empty<T>(v: &Option<Vec<T>>) -> bool {
+    v.as_ref().is_none_or(|vec| vec.is_empty())
+}
+
+fn opt_map_is_empty<K, V>(v: &Option<BTreeMap<K, V>>) -> bool {
+    v.as_ref().is_none_or(|m| m.is_empty())
+}
+
 /// Pre-declared platform applicability rule (R21).
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct PlatformRule {
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(default, skip_serializing_if = "opt_vec_is_empty")]
     pub required_platforms: Option<Vec<String>>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(default, skip_serializing_if = "opt_vec_is_empty")]
     pub excluded_platforms: Option<Vec<String>>,
 }
 
@@ -394,7 +402,7 @@ pub struct AssuranceDimensions {
     pub allowed_assumptions: Option<Vec<String>>,
     #[serde(default)]
     pub allowed_axioms: Option<Vec<String>>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(default, skip_serializing_if = "opt_vec_is_empty")]
     pub qualified_checkers: Option<Vec<String>>,
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub toolchain_constraint: String,
@@ -450,11 +458,11 @@ pub struct Policy {
     pub hard_floors: AssuranceDimensions,
     #[serde(default)]
     pub default_new_case_floor: AssuranceDimensions,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(default, skip_serializing_if = "opt_vec_is_empty")]
     pub allowed_env_vars: Option<Vec<String>>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(default, skip_serializing_if = "opt_map_is_empty")]
     pub pre_declared_platform_map: Option<BTreeMap<String, PlatformRule>>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(default, skip_serializing_if = "opt_vec_is_empty")]
     pub control_patterns: Option<Vec<String>>,
     #[serde(default)]
     pub required_review_quorum: Counter,
@@ -529,13 +537,13 @@ pub struct CLISummary {
     pub base_commit: String,
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub candidate_commit: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(default, skip_serializing_if = "opt_vec_is_empty")]
     pub selected_packages: Option<Vec<String>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub full_scope: Option<bool>,
     #[serde(default, skip_serializing_if = "is_zero_usize")]
     pub open_count: usize,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(default, skip_serializing_if = "opt_vec_is_empty")]
     pub findings: Option<Vec<DiagnosticFinding>>,
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub receipt_hash: String,
