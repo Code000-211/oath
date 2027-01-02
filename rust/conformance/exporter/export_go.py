@@ -862,10 +862,20 @@ def evaluate_corpus(oath_bin: Path, exporter_bin: Path, fixture_root: Path) -> l
 
 def main() -> int:
     parser = argparse.ArgumentParser(description="Generate deterministic Go reference fixtures for Oath Rust migration")
-    parser.add_argument("--repo-root", type=Path, required=True, help="Path to Code000-211/oath repo root")
-    parser.add_argument("--out-dir", type=Path, required=True, help="Output directory (e.g. rust/conformance/fixtures)")
+    parser.add_argument("--repo-root", type=Path, help="Path to Code000-211/oath repo root")
+    parser.add_argument("--out-dir", type=Path, help="Output directory (e.g. rust/conformance/fixtures)")
     parser.add_argument("--verify-determinism", action="store_true", help="Regenerate twice and assert byte-for-byte identity")
+    parser.add_argument("--materialize-only", type=Path, help="Materialize the deterministic fixture repositories into this directory and emit JSON index on stdout")
     args = parser.parse_args()
+
+    if args.materialize_only is not None:
+        mat_dir = args.materialize_only.resolve()
+        cases = build_fixtures(mat_dir)
+        sys.stdout.write(json.dumps(cases, indent=2, sort_keys=True) + "\n")
+        return 0
+
+    if args.repo_root is None or args.out_dir is None:
+        parser.error("--repo-root and --out-dir are required unless --materialize-only is set")
 
     repo_root = args.repo_root.resolve()
     out_dir = args.out_dir.resolve()

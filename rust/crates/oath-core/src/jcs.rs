@@ -652,7 +652,7 @@ pub fn format_jcs_number(raw: &str) -> Result<String, OathError> {
     } else if k == 1 {
         out.push_str(&digits);
         out.push('e');
-        if n - 1 >= 0 {
+        if n > 0 {
             out.push('+');
         }
         out.push_str(&(n - 1).to_string());
@@ -661,7 +661,7 @@ pub fn format_jcs_number(raw: &str) -> Result<String, OathError> {
         out.push('.');
         out.push_str(&digits[1..]);
         out.push('e');
-        if n - 1 >= 0 {
+        if n > 0 {
             out.push('+');
         }
         out.push_str(&(n - 1).to_string());

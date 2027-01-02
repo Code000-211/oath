@@ -127,18 +127,14 @@ impl GitSession {
 
         // Reject partial-clone / promisor repositories (incomplete object database).
         let pack_dir = objects_dir.join("pack");
-        if pack_dir.is_dir() {
-            if let Ok(entries) = fs::read_dir(&pack_dir) {
-                for ent in entries.flatten() {
-                    if ent
-                        .file_name()
-                        .to_string_lossy()
-                        .ends_with(".promisor")
-                    {
-                        return Err(GitError::UnsupportedRepository(
-                            "partial-clone / promisor repositories are not supported".into(),
-                        ));
-                    }
+        if pack_dir.is_dir()
+            && let Ok(entries) = fs::read_dir(&pack_dir)
+        {
+            for ent in entries.flatten() {
+                if ent.file_name().to_string_lossy().ends_with(".promisor") {
+                    return Err(GitError::UnsupportedRepository(
+                        "partial-clone / promisor repositories are not supported".into(),
+                    ));
                 }
             }
         }
@@ -267,14 +263,14 @@ impl GitSession {
 }
 
 fn parse_simple_ancestry(rev: &str) -> (&str, usize) {
-    if let Some((base, n_str)) = rev.rsplit_once('~') {
-        if !base.is_empty() {
-            if n_str.is_empty() {
-                return (base, 1);
-            }
-            if let Ok(n) = n_str.parse::<usize>() {
-                return (base, n);
-            }
+    if let Some((base, n_str)) = rev.rsplit_once('~')
+        && !base.is_empty()
+    {
+        if n_str.is_empty() {
+            return (base, 1);
+        }
+        if let Ok(n) = n_str.parse::<usize>() {
+            return (base, n);
         }
     }
     let carets = rev.bytes().rev().take_while(|b| *b == b'^').count();

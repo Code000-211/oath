@@ -257,10 +257,11 @@ fn clean_lexical_abs(p: &Path) -> PathBuf {
 fn look_path_in_clean_path(file: &str, clean_path: &str) -> Result<PathBuf, GitError> {
     for dir in env::split_paths(clean_path) {
         let cand = dir.join(file);
-        if let Ok(meta) = fs::metadata(&cand) {
-            if !meta.is_dir() && (meta.permissions().mode() & 0o111 != 0) {
-                return Ok(cand);
-            }
+        if let Ok(meta) = fs::metadata(&cand)
+            && !meta.is_dir()
+            && (meta.permissions().mode() & 0o111 != 0)
+        {
+            return Ok(cand);
         }
     }
     Err(GitError::DiffFailed(format!(

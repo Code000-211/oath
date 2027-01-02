@@ -284,20 +284,20 @@ pub fn is_spec_chain_path(pol: Option<&Policy>, folded: &str) -> bool {
     if matches_zone_prefix(folded, ".oath/spec-chain") {
         return true;
     }
-    if let Some(p) = pol {
-        if let Some(prefixes) = &p.spec_root_prefixes {
-            for pref in prefixes {
-                let fp = canonical_fold_key(normalize_prefix(pref));
-                if fp == ".oath/policy.json"
-                    || fp == ".oath/allowed_signers"
-                    || fp == ".oath/revocations"
-                    || fp == ".oath"
-                {
-                    continue;
-                }
-                if matches_zone_prefix(folded, pref) {
-                    return true;
-                }
+    if let Some(p) = pol
+        && let Some(prefixes) = &p.spec_root_prefixes
+    {
+        for pref in prefixes {
+            let fp = canonical_fold_key(normalize_prefix(pref));
+            if fp == ".oath/policy.json"
+                || fp == ".oath/allowed_signers"
+                || fp == ".oath/revocations"
+                || fp == ".oath"
+            {
+                continue;
+            }
+            if matches_zone_prefix(folded, pref) {
+                return true;
             }
         }
     }
@@ -340,13 +340,13 @@ pub fn is_control_path(pol: Option<&Policy>, rel_path: &str) -> bool {
     {
         return true;
     }
-    if let Some(p) = pol {
-        if let Some(patterns) = &p.control_patterns {
-            for pat in patterns {
-                let fp = canonical_fold_key(pat);
-                if match_control_pattern(&fp, &folded, base) {
-                    return true;
-                }
+    if let Some(p) = pol
+        && let Some(patterns) = &p.control_patterns
+    {
+        for pat in patterns {
+            let fp = canonical_fold_key(pat);
+            if match_control_pattern(&fp, &folded, base) {
+                return true;
             }
         }
     }
@@ -357,19 +357,18 @@ fn match_control_pattern(pattern: &str, folded_path: &str, folded_base: &str) ->
     if pattern.is_empty() {
         return false;
     }
-    if let Some(prefix) = pattern.strip_suffix("/**") {
-        if folded_path == prefix
+    if let Some(prefix) = pattern.strip_suffix("/**")
+        && (folded_path == prefix
             || (folded_path.len() > prefix.len()
                 && folded_path.starts_with(prefix)
-                && folded_path.as_bytes()[prefix.len()] == b'/')
-        {
-            return true;
-        }
+                && folded_path.as_bytes()[prefix.len()] == b'/'))
+    {
+        return true;
     }
-    if let Some(sub) = pattern.strip_prefix("**/") {
-        if go_path_match(sub, folded_base) || go_path_match(sub, folded_path) {
-            return true;
-        }
+    if let Some(sub) = pattern.strip_prefix("**/")
+        && (go_path_match(sub, folded_base) || go_path_match(sub, folded_path))
+    {
+        return true;
     }
     if pattern.contains('/') {
         return go_path_match(pattern, folded_path);
@@ -679,13 +678,14 @@ pub fn classify_diff(
     let allow_lfs = pol.is_some_and(|p| p.allow_lfs);
 
     for d in &normalized_diff.entries {
-        if d.raw.status != "D" && d.raw.new_mode == "120000" && !d.raw.new_path.is_empty() {
-            if let Ok(np) = std::str::from_utf8(&d.raw.new_path) {
-                if !is_ambiguous_or_escaping_path(np) {
-                    st.diff_symlinks
-                        .insert(canonical_fold_key(np), d.entry.symlink_target.clone());
-                }
-            }
+        if d.raw.status != "D"
+            && d.raw.new_mode == "120000"
+            && !d.raw.new_path.is_empty()
+            && let Ok(np) = std::str::from_utf8(&d.raw.new_path)
+            && !is_ambiguous_or_escaping_path(np)
+        {
+            st.diff_symlinks
+                .insert(canonical_fold_key(np), d.entry.symlink_target.clone());
         }
     }
 
@@ -758,28 +758,59 @@ pub fn classify_diff(
         if !d.raw.new_path.is_empty() && d.raw.new_path != d.raw.old_path {
             st.inspect_path(pol, &d.raw.new_path, &d.raw.status);
         }
-        if d.raw.status != "D" && !d.raw.new_path.is_empty() {
-            if let Ok(np) = std::str::from_utf8(&d.raw.new_path) {
-                if !is_ambiguous_or_escaping_path(np) {
-                    st.record_path_collision(np);
-                    if d.raw.new_mode == "160000" && !allow_submodules {
-                        st.prohibited_findings.push(DiagnosticFinding {
-                            reason_code: REASON_PROHIBITED_CONTROL_MUTATION.to_string(),
-                            case_id: String::new(),
-                            path: np.to_string(),
-                            retryable: false,
-                            counterexample: String::new(),
-                        });
+        if d.raw.status != "D"
+            && !d.raw.new_path.is_empty()
+            && let Ok(np) = std::str::from_utf8(&d.raw.new_path)
+            && !is_ambiguous_or_escaping_path(np)
+        {
+            st.record_path_collision(np);
+            if d.raw.new_mode == "160000" && !allow_submodules {
+                st.prohibited_findings.push(DiagnosticFinding {
+                    reason_code: REASON_PROHIBITED_CONTROL_MUTATION.to_string(),
+                    case_id: String::new(),
+                    path: np.to_string(),
+                    retryable: false,
+                    counterexample: String::new(),
+                });
+            }
+            if d.raw.new_mode == "120000" {
+                let resolved = resolve_policy_symlink_target(
+                    np,
+                    &d.entry.symlink_target,
+                    &st.diff_symlinks,
+                    &st.manifest_symlinks,
+                );
+                match resolved {
+                    Err(_) => {
+                        if st.escape_set.insert(np.to_string()) {
+                            st.prohibited_findings.push(DiagnosticFinding {
+                                reason_code: REASON_ESCAPING_SYMLINK_OR_COLLISION.to_string(),
+                                case_id: String::new(),
+                                path: np.to_string(),
+                                retryable: false,
+                                counterexample: String::new(),
+                            });
+                        }
                     }
-                    if d.raw.new_mode == "120000" {
-                        let resolved = resolve_policy_symlink_target(
-                            np,
-                            &d.entry.symlink_target,
-                            &st.diff_symlinks,
-                            &st.manifest_symlinks,
-                        );
-                        match resolved {
-                            Err(_) => {
+                    Ok(resolved_path) => {
+                        let src_zone = classify_zone(pol, np);
+                        if is_control_path(pol, np)
+                            || src_zone == Zone::SpecRoot
+                            || src_zone == Zone::Evidence
+                        {
+                            st.zone_set.insert(Zone::Ambiguous);
+                            if st.escape_set.insert(np.to_string()) {
+                                st.prohibited_findings.push(DiagnosticFinding {
+                                    reason_code: REASON_ESCAPING_SYMLINK_OR_COLLISION.to_string(),
+                                    case_id: String::new(),
+                                    path: np.to_string(),
+                                    retryable: false,
+                                    counterexample: String::new(),
+                                });
+                            }
+                        } else if resolved_path.is_empty() {
+                            if src_zone != Zone::CodeRoot {
+                                st.zone_set.insert(Zone::Ambiguous);
                                 if st.escape_set.insert(np.to_string()) {
                                     st.prohibited_findings.push(DiagnosticFinding {
                                         reason_code: REASON_ESCAPING_SYMLINK_OR_COLLISION
@@ -791,52 +822,19 @@ pub fn classify_diff(
                                     });
                                 }
                             }
-                            Ok(resolved_path) => {
-                                let src_zone = classify_zone(pol, np);
-                                if is_control_path(pol, np)
-                                    || src_zone == Zone::SpecRoot
-                                    || src_zone == Zone::Evidence
-                                {
-                                    st.zone_set.insert(Zone::Ambiguous);
-                                    if st.escape_set.insert(np.to_string()) {
-                                        st.prohibited_findings.push(DiagnosticFinding {
-                                            reason_code: REASON_ESCAPING_SYMLINK_OR_COLLISION
-                                                .to_string(),
-                                            case_id: String::new(),
-                                            path: np.to_string(),
-                                            retryable: false,
-                                            counterexample: String::new(),
-                                        });
-                                    }
-                                } else if resolved_path.is_empty() {
-                                    if src_zone != Zone::CodeRoot {
-                                        st.zone_set.insert(Zone::Ambiguous);
-                                        if st.escape_set.insert(np.to_string()) {
-                                            st.prohibited_findings.push(DiagnosticFinding {
-                                                reason_code: REASON_ESCAPING_SYMLINK_OR_COLLISION
-                                                    .to_string(),
-                                                case_id: String::new(),
-                                                path: np.to_string(),
-                                                retryable: false,
-                                                counterexample: String::new(),
-                                            });
-                                        }
-                                    }
-                                } else {
-                                    let dst_zone = classify_zone(pol, &resolved_path);
-                                    if dst_zone == Zone::Ambiguous || src_zone != dst_zone {
-                                        st.zone_set.insert(Zone::Ambiguous);
-                                        if st.escape_set.insert(np.to_string()) {
-                                            st.prohibited_findings.push(DiagnosticFinding {
-                                                reason_code: REASON_ESCAPING_SYMLINK_OR_COLLISION
-                                                    .to_string(),
-                                                case_id: String::new(),
-                                                path: np.to_string(),
-                                                retryable: false,
-                                                counterexample: String::new(),
-                                            });
-                                        }
-                                    }
+                        } else {
+                            let dst_zone = classify_zone(pol, &resolved_path);
+                            if dst_zone == Zone::Ambiguous || src_zone != dst_zone {
+                                st.zone_set.insert(Zone::Ambiguous);
+                                if st.escape_set.insert(np.to_string()) {
+                                    st.prohibited_findings.push(DiagnosticFinding {
+                                        reason_code: REASON_ESCAPING_SYMLINK_OR_COLLISION
+                                            .to_string(),
+                                        case_id: String::new(),
+                                        path: np.to_string(),
+                                        retryable: false,
+                                        counterexample: String::new(),
+                                    });
                                 }
                             }
                         }
