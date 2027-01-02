@@ -1,0 +1,19 @@
+[package]
+name = "oath-conformance"
+version.workspace = true
+edition.workspace = true
+description = "Conformance & Go-vs-Rust parity runner for Oath migration"
+
+[[bin]]
+name = "oath-conformance"
+path = "src/main.rs"
+
+[dependencies]
+base64.workspace = true
+git-core = { path = "../../crates/git-core" }
+hex.workspace = true
+oath-core = { path = "../../crates/oath-core" }
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+tempfile.workspace = true

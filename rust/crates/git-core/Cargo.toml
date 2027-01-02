@@ -1,0 +1,14 @@
+[package]
+name = "git-core"
+version.workspace = true
+edition.workspace = true
+description = "Read-only Git object, tree, and controlled diff backend for Oath using Gitoxide"
+
+[dependencies]
+gix.workspace = true
+hex.workspace = true
+serde.workspace = true
+thiserror.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

@@ -1,0 +1,12 @@
+{
+  "cgo_enabled": 0,
+  "determinism_verified": true,
+  "exporter_binary_sha256": "16c85d6881413c21bc944ab046d152cda25d936321dc555aebb674eb225ac2b4",
+  "fixture_count": 27,
+  "git_version": "git version 2.43.0",
+  "go_version": "go version go1.27.5 linux/amd64",
+  "oath_go_binary_sha256": "518bd4f8e533934e1b30642619bae34b708bc3e5f9599e55646f259bd0a3a616",
+  "oath_go_version": "oath 0.1.0-v3.5.1",
+  "platform": "linux/x86_64",
+  "source_revision": "6b539f434755125af91118b368e71d90c05c42f9"
+}
