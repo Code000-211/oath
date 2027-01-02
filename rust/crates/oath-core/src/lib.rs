@@ -1,16 +1,32 @@
 //! Pure-Rust Oath manifests, RFC 8785 JCS, policy evaluation, and diff classification.
 
 pub mod diff;
+pub mod enrollment;
+pub mod inventory;
 pub mod jcs;
 pub mod manifest;
 pub mod normalize;
 pub mod policy;
+pub mod profiles;
 pub mod sanitize;
+pub mod spec;
 pub mod types;
 
 pub use diff::{
     compute_diff_digest_from_entries, normalize_diff, GitDiffEntry, NormalizedDiff,
     NormalizedDiffEntry,
+};
+pub use enrollment::{
+    compute_authoritative_view_digest, compute_bound_view_digest, compute_regression_set_digest,
+    resolve_authoritative_view, validate_enrollment, verify_and_bind_regression_pointer,
+    verify_and_bind_regression_pointer_for_policy, BoundRegressionSet, EnvelopeVerifier,
+    RegressionCaseEntry, RegressionSetPointer, ALLOWED_REGRESSION_PUBLISHER_ROLES,
+    SCHEMA_VERSION_REGRESSION_SET,
+};
+pub use inventory::{
+    apply_authorized_renames, check_assurance_downgrade, combine_assurance,
+    combine_inventory_cases, coverage_mode_rank, is_policy_weaker, oracle_meets_or_exceeds,
+    reconcile_inventory,
 };
 pub use jcs::{
     canonical_json_and_sha256, canonicalize_json, sha256_hex,

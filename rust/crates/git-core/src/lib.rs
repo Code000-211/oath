@@ -1,16 +1,30 @@
-//! Read-only Git object, tree traversal, and controlled diff backend for Oath.
+//! Git object, tree traversal, collision validation, isolated materialization,
+//! and hardened Git plumbing backend for Oath.
 
+pub mod collisions;
 pub mod diff;
 pub mod error;
+pub mod materialize;
 pub mod objects;
 pub mod oid;
+pub mod ops;
 pub mod session;
 pub mod walk;
 
+pub use collisions::{
+    canonical_collision_key, is_escaping_rel_path, is_escaping_rel_path_bytes,
+    is_escaping_symlink_target, is_valid_git_ref_name, validate_symlink_tree, SymlinkTreeError,
+    MAX_SYMLINK_HOPS,
+};
 pub use diff::{DiffBackendPolicy, DiffBackendUsed, DiffProvenance, DiffReport, RawDiffEntry};
 pub use error::GitError;
+pub use materialize::{is_lfs_pointer, is_path_within_root};
 pub use objects::{BoundedBlobCache, CommitSnapshot, PathBlobLookup, SnapshotPair};
 pub use oid::{is_valid_hex_oid, HashKind, Oid};
+pub use ops::{
+    meets_min_git_version, parse_git_major_minor, run_hardened_git, GitProbeResult,
+    HardenedGitOutput, MIN_GIT_MAJOR, MIN_GIT_MINOR,
+};
 pub use session::{validate_rev_arg, GitSession, RepoIdentity, RepoLimits};
 pub use walk::{RawTreeEntry, WalkStats, WalkedTree};
 

@@ -37,6 +37,21 @@ pub enum GitError {
     #[error("path violation: {0}")]
     PathViolation(String),
 
+    #[error("submodule rejected: {0}")]
+    SubmoduleRejected(String),
+
+    #[error("policy violation: {0}")]
+    PolicyViolation(String),
+
+    #[error("invalid ref name: {0}")]
+    InvalidRefName(String),
+
+    #[error("conditional ref update stale for {ref_name}: {detail}")]
+    RefStale { ref_name: String, detail: String },
+
+    #[error("git command failed: {0}")]
+    CommandFailed(String),
+
     #[error("budget exceeded for {resource}: observed {observed} > limit {limit}")]
     BudgetExceeded {
         resource: &'static str,
