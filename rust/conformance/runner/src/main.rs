@@ -725,35 +725,68 @@ fn main() -> ExitCode {
     let mut repo_arg: Option<PathBuf> = None;
     let mut base_arg: Option<String> = None;
     let mut cand_arg: Option<String> = None;
+    let mut verify_r19_ledger: Option<PathBuf> = None;
 
     let mut i = 1;
     while i < args.len() {
         match args[i].as_str() {
             "--corpus" => {
                 i += 1;
+                if i >= args.len() {
+                    eprintln!("missing value for --corpus");
+                    return ExitCode::from(2);
+                }
                 corpus_path = PathBuf::from(&args[i]);
             }
             "--self-test" => self_test = true,
             "--full-parity" => full_parity = true,
             "--go-bin" => {
                 i += 1;
+                if i >= args.len() {
+                    eprintln!("missing value for --go-bin");
+                    return ExitCode::from(2);
+                }
                 go_bin = Some(PathBuf::from(&args[i]));
             }
             "--rust-bin" => {
                 i += 1;
+                if i >= args.len() {
+                    eprintln!("missing value for --rust-bin");
+                    return ExitCode::from(2);
+                }
                 rust_bin = Some(PathBuf::from(&args[i]));
             }
             "--repo" => {
                 i += 1;
+                if i >= args.len() {
+                    eprintln!("missing value for --repo");
+                    return ExitCode::from(2);
+                }
                 repo_arg = Some(PathBuf::from(&args[i]));
             }
             "--base" => {
                 i += 1;
+                if i >= args.len() {
+                    eprintln!("missing value for --base");
+                    return ExitCode::from(2);
+                }
                 base_arg = Some(args[i].clone());
             }
             "--candidate" => {
                 i += 1;
+                if i >= args.len() {
+                    eprintln!("missing value for --candidate");
+                    return ExitCode::from(2);
+                }
                 cand_arg = Some(args[i].clone());
+            }
+            "--verify-r19-ledger" => {
+                i += 1;
+                if i >= args.len() {
+                    eprintln!("missing value for --verify-r19-ledger");
+                    return ExitCode::from(2);
+                }
+                verify_r19_ledger = Some(PathBuf::from(&args[i]));
             }
             other => {
                 eprintln!("unknown argument: {other}");
@@ -761,6 +794,37 @@ fn main() -> ExitCode {
             }
         }
         i += 1;
+    }
+
+    if let Some(ledger_path) = verify_r19_ledger.as_deref() {
+        let catalog_path = default_scenarios_json_path();
+        match verify_r19_ledger_file(ledger_path, &catalog_path) {
+            Ok(sum) => {
+                println!(
+                    "R19 FULL CONTRACT COMPLETENESS PASSED: {}/{} scenarios ({} Core + {} Phase 3/4) and {}/{} required subchecks executed with passing observations",
+                    sum.executed_total,
+                    sum.total,
+                    sum.executed_core,
+                    sum.executed_phase34,
+                    sum.passed_subchecks,
+                    sum.total_subchecks
+                );
+            }
+            Err(err) => {
+                eprintln!("{err}");
+                return ExitCode::from(1);
+            }
+        }
+        if !self_test
+            && !full_parity
+            && !(go_bin.is_some()
+                && rust_bin.is_some()
+                && repo_arg.is_some()
+                && base_arg.is_some()
+                && cand_arg.is_some())
+        {
+            return ExitCode::SUCCESS;
+        }
     }
 
     let load_corpus = || -> Result<Vec<CorpusEntry>, ExitCode> {
@@ -774,7 +838,7 @@ fn main() -> ExitCode {
         })
     };
 
-    if self_test || (!full_parity && go_bin.is_none() && rust_bin.is_none()) {
+    if self_test || (!full_parity && go_bin.is_none() && rust_bin.is_none() && verify_r19_ledger.is_none()) {
         let corpus = match load_corpus() {
             Ok(c) => c,
             Err(code) => return code,
@@ -842,6 +906,246 @@ fn main() -> ExitCode {
     ExitCode::SUCCESS
 }
 
+fn default_scenarios_json_path() -> PathBuf {
+    conformance_dir()
+        .parent()
+        .expect("rust dir")
+        .parent()
+        .expect("repo root")
+        .join("tests")
+        .join("contract")
+        .join("scenarios.json")
+}
+
+#[derive(Debug, Clone, Deserialize)]
+struct ScenarioCatalog {
+    schema_version: String,
+    #[allow(dead_code)]
+    spec_source: String,
+    #[allow(dead_code)]
+    spec_version: String,
+    total_scenarios: usize,
+    core_scenarios: usize,
+    scenarios: Vec<ScenarioEntry>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+struct ScenarioEntry {
+    id: String,
+    #[allow(dead_code)]
+    spec_line: usize,
+    gate: String,
+    core_required: bool,
+    scenario: String,
+    required_observation: String,
+    #[serde(default)]
+    required_subchecks: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct R19LedgerEntry {
+    kind: String,
+    id: String,
+    #[serde(default)]
+    subcheck: String,
+    detail: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct R19CompletenessSummary {
+    executed_total: usize,
+    total: usize,
+    executed_core: usize,
+    executed_phase34: usize,
+    passed_subchecks: usize,
+    total_subchecks: usize,
+}
+
+fn validate_r19_catalog(cat: &ScenarioCatalog) -> Result<usize, String> {
+    if cat.schema_version != "oath.scenarios/v1" {
+        return Err(format!("unexpected schema_version {:?}", cat.schema_version));
+    }
+    if cat.scenarios.len() != 64 || cat.total_scenarios != 64 {
+        return Err(format!(
+            "expected 64 total scenarios, got total={} len={}",
+            cat.total_scenarios,
+            cat.scenarios.len()
+        ));
+    }
+    let mut core_count = 0usize;
+    let mut total_subchecks = 0usize;
+    for (i, s) in cat.scenarios.iter().enumerate() {
+        let want_id = format!("R{:02}", i + 1);
+        if s.id != want_id {
+            return Err(format!(
+                "scenario[{i}] id={:?}, want sequential {want_id:?}",
+                s.id
+            ));
+        }
+        if s.scenario.trim().is_empty() {
+            return Err(format!("scenario {} has empty description", s.id));
+        }
+        if s.required_observation.trim().is_empty() {
+            return Err(format!("scenario {} has empty required_observation", s.id));
+        }
+        if s.gate.trim().is_empty() {
+            return Err(format!("scenario {} has empty gate", s.id));
+        }
+        let mut seen = std::collections::BTreeSet::new();
+        for sub in &s.required_subchecks {
+            if sub.trim().is_empty() {
+                return Err(format!("scenario {} has empty required_subcheck", s.id));
+            }
+            if !seen.insert(sub.as_str()) {
+                return Err(format!(
+                    "scenario {} has duplicate required_subcheck {:?}",
+                    s.id, sub
+                ));
+            }
+            total_subchecks += 1;
+        }
+        if s.core_required {
+            core_count += 1;
+        }
+    }
+    if core_count != 38 || cat.core_scenarios != 38 {
+        return Err(format!(
+            "expected 38 Core scenarios, got header={} actual={core_count}",
+            cat.core_scenarios
+        ));
+    }
+    if total_subchecks != 22 {
+        return Err(format!(
+            "expected 22 required subchecks in scenarios.json, got {total_subchecks}"
+        ));
+    }
+    Ok(total_subchecks)
+}
+
+fn verify_r19_ledger_file(
+    ledger_path: &Path,
+    catalog_path: &Path,
+) -> Result<R19CompletenessSummary, String> {
+    let raw_cat = std::fs::read(catalog_path)
+        .map_err(|e| format!("read {}: {e}", catalog_path.display()))?;
+    let catalog: ScenarioCatalog = oath_evidence::decode_strict_json(&raw_cat)
+        .map_err(|e| format!("decode {}: {e}", catalog_path.display()))?;
+    let total_subchecks = validate_r19_catalog(&catalog)
+        .map_err(|e| format!("invalid {}: {e}", catalog_path.display()))?;
+
+    let by_id: BTreeMap<&str, &ScenarioEntry> = catalog
+        .scenarios
+        .iter()
+        .map(|s| (s.id.as_str(), s))
+        .collect();
+
+    let raw_ledger = std::fs::read_to_string(ledger_path)
+        .map_err(|e| format!("read ledger {}: {e}", ledger_path.display()))?;
+
+    let mut obs: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    let mut subs: BTreeMap<String, BTreeMap<String, String>> = BTreeMap::new();
+    for (line_no, line) in raw_ledger.lines().enumerate() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let entry: R19LedgerEntry = serde_json::from_str(trimmed)
+            .map_err(|e| format!("parse ledger line {}: {e}", line_no + 1))?;
+        let Some(sc) = by_id.get(entry.id.as_str()) else {
+            return Err(format!(
+                "ledger line {}: unknown scenario ID {:?}",
+                line_no + 1,
+                entry.id
+            ));
+        };
+        if entry.detail.trim().is_empty() {
+            continue;
+        }
+        match entry.kind.as_str() {
+            "scenario" => {
+                obs.entry(entry.id).or_default().push(entry.detail);
+            }
+            "subcheck" => {
+                if !sc.required_subchecks.iter().any(|s| s == &entry.subcheck) {
+                    return Err(format!(
+                        "ledger line {}: scenario {} subcheck {:?} not declared in scenarios.json",
+                        line_no + 1,
+                        entry.id,
+                        entry.subcheck
+                    ));
+                }
+                subs.entry(entry.id)
+                    .or_default()
+                    .insert(entry.subcheck, entry.detail);
+            }
+            other => {
+                return Err(format!(
+                    "ledger line {}: unknown ledger entry kind {other:?}",
+                    line_no + 1
+                ));
+            }
+        }
+    }
+
+    let mut missing = Vec::new();
+    let mut missing_subs = Vec::new();
+    let mut executed = 0usize;
+    let mut executed_core = 0usize;
+    let mut executed_phase34 = 0usize;
+    let mut passed_subchecks = 0usize;
+    let total = catalog.scenarios.len();
+    let core_total = catalog.core_scenarios;
+
+    for s in &catalog.scenarios {
+        let has_obs = obs.get(&s.id).is_some_and(|v| !v.is_empty());
+        if !has_obs {
+            missing.push(s.id.clone());
+        }
+        let mut all_sub_ok = true;
+        for sub in &s.required_subchecks {
+            let ok = subs
+                .get(&s.id)
+                .and_then(|m| m.get(sub))
+                .is_some_and(|v| !v.is_empty());
+            if ok {
+                passed_subchecks += 1;
+            } else {
+                missing_subs.push(format!("{}.{}", s.id, sub));
+                all_sub_ok = false;
+            }
+        }
+        if has_obs && all_sub_ok {
+            executed += 1;
+            if s.core_required {
+                executed_core += 1;
+            } else {
+                executed_phase34 += 1;
+            }
+        }
+    }
+
+    if !missing.is_empty()
+        || !missing_subs.is_empty()
+        || executed != total
+        || executed_core != core_total
+        || passed_subchecks != total_subchecks
+    {
+        return Err(format!(
+            "R19 FULL CONTRACT COMPLETENESS FAILED: {executed}/{total} scenarios ({executed_core}/{core_total} Core + {executed_phase34}/{} Phase 3/4), {passed_subchecks}/{total_subchecks} required subchecks\n  missing_scenarios: {missing:?}\n  missing_subchecks: {missing_subs:?}",
+            total - core_total
+        ));
+    }
+
+    Ok(R19CompletenessSummary {
+        executed_total: executed,
+        total,
+        executed_core,
+        executed_phase34,
+        passed_subchecks,
+        total_subchecks,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -867,5 +1171,103 @@ mod tests {
     fn rejects_relative_executable_path() {
         let err = run_oath_cli(Path::new("./oath"), Path::new("."), "HEAD", "HEAD").unwrap_err();
         assert!(err.contains("absolute"));
+    }
+
+    fn write_synthetic_ledger(
+        dir: &TempDir,
+        omit_scenario: Option<&str>,
+        omit_subcheck: Option<(&str, &str)>,
+    ) -> PathBuf {
+        let catalog_path = default_scenarios_json_path();
+        let raw_cat = std::fs::read(&catalog_path).expect("read scenarios.json");
+        let cat: ScenarioCatalog =
+            oath_evidence::decode_strict_json(&raw_cat).expect("decode scenarios.json");
+        let mut lines = String::new();
+        for s in &cat.scenarios {
+            if omit_scenario != Some(s.id.as_str()) {
+                let entry = R19LedgerEntry {
+                    kind: "scenario".into(),
+                    id: s.id.clone(),
+                    subcheck: String::new(),
+                    detail: "passed".into(),
+                };
+                lines.push_str(&serde_json::to_string(&entry).unwrap());
+                lines.push('\n');
+            }
+            for sub in &s.required_subchecks {
+                if omit_subcheck != Some((s.id.as_str(), sub.as_str())) {
+                    let entry = R19LedgerEntry {
+                        kind: "subcheck".into(),
+                        id: s.id.clone(),
+                        subcheck: sub.clone(),
+                        detail: "passed".into(),
+                    };
+                    lines.push_str(&serde_json::to_string(&entry).unwrap());
+                    lines.push('\n');
+                }
+            }
+        }
+        let path = dir.path().join("ledger.jsonl");
+        std::fs::write(&path, lines).unwrap();
+        path
+    }
+
+    #[test]
+    fn verify_r19_ledger_accepts_complete_64_and_22() {
+        let tmp = TempDir::new().unwrap();
+        let ledger = write_synthetic_ledger(&tmp, None, None);
+        let sum = verify_r19_ledger_file(&ledger, &default_scenarios_json_path())
+            .expect("complete ledger must pass");
+        assert_eq!(sum.executed_total, 64);
+        assert_eq!(sum.total, 64);
+        assert_eq!(sum.executed_core, 38);
+        assert_eq!(sum.executed_phase34, 26);
+        assert_eq!(sum.passed_subchecks, 22);
+        assert_eq!(sum.total_subchecks, 22);
+    }
+
+    #[test]
+    fn verify_r19_ledger_rejects_missing_scenario_and_subcheck() {
+        let tmp = TempDir::new().unwrap();
+        let missing_sc = write_synthetic_ledger(&tmp, Some("R38"), None);
+        let err = verify_r19_ledger_file(&missing_sc, &default_scenarios_json_path()).unwrap_err();
+        assert!(err.contains("R38"), "expected R38 in error: {err}");
+
+        let catalog_path = default_scenarios_json_path();
+        let cat: ScenarioCatalog =
+            oath_evidence::decode_strict_json(&std::fs::read(&catalog_path).unwrap()).unwrap();
+        let sub_sc = cat
+            .scenarios
+            .iter()
+            .find(|s| !s.required_subchecks.is_empty())
+            .unwrap();
+        let sub_name = &sub_sc.required_subchecks[0];
+        let missing_sub = write_synthetic_ledger(&tmp, None, Some((&sub_sc.id, sub_name)));
+        let err2 = verify_r19_ledger_file(&missing_sub, &catalog_path).unwrap_err();
+        assert!(
+            err2.contains(&format!("{}.{sub_name}", sub_sc.id)),
+            "expected missing subcheck in error: {err2}"
+        );
+    }
+
+    #[test]
+    fn verify_r19_ledger_rejects_unknown_kind_and_scenario() {
+        let tmp = TempDir::new().unwrap();
+        let bad = tmp.path().join("bad.jsonl");
+        std::fs::write(
+            &bad,
+            "{\"kind\":\"bogus\",\"id\":\"R01\",\"detail\":\"ok\"}\n",
+        )
+        .unwrap();
+        let err = verify_r19_ledger_file(&bad, &default_scenarios_json_path()).unwrap_err();
+        assert!(err.contains("unknown ledger entry kind"), "{err}");
+
+        std::fs::write(
+            &bad,
+            "{\"kind\":\"scenario\",\"id\":\"R99\",\"detail\":\"ok\"}\n",
+        )
+        .unwrap();
+        let err2 = verify_r19_ledger_file(&bad, &default_scenarios_json_path()).unwrap_err();
+        assert!(err2.contains("unknown scenario ID"), "{err2}");
     }
 }

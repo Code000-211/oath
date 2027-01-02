@@ -134,6 +134,7 @@ pub struct CheckpointRecord {
     pub deleted_paths: Vec<String>,
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub metadata_digest: String,
+    #[serde(with = "oath_core::types::rfc3339_nano")]
     pub captured_at: DateTime<Utc>,
     #[serde(default, skip_serializing_if = "is_false")]
     pub index_contended: bool,

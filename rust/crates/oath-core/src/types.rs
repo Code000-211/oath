@@ -894,6 +894,7 @@ pub struct GateEvaluation {
     pub findings: Option<Vec<DiagnosticFinding>>,
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub audit_record_digest: String,
+    #[serde(with = "rfc3339_nano")]
     pub evaluated_at: DateTime<Utc>,
 }
 
@@ -958,8 +959,9 @@ pub struct AssignmentRecord {
     pub successor_revision: Option<Counter>,
     #[serde(default, skip_serializing_if = "is_false")]
     pub revoked: bool,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(default, skip_serializing_if = "Option::is_none", with = "rfc3339_nano_opt")]
     pub expires_at: Option<DateTime<Utc>>,
+    #[serde(with = "rfc3339_nano")]
     pub recorded_at: DateTime<Utc>,
 }
 
@@ -1033,9 +1035,10 @@ pub struct AdmissionReceipt {
     pub waiver_refs: Option<Vec<String>>,
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub revocation_check_digest: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(default, skip_serializing_if = "Option::is_none", with = "rfc3339_nano_opt")]
     pub expires_at: Option<DateTime<Utc>>,
     pub status: GateStatus,
+    #[serde(with = "rfc3339_nano")]
     pub issued_at: DateTime<Utc>,
 }
 
@@ -1083,12 +1086,64 @@ pub struct Waiver {
     pub personal_proof_ref: String,
     #[serde(default, skip_serializing_if = "opt_vec_is_empty")]
     pub quorum_signers: Option<Vec<String>>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(default, skip_serializing_if = "Option::is_none", with = "rfc3339_nano_opt")]
     pub expires_at: Option<DateTime<Utc>>,
     #[serde(default)]
     pub one_use: bool,
     #[serde(default)]
     pub distinct_from_meaning: bool,
+}
+
+/// Formats a UTC `DateTime` identically to Go's `time.RFC3339Nano` (trims ALL trailing
+/// fractional-second zeros and omits the decimal point when subsec nanos == 0).
+pub fn format_go_rfc3339_nano(dt: &DateTime<Utc>) -> String {
+    let base = dt.format("%Y-%m-%dT%H:%M:%S");
+    let nanos = dt.timestamp_subsec_nanos() % 1_000_000_000;
+    if nanos == 0 {
+        format!("{base}Z")
+    } else {
+        let frac = format!("{nanos:09}");
+        let trimmed = frac.trim_end_matches('0');
+        format!("{base}.{trimmed}Z")
+    }
+}
+
+/// Serde adapter matching Go's `time.Time` (`time.RFC3339Nano` with all trailing zeros trimmed).
+pub mod rfc3339_nano {
+    use super::format_go_rfc3339_nano;
+    use chrono::{DateTime, Utc};
+    use serde::{Deserialize, Deserializer, Serializer};
+
+    pub fn serialize<S: Serializer>(dt: &DateTime<Utc>, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_str(&format_go_rfc3339_nano(dt))
+    }
+
+    pub fn deserialize<'de, D: Deserializer<'de>>(deserializer: D) -> Result<DateTime<Utc>, D::Error> {
+        DateTime::<Utc>::deserialize(deserializer)
+    }
+}
+
+/// Serde adapter for `Option<DateTime<Utc>>` matching Go's `*time.Time` (`time.RFC3339Nano`).
+pub mod rfc3339_nano_opt {
+    use super::format_go_rfc3339_nano;
+    use chrono::{DateTime, Utc};
+    use serde::{Deserialize, Deserializer, Serializer};
+
+    pub fn serialize<S: Serializer>(
+        dt: &Option<DateTime<Utc>>,
+        serializer: S,
+    ) -> Result<S::Ok, S::Error> {
+        match dt {
+            Some(v) => serializer.serialize_str(&format_go_rfc3339_nano(v)),
+            None => serializer.serialize_none(),
+        }
+    }
+
+    pub fn deserialize<'de, D: Deserializer<'de>>(
+        deserializer: D,
+    ) -> Result<Option<DateTime<Utc>>, D::Error> {
+        Option::<DateTime<Utc>>::deserialize(deserializer)
+    }
 }
 
 /// Standard in-toto Statement v1 subject entry.
@@ -1164,6 +1219,7 @@ pub struct AuditRecord {
     pub reason_code: String,
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub stored_path: String,
+    #[serde(with = "rfc3339_nano")]
     pub created_at: DateTime<Utc>,
 }
 
@@ -1188,30 +1244,31 @@ pub struct SignerIdentity {
 }
 
 /// Positive and negative controls for mandatory oracle qualification (R02, R18, R24).
+/// Matches Go's untagged `pkg/oath.OracleControl` struct (exact PascalCase keys, no omitempty).
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct OracleControl {
-    #[serde(default)]
+    #[serde(rename = "OracleID", default)]
     pub oracle_id: String,
-    #[serde(default)]
+    #[serde(rename = "GoodWitnessPassed", default)]
     pub good_witness_passed: bool,
-    #[serde(default, skip_serializing_if = "String::is_empty")]
+    #[serde(rename = "GoodWitnessError", default)]
     pub good_witness_error: String,
-    #[serde(default)]
+    #[serde(rename = "BadVariantPassed", default)]
     pub bad_variant_passed: bool,
-    #[serde(default, skip_serializing_if = "String::is_empty")]
+    #[serde(rename = "BadVariantFailReason", default)]
     pub bad_variant_fail_reason: String,
-    #[serde(default, skip_serializing_if = "String::is_empty")]
+    #[serde(rename = "ExpectedFailReason", default)]
     pub expected_fail_reason: String,
-    #[serde(default, skip_serializing_if = "String::is_empty")]
+    #[serde(rename = "BadVariantError", default)]
     pub bad_variant_error: String,
-    #[serde(default)]
+    #[serde(rename = "PremisesSatisfiable", default)]
     pub premises_satisfiable: bool,
-    #[serde(default)]
+    #[serde(rename = "EmptyDomainApproved", default)]
     pub empty_domain_approved: bool,
-    #[serde(default)]
+    #[serde(rename = "ExposedToAgent", default)]
     pub exposed_to_agent: bool,
-    #[serde(default)]
+    #[serde(rename = "IsHeldOut", default)]
     pub is_held_out: bool,
 }
 
