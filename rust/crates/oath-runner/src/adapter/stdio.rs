@@ -256,17 +256,29 @@ impl Adapter {
             cmd.current_dir(wd);
         }
 
-        let mut child = match cmd.spawn() {
-            Ok(c) => c,
-            Err(e) => {
-                res.stream_error = format!("execute stdio verifier: {e}");
-                let err = OathError::gate(
-                    GateStatus::Inconclusive,
-                    REASON_INCOMPLETE_EXECUTION,
-                    res.stream_error.clone(),
-                    false,
-                );
-                return (res, Err(err));
+        // Bounded retry on Linux ETXTBSY: concurrent fork()+execve() in another thread
+        // of the same process can transiently hold an inherited writable FD to the
+        // freshly staged 0500 executable before its own O_CLOEXEC exec completes.
+        let mut child = {
+            let mut attempt = 0u32;
+            loop {
+                match cmd.spawn() {
+                    Ok(c) => break c,
+                    Err(e) if e.raw_os_error() == Some(libc::ETXTBSY) && attempt < 8 => {
+                        attempt += 1;
+                        thread::sleep(Duration::from_millis(5 * u64::from(attempt)));
+                    }
+                    Err(e) => {
+                        res.stream_error = format!("execute stdio verifier: {e}");
+                        let err = OathError::gate(
+                            GateStatus::Inconclusive,
+                            REASON_INCOMPLETE_EXECUTION,
+                            res.stream_error.clone(),
+                            false,
+                        );
+                        return (res, Err(err));
+                    }
+                }
             }
         };
 
