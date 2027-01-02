@@ -1,11 +1,13 @@
 //! Read-only Git object, tree traversal, and controlled diff backend for Oath.
 
+pub mod diff;
 pub mod error;
 pub mod objects;
 pub mod oid;
 pub mod session;
 pub mod walk;
 
+pub use diff::{DiffBackendPolicy, DiffBackendUsed, DiffProvenance, DiffReport, RawDiffEntry};
 pub use error::GitError;
 pub use objects::{BoundedBlobCache, CommitSnapshot, PathBlobLookup, SnapshotPair};
 pub use oid::{is_valid_hex_oid, HashKind, Oid};
