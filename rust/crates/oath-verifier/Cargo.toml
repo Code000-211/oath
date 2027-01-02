@@ -1,0 +1,21 @@
+[package]
+name = "oath-verifier"
+version.workspace = true
+edition.workspace = true
+description = "Tier-2 bwrap hermetic sandbox attestation supervisor and Tier-3 held-out evaluation controller"
+
+[dependencies]
+base64.workspace = true
+chrono.workspace = true
+ed25519-dalek.workspace = true
+git-core = { path = "../git-core" }
+hex.workspace = true
+libc.workspace = true
+oath-core = { path = "../oath-core" }
+oath-evidence = { path = "../oath-evidence" }
+oath-runner = { path = "../oath-runner" }
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+tempfile.workspace = true
+thiserror.workspace = true

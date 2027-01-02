@@ -2,7 +2,7 @@
 name = "oath-conformance"
 version.workspace = true
 edition.workspace = true
-description = "Conformance & Go-vs-Rust parity runner for Oath migration"
+description = "Conformance, R01-R64 contract registry, and Go-vs-Rust parity runner for Oath"
 
 [[bin]]
 name = "oath-conformance"
@@ -10,9 +10,17 @@ path = "src/main.rs"
 
 [dependencies]
 base64.workspace = true
+chrono.workspace = true
+ed25519-dalek.workspace = true
 git-core = { path = "../../crates/git-core" }
 hex.workspace = true
+oath-cli = { path = "../../crates/oath-cli" }
 oath-core = { path = "../../crates/oath-core" }
+oath-evidence = { path = "../../crates/oath-evidence" }
+oath-gate = { path = "../../crates/oath-gate" }
+oath-publish = { path = "../../crates/oath-publish" }
+oath-runner = { path = "../../crates/oath-runner" }
+oath-verifier = { path = "../../crates/oath-verifier" }
 serde.workspace = true
 serde_json.workspace = true
 sha2.workspace = true

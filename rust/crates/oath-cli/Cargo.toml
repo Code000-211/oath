@@ -2,17 +2,32 @@
 name = "oath-cli"
 version.workspace = true
 edition.workspace = true
-description = "Standalone Oath CLI binary (oath / git-oath)"
+description = "Standalone Oath CLI binary (oath / git-oath) and oath-bench"
 
 [[bin]]
 name = "oath"
 path = "src/main.rs"
 
+[[bin]]
+name = "oath-bench"
+path = "src/bin/oath_bench.rs"
+
 [dependencies]
+base64.workspace = true
+chrono.workspace = true
+ed25519-dalek.workspace = true
 git-core = { path = "../git-core" }
+hex.workspace = true
 oath-core = { path = "../oath-core" }
+oath-evidence = { path = "../oath-evidence" }
+oath-gate = { path = "../oath-gate" }
+oath-publish = { path = "../oath-publish" }
+oath-runner = { path = "../oath-runner" }
+oath-verifier = { path = "../oath-verifier" }
 serde.workspace = true
 serde_json.workspace = true
+sha2.workspace = true
+tempfile.workspace = true
 
 [dev-dependencies]
 tempfile.workspace = true

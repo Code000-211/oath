@@ -1,0 +1,20 @@
+[package]
+name = "oath-publish"
+version.workspace = true
+edition.workspace = true
+description = "Write-once admission receipt binding, atomic push, GitHub/Forgejo publishers, attempt checkpoints, Mode C swarmwriter, and speculation"
+
+[dependencies]
+base64.workspace = true
+chrono.workspace = true
+git-core = { path = "../git-core" }
+hex.workspace = true
+oath-core = { path = "../oath-core" }
+oath-evidence = { path = "../oath-evidence" }
+oath-gate = { path = "../oath-gate" }
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+tempfile.workspace = true
+thiserror.workspace = true
+ureq.workspace = true

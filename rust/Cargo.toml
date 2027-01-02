@@ -3,6 +3,11 @@ resolver = "2"
 members = [
     "crates/git-core",
     "crates/oath-core",
+    "crates/oath-evidence",
+    "crates/oath-runner",
+    "crates/oath-verifier",
+    "crates/oath-gate",
+    "crates/oath-publish",
     "crates/oath-cli",
     "conformance/runner",
 ]
@@ -14,12 +19,21 @@ license = "MIT OR Apache-2.0"
 
 [workspace.dependencies]
 base64 = "0.22"
+chrono = { version = "0.4", features = ["serde"] }
+ed25519-dalek = { version = "2", features = ["rand_core", "pkcs8", "pem"] }
 gix = { version = "=0.91.0", default-features = false, features = ["sha1", "sha256"] }
 hex = "0.4"
+libc = "0.2"
+num-bigint = "0.4"
+num-traits = "0.2"
+quick-xml = "0.37"
+rand = "0.8"
 regex = "1"
 ryu = "1"
 serde = { version = "1", features = ["derive"] }
-serde_json = { version = "1", features = ["preserve_order"] }
+serde_json = { version = "1", features = ["preserve_order", "raw_value"] }
 sha2 = "0.10"
 tempfile = "3"
 thiserror = "2"
+toml = "0.8"
+ureq = { version = "2", default-features = false, features = ["tls", "json"] }

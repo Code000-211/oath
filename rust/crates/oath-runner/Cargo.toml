@@ -1,0 +1,21 @@
+[package]
+name = "oath-runner"
+version.workspace = true
+edition.workspace = true
+description = "Multi-language test adapters, independent supervisor, scheduler, signed result cache, multi-group execution, and provenance"
+
+[dependencies]
+base64.workspace = true
+chrono.workspace = true
+git-core = { path = "../git-core" }
+hex.workspace = true
+libc.workspace = true
+oath-core = { path = "../oath-core" }
+oath-evidence = { path = "../oath-evidence" }
+quick-xml.workspace = true
+regex.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+tempfile.workspace = true
+thiserror.workspace = true
