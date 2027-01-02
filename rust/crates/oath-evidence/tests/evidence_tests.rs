@@ -1,42 +1,56 @@
 #![recursion_limit = "256"]
 
+#[cfg(feature = "signing")]
 use base64::engine::general_purpose::STANDARD as BASE64_STD;
+#[cfg(feature = "signing")]
 use base64::Engine;
 use chrono::{DateTime, Duration, TimeZone, Utc};
+#[cfg(feature = "signing")]
 use ed25519_dalek::pkcs8::EncodePrivateKey;
+#[cfg(feature = "signing")]
 use oath_core::{
-    AdmissionReceipt, AuthoritativeView, CaseOutcomeStatus, Counter, DSSEEnvelope, DSSESignature,
-    DesignOutcomePayload, DiagnosticFinding, DomainVerdict, GateEvaluation, GateStatus,
-    InTotoStatement, InTotoSubject, Inventory, InventoryCase, IsolationProperties, IsolationTier,
-    NullableError, ObservedCase, OpenDecision, OpenObligation, Policy, SignerIdentity,
-    SubjectKind, VerifierOutcome, Waiver, DSSE_PAYLOAD_TYPE_IN_TOTO, IN_TOTO_STATEMENT_TYPE_V1,
-    MAX_PEER_WITNESS_BYTES, PREDICATE_TYPE_ADMISSION, PREDICATE_TYPE_VERIFIER_OUTCOME,
-    PREDICATE_TYPE_WAIVER, REASON_BUILD_FAILED, REASON_CONTROL_CHANGE_UNAPPROVED,
-    REASON_DUPLICATE_JSON_KEY, REASON_ESCAPING_SYMLINK_OR_COLLISION, REASON_HARD_FLOOR_VIOLATION,
+    DSSEEnvelope, DSSESignature, InTotoStatement, InTotoSubject, DSSE_PAYLOAD_TYPE_IN_TOTO,
+    IN_TOTO_STATEMENT_TYPE_V1, PREDICATE_TYPE_ADMISSION, PREDICATE_TYPE_VERIFIER_OUTCOME,
+    PREDICATE_TYPE_WAIVER, SSHSIG_NAMESPACE_ADMISSION, SSHSIG_NAMESPACE_VERIFIER,
+    SSHSIG_NAMESPACE_WAIVER,
+};
+use oath_core::{
+    AdmissionReceipt, AuthoritativeView, CaseOutcomeStatus, Counter, DesignOutcomePayload,
+    DiagnosticFinding, DomainVerdict, GateEvaluation, GateStatus, Inventory, InventoryCase,
+    IsolationProperties, IsolationTier, NullableError, ObservedCase, OpenDecision, OpenObligation,
+    Policy, SignerIdentity, SubjectKind, VerifierOutcome, Waiver, MAX_PEER_WITNESS_BYTES,
+    REASON_BUILD_FAILED, REASON_CONTROL_CHANGE_UNAPPROVED, REASON_DUPLICATE_JSON_KEY,
+    REASON_ESCAPING_SYMLINK_OR_COLLISION, REASON_HARD_FLOOR_VIOLATION,
     REASON_INVALID_SIGNATURE_OR_SCHEMA, REASON_MISSING_EXECUTION_ERROR_FIELD,
     REASON_OBSERVABLE_INPUTS_MISMATCH, REASON_POLICY_VIOLATION,
     REASON_PROHIBITED_CONTROL_MUTATION, REASON_REQUIRED_CASE_FAILED, REASON_SALT_MISMATCH,
     REASON_SPEC_MISMATCH, REASON_SUBJECT_KIND_MISMATCH, REASON_WAIVER_EXPIRED,
     REASON_WAIVER_INVALID, SCHEMA_VERSION_ADMISSION, SCHEMA_VERSION_GATE_EVALUATION,
     SCHEMA_VERSION_SOURCE_MANIFEST, SCHEMA_VERSION_VERIFIER_OUTCOME, SCHEMA_VERSION_WAIVER,
-    SSHSIG_NAMESPACE_ADMISSION, SSHSIG_NAMESPACE_VERIFIER, SSHSIG_NAMESPACE_WAIVER,
 };
 use oath_evidence::jcs::sha256_hex;
+#[cfg(feature = "signing")]
 use oath_evidence::{
-    add_statement_signature, audit_id_from_digest, build_audit_record, dsse_pae,
-    format_allowed_signers_lines, generate_ed25519_keypair, load_ed25519_private_key,
-    parse_allowed_signers, parse_openssh_public_key, read_audit_record, read_private_json_file,
-    sanitize_gate_evaluation, sanitize_peer_finding, sign_admission_receipt_envelope,
-    sign_sshsig, sign_statement, validate_admission_receipt, validate_audit_dir_path,
-    validate_gate_evaluation, validate_verifier_outcome, validate_waiver,
-    validate_waiver_crypto_context, verify_admission_receipt_envelope, verify_envelope,
-    verify_envelope_quorum, verify_sshsig, write_audit_entry, write_private_json_file,
+    add_statement_signature, dsse_pae, format_allowed_signers_lines, generate_ed25519_keypair,
+    load_ed25519_private_key, parse_allowed_signers, parse_openssh_public_key,
+    sign_admission_receipt_envelope, sign_sshsig, sign_statement,
+    verify_admission_receipt_envelope, verify_envelope, verify_envelope_quorum, verify_sshsig,
+};
+use oath_evidence::{
+    audit_id_from_digest, build_audit_record, read_audit_record, read_private_json_file,
+    sanitize_gate_evaluation, sanitize_peer_finding, validate_admission_receipt,
+    validate_audit_dir_path, validate_gate_evaluation, validate_verifier_outcome, validate_waiver,
+    validate_waiver_crypto_context, write_audit_entry, write_private_json_file,
     DEFAULT_AUDIT_RETENTION, DEFAULT_MAX_AUDIT_BYTES,
 };
-use serde_json::{json, value::RawValue, Value};
+#[cfg(feature = "signing")]
+use serde_json::value::RawValue;
+use serde_json::{json, Value};
+#[cfg(feature = "signing")]
 use std::collections::BTreeMap;
 use std::fs;
 use std::os::unix::fs::PermissionsExt;
+#[cfg(feature = "signing")]
 use std::process::Command;
 
 fn assert_reason_code<T: std::fmt::Debug>(
@@ -52,10 +66,12 @@ fn assert_reason_code<T: std::fmt::Debug>(
     }
 }
 
+#[cfg(feature = "signing")]
 fn test_subject_digest() -> String {
     "a".repeat(64)
 }
 
+#[cfg(feature = "signing")]
 fn test_statement(pred_type: &str, pred_json: &str) -> InTotoStatement {
     let mut digest = BTreeMap::new();
     digest.insert("sha256".to_string(), test_subject_digest());
@@ -141,6 +157,7 @@ fn base_design_outcome_value() -> Value {
     v
 }
 
+#[cfg(feature = "signing")]
 #[test]
 fn test_sshsig_roundtrip_and_negative_cases() {
     let (pub_key, priv_key, pub_line) = generate_ed25519_keypair();
@@ -200,6 +217,7 @@ fn test_sshsig_roundtrip_and_negative_cases() {
     assert!(sign_sshsig(&priv_key, "", msg).is_err());
 }
 
+#[cfg(feature = "signing")]
 #[test]
 fn test_load_ed25519_private_key_security_p2_01() {
     let tmp = tempfile::tempdir().unwrap();
@@ -265,6 +283,7 @@ fn test_load_ed25519_private_key_security_p2_01() {
     );
 }
 
+#[cfg(feature = "signing")]
 #[test]
 fn test_parse_and_format_allowed_signers() {
     let (_, _, pub1) = generate_ed25519_keypair();
@@ -314,6 +333,7 @@ fn test_parse_and_format_allowed_signers() {
     assert!(parse_allowed_signers(wild_ns.as_bytes()).is_err());
 }
 
+#[cfg(feature = "signing")]
 #[test]
 fn test_sshsig_interop_with_openssh_keygen() {
     if Command::new("ssh-keygen").arg("-?").output().is_err() {
@@ -396,6 +416,7 @@ fn test_sshsig_interop_with_openssh_keygen() {
     verify_sshsig(&rs_sig, &rs_pub, SSHSIG_NAMESPACE_ADMISSION, msg).unwrap();
 }
 
+#[cfg(feature = "signing")]
 #[test]
 fn test_dsse_sign_and_verify_envelope() {
     let (_, priv_verifier, pub_verifier) = generate_ed25519_keypair();
@@ -710,42 +731,9 @@ fn sample_admission_receipt() -> AdmissionReceipt {
 }
 
 #[test]
-fn test_validate_admission_receipt_gate_eval_and_envelope() {
+fn test_validate_admission_receipt_gate_eval() {
     let rec = sample_admission_receipt();
     validate_admission_receipt(&serde_json::to_vec(&rec).unwrap()).unwrap();
-
-    // Sign + verify admission receipt envelope.
-    let (_, priv_pub, pub_line) = generate_ed25519_keypair();
-    let (_, priv_agent, agent_line) = generate_ed25519_keypair();
-    let allowed = parse_allowed_signers(
-        format!("pub@ci,role=publisher {pub_line}\nbot@ci,role=agent {agent_line}\n").as_bytes(),
-    )
-    .unwrap();
-    let env = sign_admission_receipt_envelope(&rec, "", &priv_pub).unwrap();
-    let (got_rec, got_signer) = verify_admission_receipt_envelope(&env, &allowed).unwrap();
-    assert_eq!(got_rec.project_id, rec.project_id);
-    assert_eq!(got_signer.principal, "pub@ci");
-
-    // Agent cannot sign admission receipt.
-    let bad_env = sign_admission_receipt_envelope(&rec, "", &priv_agent).unwrap();
-    assert_reason_code(
-        verify_admission_receipt_envelope(&bad_env, &allowed),
-        REASON_INVALID_SIGNATURE_OR_SCHEMA,
-    );
-
-    // Mismatched subject digest rejected.
-    let mut bad_subj_stmt = test_statement(
-        PREDICATE_TYPE_ADMISSION,
-        &serde_json::to_string(&rec).unwrap(),
-    );
-    bad_subj_stmt.subject[0]
-        .digest
-        .insert("sha256".to_string(), "f".repeat(64));
-    let forged_env = sign_statement(&bad_subj_stmt, SSHSIG_NAMESPACE_ADMISSION, "", &priv_pub).unwrap();
-    assert_reason_code(
-        verify_admission_receipt_envelope(&forged_env, &allowed),
-        REASON_INVALID_SIGNATURE_OR_SCHEMA,
-    );
 
     // Mismatched spec digest.
     let mut bad_spec = rec.clone();
@@ -799,6 +787,45 @@ fn test_validate_admission_receipt_gate_eval_and_envelope() {
     bad_ev.status = GateStatus::Eligible;
     assert_reason_code(
         validate_gate_evaluation(&serde_json::to_vec(&bad_ev).unwrap()),
+        REASON_INVALID_SIGNATURE_OR_SCHEMA,
+    );
+}
+
+#[cfg(feature = "signing")]
+#[test]
+fn test_validate_admission_receipt_envelope_sign_and_verify() {
+    let rec = sample_admission_receipt();
+    // Sign + verify admission receipt envelope.
+    let (_, priv_pub, pub_line) = generate_ed25519_keypair();
+    let (_, priv_agent, agent_line) = generate_ed25519_keypair();
+    let allowed = parse_allowed_signers(
+        format!("pub@ci,role=publisher {pub_line}\nbot@ci,role=agent {agent_line}\n").as_bytes(),
+    )
+    .unwrap();
+    let env = sign_admission_receipt_envelope(&rec, "", &priv_pub).unwrap();
+    let (got_rec, got_signer) = verify_admission_receipt_envelope(&env, &allowed).unwrap();
+    assert_eq!(got_rec.project_id, rec.project_id);
+    assert_eq!(got_signer.principal, "pub@ci");
+
+    // Agent cannot sign admission receipt.
+    let bad_env = sign_admission_receipt_envelope(&rec, "", &priv_agent).unwrap();
+    assert_reason_code(
+        verify_admission_receipt_envelope(&bad_env, &allowed),
+        REASON_INVALID_SIGNATURE_OR_SCHEMA,
+    );
+
+    // Mismatched subject digest rejected.
+    let mut bad_subj_stmt = test_statement(
+        PREDICATE_TYPE_ADMISSION,
+        &serde_json::to_string(&rec).unwrap(),
+    );
+    bad_subj_stmt.subject[0]
+        .digest
+        .insert("sha256".to_string(), "f".repeat(64));
+    let forged_env =
+        sign_statement(&bad_subj_stmt, SSHSIG_NAMESPACE_ADMISSION, "", &priv_pub).unwrap();
+    assert_reason_code(
+        verify_admission_receipt_envelope(&forged_env, &allowed),
         REASON_INVALID_SIGNATURE_OR_SCHEMA,
     );
 }
@@ -1021,7 +1048,11 @@ fn test_neon_security_regressions_receipt() {
         validate_verifier_outcome(wrong_case.as_bytes(), "salt-v1", &obs),
         REASON_INVALID_SIGNATURE_OR_SCHEMA,
     );
+}
 
+#[cfg(feature = "signing")]
+#[test]
+fn test_neon_security_regressions_signing() {
     // P0-07: append-only revocation across multiple lines sharing the same key, namespaces, valid-before.
     let (_, priv_key, pub_line) = generate_ed25519_keypair();
     let signers_raw = format!(

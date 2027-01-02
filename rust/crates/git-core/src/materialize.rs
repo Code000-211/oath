@@ -4,18 +4,28 @@
 //! Exact behavioral port of `MaterializeIsolatedCheckout` in
 //! `internal/gitplumb/gitplumb.go`.
 
+#[cfg(feature = "gitoxide")]
 use crate::collisions::{
     canonical_collision_key, is_escaping_rel_path_bytes, is_escaping_symlink_target,
     validate_symlink_tree,
 };
+#[cfg(feature = "gitoxide")]
 use crate::error::GitError;
+#[cfg(feature = "gitoxide")]
 use crate::oid::Oid;
+#[cfg(feature = "gitoxide")]
 use crate::session::GitSession;
+#[cfg(feature = "gitoxide")]
 use std::collections::{BTreeMap, HashMap, HashSet};
+#[cfg(feature = "gitoxide")]
 use std::fs::{self, DirBuilder, OpenOptions};
+#[cfg(feature = "gitoxide")]
 use std::io::{ErrorKind, Write};
+#[cfg(feature = "gitoxide")]
 use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
-use std::path::{Path, PathBuf};
+use std::path::Path;
+#[cfg(feature = "gitoxide")]
+use std::path::PathBuf;
 
 const LFS_HEADER_LINE: &str = "version https://git-lfs.github.com/spec/v1";
 
@@ -42,6 +52,7 @@ pub fn is_path_within_root(root: &Path, candidate: &Path) -> bool {
     candidate.starts_with(root)
 }
 
+#[cfg(feature = "gitoxide")]
 impl GitSession {
     /// Materializes `commit_oid` into an empty or non-existent `dest_dir` directly
     /// from the Git object database via Gitoxide (zero Git subprocesses).
@@ -324,6 +335,7 @@ impl GitSession {
     }
 }
 
+#[cfg(feature = "gitoxide")]
 fn join_rel_path(root: &Path, rel_path: &str) -> PathBuf {
     let mut out = root.to_path_buf();
     for seg in rel_path.split('/') {

@@ -5,11 +5,15 @@
 //! hardened `git diff-tree -r -z -M -C --raw --full-index --no-ext-diff --no-textconv --no-color`
 //! reference backend for tree pairs that may contain renames or copies.
 
+#[cfg(feature = "gitoxide")]
 pub mod native;
 pub mod reference;
 
+#[cfg(feature = "gitoxide")]
 use crate::error::GitError;
+#[cfg(feature = "gitoxide")]
 use crate::oid::Oid;
+#[cfg(feature = "gitoxide")]
 use crate::session::GitSession;
 use serde::{Deserialize, Serialize};
 
@@ -67,6 +71,7 @@ pub struct DiffReport {
     pub provenance: DiffProvenance,
 }
 
+#[cfg(feature = "gitoxide")]
 impl GitSession {
     /// Compare two immutable tree OIDs according to `policy`.
     ///

@@ -11,12 +11,12 @@ path = "src/main.rs"
 [dependencies]
 base64.workspace = true
 chrono.workspace = true
-ed25519-dalek.workspace = true
-git-core = { path = "../../crates/git-core" }
+ed25519-dalek = { workspace = true, features = ["rand_core", "pkcs8", "pem"] }
+git-core = { path = "../../crates/git-core", features = ["gitoxide", "plumbing-write"] }
 hex.workspace = true
 oath-cli = { path = "../../crates/oath-cli" }
 oath-core = { path = "../../crates/oath-core" }
-oath-evidence = { path = "../../crates/oath-evidence" }
+oath-evidence = { path = "../../crates/oath-evidence", features = ["signing"] }
 oath-gate = { path = "../../crates/oath-gate" }
 oath-publish = { path = "../../crates/oath-publish" }
 oath-runner = { path = "../../crates/oath-runner" }

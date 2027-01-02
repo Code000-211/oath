@@ -4,6 +4,7 @@ pub mod diff;
 pub mod enrollment;
 pub mod inventory;
 pub mod jcs;
+pub mod local_eval;
 pub mod manifest;
 pub mod normalize;
 pub mod policy;
@@ -31,6 +32,16 @@ pub use inventory::{
 pub use jcs::{
     canonical_json_and_sha256, canonicalize_json, sha256_hex,
     validate_strict_json_no_case_collisions,
+};
+pub use local_eval::{
+    accept_locally, compute_local_acceptance_digest, compute_local_decision_digest,
+    evaluate_local, validate_structural_observation, ArchitectureEdgeViolation,
+    ArchitectureViolationKind, BehavioralObservation, DetectorCoverageEntry,
+    LocalAcceptanceAuthority, LocalAcceptanceReceipt, LocalDecision, LocalDecisionStatus,
+    LocalEvalInput, LocalSubject, ObservationOrigin, ObligationDisposition, ObligationKind,
+    ObligationStatus, RequiredStructuralRule, ReviewDisposition, ReviewRequirement, ReviewState,
+    StructuralMetricDelta, StructuralObservation, StructuralRuleKind,
+    SCHEMA_VERSION_LOCAL_ACCEPTANCE, SCHEMA_VERSION_LOCAL_DECISION,
 };
 pub use manifest::{
     build_source_manifest, compute_source_manifest_canonical, compute_tree_content_canonical,

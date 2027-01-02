@@ -10,7 +10,6 @@ use oath_core::{
     AuditRecord, Counter, GateStatus, OathError, REASON_ESCAPING_SYMLINK_OR_COLLISION,
     REASON_INFRA_FAULT, REASON_INVALID_SIGNATURE_OR_SCHEMA, REASON_POLICY_VIOLATION,
 };
-use rand::RngCore;
 use std::fs::{self, DirBuilder, File, OpenOptions};
 use std::io::{ErrorKind, Read, Write};
 use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
@@ -558,10 +557,8 @@ fn write_audit_file_atomic(path: &Path, data: &[u8]) -> Result<(), OathError> {
 
     let mut tmp_path = PathBuf::new();
     let mut tmp_file = None;
-    let mut rng = rand::thread_rng();
     for _ in 0..32 {
-        let mut nonce = [0u8; 8];
-        rng.fill_bytes(&mut nonce);
+        let nonce = next_temp_nonce();
         let candidate = dir.join(format!(".oath-audit-{}.tmp", hex::encode(nonce)));
         match OpenOptions::new()
             .write(true)
@@ -653,6 +650,20 @@ fn write_audit_file_atomic(path: &Path, data: &[u8]) -> Result<(), OathError> {
         let _ = d.sync_all();
     }
     Ok(())
+}
+
+fn next_temp_nonce() -> [u8; 8] {
+    use std::collections::hash_map::RandomState;
+    use std::hash::{BuildHasher, Hasher};
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static COUNTER: AtomicU64 = AtomicU64::new(0);
+    let mut hasher = RandomState::new().build_hasher();
+    hasher.write_u32(std::process::id());
+    hasher.write_u64(COUNTER.fetch_add(1, Ordering::Relaxed));
+    if let Ok(dur) = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH) {
+        hasher.write_u128(dur.as_nanos());
+    }
+    hasher.finish().to_le_bytes()
 }
 
 fn read_audit_file_no_follow(path: &Path, max_bytes: u64) -> Result<Vec<u8>, OathError> {

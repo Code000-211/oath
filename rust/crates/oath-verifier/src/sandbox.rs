@@ -29,15 +29,23 @@ use oath_core::types::{
     CaseOutcomeStatus, Counter, DSSEEnvelope, DomainVerdict, GateStatus, ImplOutcomePayload,
     InTotoStatement, InTotoSubject, IsolationProperties, IsolationTier, NullableError, OathError,
     PlatformRule, RunResult, SubjectKind, VerifierOutcome, IN_TOTO_STATEMENT_TYPE_V1,
-    PREDICATE_TYPE_VERIFIER_OUTCOME, REASON_INCOMPLETE_EXECUTION, REASON_INFRA_FAULT,
-    REASON_INVALID_SIGNATURE_OR_SCHEMA, REASON_POLICY_VIOLATION, REASON_SALT_MISMATCH,
-    REASON_STREAM_TRUNCATED, REASON_UNVERIFIED_ISOLATION, SCHEMA_VERSION_VERIFIER_OUTCOME,
+    PREDICATE_TYPE_VERIFIER_OUTCOME, REASON_BUILD_FAILED, REASON_DUPLICATE_TERMINAL_EVENT,
+    REASON_INCOMPLETE_EXECUTION, REASON_INFRA_FAULT, REASON_INVALID_SIGNATURE_OR_SCHEMA,
+    REASON_OK, REASON_POLICY_VIOLATION, REASON_REQUIRED_CASE_FAILED, REASON_REQUIRED_CASE_MISSING,
+    REASON_REQUIRED_CASE_SKIPPED, REASON_SALT_MISMATCH, REASON_STREAM_TRUNCATED,
+    REASON_UNVERIFIED_ISOLATION, REASON_ZERO_TEST_SUITE, SCHEMA_VERSION_VERIFIER_OUTCOME,
     SSHSIG_NAMESPACE_VERIFIER,
 };
 use oath_evidence::dsse::sign_statement;
 use oath_evidence::validate::validate_verifier_outcome;
+use oath_runner::adapter::cargotest::{
+    self, Adapter as CargoTestAdapter, CargoTestParseOptions, CargoTestScope,
+};
 use oath_runner::adapter::gotest::{Adapter as GoTestAdapterImpl, GoTestAdapter, GoTestParseOptions};
 use oath_runner::adapter::is_case_platform_exempt;
+use oath_runner::adapter::nextest::{
+    self, Adapter as NextestAdapter, NextestRunConfig, ParseOptions as NextestParseOptions,
+};
 use oath_runner::env::{build_minimal_env, is_blocked_env_var};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -67,6 +75,13 @@ const RO_INPUTS_PREFIX: &str = "/ro-inputs/";
 
 const PINNED_BWRAP_PATHS: &[&str] = &["/usr/bin/bwrap", "/bin/bwrap"];
 const PINNED_GO_PATHS: &[&str] = &["/usr/local/go/bin/go", "/usr/bin/go"];
+const PINNED_CARGO_PATHS: &[&str] = &["/usr/local/bin/cargo", "/usr/bin/cargo", "/bin/cargo"];
+const PINNED_RUSTC_PATHS: &[&str] = &["/usr/local/bin/rustc", "/usr/bin/rustc", "/bin/rustc"];
+const SANDBOX_RUST_SYSROOT: &str = "/opt/rust";
+const SANDBOX_NEXTEST_BIN: &str = "/opt/nextest/cargo-nextest";
+const SANDBOX_RUST_WORKSPACE: &str = "/workspace";
+const SANDBOX_CARGO_TARGET_DIR: &str = "/tmp/oath-target";
+const SANDBOX_RO_CARGO_HOME: &str = "/ro-inputs/cargo-home";
 
 /// Kernel rlimits applied inside the sandbox before exec.
 ///
@@ -211,6 +226,50 @@ pub struct ExpectedInvocationDigests {
     pub invocation_digest: String,
     pub checker_digest: String,
     pub verifier_binary_digest: String,
+}
+
+/// Selects the Rust test runner executed inside a Tier-2 `bwrap` sandbox.
+#[derive(Debug, Clone)]
+pub enum RustSandboxRunnerKind {
+    CargoTest(CargoTestScope),
+    Nextest(NextestRunConfig),
+}
+
+/// Request for end-to-end Rust Tier-2 `bwrap` sandbox attestation.
+#[derive(Clone)]
+pub struct RustAttestRequest {
+    pub repo_dir: PathBuf,
+    pub base_commit: String,
+    pub candidate_commit: String,
+    pub project_id: String,
+    pub run_id: String,
+    pub profile: String,
+    pub purpose: String,
+    pub group: String,
+    pub trust_domain: String,
+    pub salt: String,
+    pub signer_key_id: String,
+    /// NEVER enters sandbox env or mounts!
+    pub signer_priv_key: SigningKey,
+    pub runner: RustSandboxRunnerKind,
+    pub cargo_bin: Option<PathBuf>,
+    pub ro_cargo_home: Option<PathBuf>,
+    pub expected_cases: Vec<String>,
+    pub claim_mappings: BTreeMap<String, Vec<String>>,
+    pub limits: ResourceLimits,
+    pub timeout: Duration,
+    pub now: Option<chrono::DateTime<chrono::Utc>>,
+}
+
+/// Output of `attest_rust_run`: validated `VerifierOutcome`, DSSE/SSHSIG envelope,
+/// raw `RunResult`, missing required cases, and canonical reason code.
+#[derive(Debug, Clone)]
+pub struct AttestResult {
+    pub outcome: VerifierOutcome,
+    pub envelope: DSSEEnvelope,
+    pub run_result: RunResult,
+    pub missing_cases: Vec<String>,
+    pub reason_code: String,
 }
 
 /// Executes Go tests inside an ephemeral bubblewrap sandbox supervised from outside.
@@ -1871,6 +1930,1072 @@ pub fn build_protected_go_test_args(
     Ok(out)
 }
 
+/// Validates and constructs protected `cargo test --locked --offline` arguments for Tier-2 bwrap.
+///
+/// Always forces `--locked` and `--offline` and rejects flag injection / ad-hoc filters.
+pub fn build_protected_cargo_test_args(
+    scope: &CargoTestScope,
+    extra_args: &[String],
+) -> Result<Vec<String>, OathError> {
+    let mut normalized = scope.clone();
+    normalized.offline = true;
+    cargotest::build_cargo_test_args(&normalized, true, extra_args)
+}
+
+/// Validates and constructs protected `cargo-nextest run` arguments for Tier-2 bwrap.
+///
+/// Always forces `--retries 0 --no-fail-fast --ignore-default-filter --message-format libtest-json-plus --locked --offline`
+/// and rejects flag injection / ad-hoc filters.
+pub fn build_protected_nextest_args(cfg: &NextestRunConfig) -> Result<Vec<String>, OathError> {
+    let mut normalized = cfg.clone();
+    normalized.locked = true;
+    normalized.offline = true;
+    nextest::build_nextest_run_args(&normalized)
+}
+
+struct ResolvedRustToolchain {
+    cargo_host_bin: PathBuf,
+    sysroot_host_dir: PathBuf,
+    sandbox_cargo_bin: String,
+    sandbox_rustc_bin: String,
+    sandbox_rustdoc_bin: Option<String>,
+}
+
+fn resolve_rust_toolchain(cargo_bin_override: Option<&Path>) -> Result<ResolvedRustToolchain, OathError> {
+    let cargo_host_bin = if let Some(p) = cargo_bin_override {
+        if !p.is_file() {
+            return Err(OathError::gate(
+                GateStatus::Inconclusive,
+                REASON_INFRA_FAULT,
+                format!("configured cargo_bin {:?} does not exist or is not a file", p),
+                false,
+            ));
+        }
+        p.to_path_buf()
+    } else {
+        let mut found = None;
+        for cand in PINNED_CARGO_PATHS {
+            let p = Path::new(cand);
+            if let Ok(meta) = fs::metadata(p)
+                && !meta.is_dir()
+                && meta.permissions().mode() & 0o111 != 0
+            {
+                found = Some(p.to_path_buf());
+                break;
+            }
+        }
+        found.ok_or_else(|| {
+            OathError::gate(
+                GateStatus::Inconclusive,
+                REASON_INFRA_FAULT,
+                "cargo binary not found at pinned paths /usr/local/bin/cargo or /usr/bin/cargo",
+                false,
+            )
+        })?
+    };
+
+    let rustc_host_bin = {
+        let sibling = cargo_host_bin
+            .parent()
+            .map(|p| p.join("rustc"))
+            .filter(|p| p.is_file());
+        if let Some(s) = sibling {
+            s
+        } else {
+            let mut found = None;
+            for cand in PINNED_RUSTC_PATHS {
+                let p = Path::new(cand);
+                if let Ok(meta) = fs::metadata(p)
+                    && !meta.is_dir()
+                    && meta.permissions().mode() & 0o111 != 0
+                {
+                    found = Some(p.to_path_buf());
+                    break;
+                }
+            }
+            found.ok_or_else(|| {
+                OathError::gate(
+                    GateStatus::Inconclusive,
+                    REASON_INFRA_FAULT,
+                    "rustc binary not found next to cargo or at pinned system paths",
+                    false,
+                )
+            })?
+        }
+    };
+
+    let sysroot_out = Command::new(&rustc_host_bin)
+        .args(["--print", "sysroot"])
+        .output()
+        .map_err(|e| {
+            OathError::gate(
+                GateStatus::Inconclusive,
+                REASON_INFRA_FAULT,
+                format!("run rustc --print sysroot: {e}"),
+                false,
+            )
+        })?;
+    if !sysroot_out.status.success() {
+        return Err(OathError::gate(
+            GateStatus::Inconclusive,
+            REASON_INFRA_FAULT,
+            format!(
+                "rustc --print sysroot failed: {}",
+                String::from_utf8_lossy(&sysroot_out.stderr).trim()
+            ),
+            false,
+        ));
+    }
+    let sysroot_str = String::from_utf8_lossy(&sysroot_out.stdout).trim().to_string();
+    let sysroot_host_dir = fs::canonicalize(&sysroot_str).map_err(|e| {
+        OathError::gate(
+            GateStatus::Inconclusive,
+            REASON_INFRA_FAULT,
+            format!("canonicalize rustc sysroot {sysroot_str:?}: {e}"),
+            false,
+        )
+    })?;
+
+    let sysroot_cargo = sysroot_host_dir.join("bin/cargo");
+    let sysroot_rustc = sysroot_host_dir.join("bin/rustc");
+    let sysroot_rustdoc = sysroot_host_dir.join("bin/rustdoc");
+    if !sysroot_cargo.is_file() || !sysroot_rustc.is_file() {
+        return Err(OathError::gate(
+            GateStatus::Inconclusive,
+            REASON_INFRA_FAULT,
+            format!(
+                "rustc sysroot {:?} missing bin/cargo or bin/rustc required for isolated Tier-2 mount",
+                sysroot_host_dir
+            ),
+            false,
+        ));
+    }
+
+    Ok(ResolvedRustToolchain {
+        cargo_host_bin: sysroot_cargo,
+        sysroot_host_dir,
+        sandbox_cargo_bin: format!("{SANDBOX_RUST_SYSROOT}/bin/cargo"),
+        sandbox_rustc_bin: format!("{SANDBOX_RUST_SYSROOT}/bin/rustc"),
+        sandbox_rustdoc_bin: if sysroot_rustdoc.is_file() {
+            Some(format!("{SANDBOX_RUST_SYSROOT}/bin/rustdoc"))
+        } else {
+            None
+        },
+    })
+}
+
+struct RustBwrapMounts<'a> {
+    src_dir: &'a Path,
+    priv_home: &'a Path,
+    priv_tmp: &'a Path,
+    priv_target: &'a Path,
+    priv_cargo_home: &'a Path,
+    ro_cargo_home: Option<&'a ReadOnlyMount>,
+    nextest_host_bin: Option<&'a Path>,
+}
+
+fn build_rust_bwrap_args(
+    toolchain: &ResolvedRustToolchain,
+    mounts: &RustBwrapMounts<'_>,
+    extra_env: &BTreeMap<String, String>,
+    limits: ResourceLimits,
+    exec_cmd: &str,
+    exec_args: &[String],
+) -> Vec<String> {
+    let mut args = base_minimal_root_args("");
+    args.extend([
+        "--ro-bind".to_string(),
+        toolchain.sysroot_host_dir.to_string_lossy().into_owned(),
+        SANDBOX_RUST_SYSROOT.to_string(),
+        "--ro-bind".to_string(),
+        mounts.src_dir.to_string_lossy().into_owned(),
+        SANDBOX_RUST_WORKSPACE.to_string(),
+        "--bind".to_string(),
+        mounts.priv_home.to_string_lossy().into_owned(),
+        "/home".to_string(),
+        "--bind".to_string(),
+        mounts.priv_tmp.to_string_lossy().into_owned(),
+        "/tmp".to_string(),
+        "--dir".to_string(),
+        SANDBOX_CARGO_TARGET_DIR.to_string(),
+        "--bind".to_string(),
+        mounts.priv_target.to_string_lossy().into_owned(),
+        SANDBOX_CARGO_TARGET_DIR.to_string(),
+        "--chdir".to_string(),
+        SANDBOX_RUST_WORKSPACE.to_string(),
+    ]);
+
+    let cargo_home_env = if let Some(ro_ch) = mounts.ro_cargo_home {
+        args.push("--ro-bind".to_string());
+        args.push(ro_ch.host_path.clone());
+        args.push(ro_ch.dest.clone());
+        ro_ch.dest.clone()
+    } else {
+        args.push("--dir".to_string());
+        args.push("/home/.cargo".to_string());
+        args.push("--bind".to_string());
+        args.push(mounts.priv_cargo_home.to_string_lossy().into_owned());
+        args.push("/home/.cargo".to_string());
+        "/home/.cargo".to_string()
+    };
+
+    if let Some(nx_bin) = mounts.nextest_host_bin {
+        args.push("--ro-bind".to_string());
+        args.push(nx_bin.to_string_lossy().into_owned());
+        args.push(SANDBOX_NEXTEST_BIN.to_string());
+    }
+
+    // Minimal Debian/Ubuntu alternatives symlink so `/usr/bin/cc` resolves to `/usr/bin/gcc`
+    // without mounting `/etc` or exposing any host secrets.
+    if let Ok(target) = fs::read_link("/etc/alternatives/cc") {
+        let target_str = target.to_string_lossy().into_owned();
+        if target_str.starts_with("/usr/") {
+            args.push("--dir".to_string());
+            args.push("/etc/alternatives".to_string());
+            args.push("--symlink".to_string());
+            args.push(target_str);
+            args.push("/etc/alternatives/cc".to_string());
+        }
+    }
+
+    let mut env_map = BTreeMap::new();
+    env_map.insert("PATH".to_string(), format!("{SANDBOX_RUST_SYSROOT}/bin:/usr/bin:/bin"));
+    env_map.insert("HOME".to_string(), "/home".to_string());
+    env_map.insert("TMPDIR".to_string(), "/tmp".to_string());
+    env_map.insert("CARGO_HOME".to_string(), cargo_home_env);
+    env_map.insert("CARGO_TARGET_DIR".to_string(), SANDBOX_CARGO_TARGET_DIR.to_string());
+    env_map.insert("RUSTC".to_string(), toolchain.sandbox_rustc_bin.clone());
+    if let Some(ref rd) = toolchain.sandbox_rustdoc_bin {
+        env_map.insert("RUSTDOC".to_string(), rd.clone());
+    }
+    for (k, v) in extra_env {
+        env_map.insert(k.clone(), v.clone());
+    }
+    for (k, v) in &env_map {
+        args.push("--setenv".to_string());
+        args.push(k.clone());
+        args.push(v.clone());
+    }
+
+    args.extend([
+        "/bin/sh".to_string(),
+        "-c".to_string(),
+        limits.shell_prefix(),
+        "--".to_string(),
+        exec_cmd.to_string(),
+    ]);
+    args.extend(exec_args.iter().cloned());
+    args
+}
+
+/// Executes a Rust repository inside a real Tier-2 `bubblewrap` sandbox (read-only
+/// `/workspace`, unshared net/ipc/pid/uts, `--cap-drop ALL`, `--clearenv`, pinned
+/// read-only Rust sysroot mounted at `/opt/rust`, writable scratch `CARGO_TARGET_DIR`,
+/// `--locked --offline`), validates the resulting `VerifierOutcome`, and signs its
+/// DSSE/SSHSIG envelope strictly outside the sandbox.
+pub fn attest_rust_run(req: &RustAttestRequest) -> Result<AttestResult, OathError> {
+    if req.repo_dir.as_os_str().is_empty() || !is_valid_commit_oid(&req.candidate_commit) {
+        return Err(OathError::gate(
+            GateStatus::PolicyViolation,
+            REASON_POLICY_VIOLATION,
+            format!(
+                "attest_rust_run requires repo_dir and immutable 40/64-hex candidate_commit (got {:?})",
+                req.candidate_commit
+            ),
+            false,
+        ));
+    }
+    if req.salt.trim().is_empty() {
+        return Err(OathError::gate(
+            GateStatus::PolicyViolation,
+            REASON_SALT_MISMATCH,
+            "attest_rust_run requires non-empty salt",
+            false,
+        ));
+    }
+
+    let limits = req.limits.normalized();
+    let (props, bwrap_path) = probe_tier2_with_limits(limits)?;
+    if !props.verified_tier2() {
+        return Err(OathError::gate(
+            GateStatus::Inconclusive,
+            REASON_UNVERIFIED_ISOLATION,
+            format!("Tier-2 bwrap isolation properties incomplete: {props:?}"),
+            false,
+        ));
+    }
+
+    let toolchain = resolve_rust_toolchain(req.cargo_bin.as_deref())?;
+
+    // Optional read-only vendored CARGO_HOME hashed into invocation & observable inputs digests.
+    let mut ro_mounts_map = BTreeMap::new();
+    let ro_cargo_mount = if let Some(ref ch) = req.ro_cargo_home {
+        ro_mounts_map.insert(
+            ch.to_string_lossy().into_owned(),
+            SANDBOX_RO_CARGO_HOME.to_string(),
+        );
+        let hashed = canonicalize_and_hash_read_only_mounts(&ro_mounts_map)?;
+        hashed.into_iter().next()
+    } else {
+        None
+    };
+    let ro_mounts_vec: Vec<ReadOnlyMount> = ro_cargo_mount.iter().cloned().collect();
+
+    // Validate runner arguments and (for nextest) binary digest/O_NOFOLLOW before spawning bwrap.
+    let (primary_cmd_host, primary_args, doc_scope_opt, evidence_kind, checker_id) = match &req.runner {
+        RustSandboxRunnerKind::CargoTest(scope) => {
+            let mut normalized = scope.clone();
+            normalized.offline = true;
+            let args = build_protected_cargo_test_args(&normalized, &[])?;
+            let doc_scope = if scope.include_doctests {
+                Some(normalized)
+            } else {
+                None
+            };
+            (
+                toolchain.cargo_host_bin.clone(),
+                args,
+                doc_scope,
+                "cargo_test",
+                "cargotest",
+            )
+        }
+        RustSandboxRunnerKind::Nextest(nx_cfg) => {
+            let _ = nextest::verify_nextest_binary(
+                &nx_cfg.binary_path,
+                nx_cfg.expected_sha256.as_deref(),
+            )?;
+            let mut normalized = nx_cfg.clone();
+            normalized.locked = true;
+            normalized.offline = true;
+            let mut args = vec!["nextest".to_string()];
+            args.extend(build_protected_nextest_args(&normalized)?);
+            let doc_scope = if nx_cfg.include_doctests {
+                Some(CargoTestScope {
+                    workspace: nx_cfg.workspace,
+                    packages: nx_cfg.packages.clone(),
+                    features: nx_cfg.features.clone(),
+                    no_default_features: nx_cfg.no_default_features,
+                    all_features: false,
+                    all_targets: false,
+                    include_doctests: true,
+                    profile: None,
+                    target: nx_cfg.target.clone(),
+                    offline: true,
+                })
+            } else {
+                None
+            };
+            (
+                nx_cfg.binary_path.clone(),
+                args,
+                doc_scope,
+                "nextest_libtest_json_plus",
+                "nextest",
+            )
+        }
+    };
+
+    // Materialize isolated checkout via native GitSession (zero Git subprocesses!).
+    let ephemeral = tempfile::Builder::new()
+        .prefix("oath-rust-tier2-")
+        .tempdir()
+        .map_err(|e| {
+            OathError::gate(
+                GateStatus::Inconclusive,
+                REASON_INFRA_FAULT,
+                format!("create ephemeral rust sandbox dir: {e}"),
+                false,
+            )
+        })?;
+    let priv_home = ephemeral.path().join("home");
+    let priv_tmp = ephemeral.path().join("tmp");
+    let priv_target = ephemeral.path().join("target");
+    let priv_cargo_home = ephemeral.path().join("cargo-home");
+    let src_dir = ephemeral.path().join("src");
+    for d in [&priv_home, &priv_tmp, &priv_target, &priv_cargo_home] {
+        fs::create_dir_all(d).map_err(|e| {
+            OathError::gate(
+                GateStatus::Inconclusive,
+                REASON_INFRA_FAULT,
+                format!("create private sandbox dir {}: {e}", d.display()),
+                false,
+            )
+        })?;
+        let _ = fs::set_permissions(d, fs::Permissions::from_mode(0o700));
+    }
+
+    let session = GitSession::open(&req.repo_dir)?;
+    let oid =
+        Oid::from_hex_for_kind(&req.candidate_commit, session.hash_kind()).map_err(|e| {
+            OathError::gate(
+                GateStatus::PolicyViolation,
+                REASON_POLICY_VIOLATION,
+                format!(
+                    "sandbox: invalid candidate_commit {:?}: {e}",
+                    req.candidate_commit
+                ),
+                false,
+            )
+        })?;
+    let commit_snap = session.open_commit(oid)?;
+    let built = build_source_manifest(&session, &commit_snap, false, false)?;
+    let manifest = built.manifest;
+    session.materialize_isolated_checkout(oid, &src_dir)?;
+
+    if !src_dir.join("Cargo.lock").is_file() {
+        return Err(OathError::gate(
+            GateStatus::PolicyViolation,
+            REASON_POLICY_VIOLATION,
+            "Rust Tier-2 sandbox requires Cargo.lock in candidate commit for --locked execution",
+            false,
+        ));
+    }
+
+    let timeout = if req.timeout.is_zero() {
+        DEFAULT_TIMEOUT
+    } else {
+        req.timeout
+    };
+    let platform = default_platform();
+    let profile = if req.profile.is_empty() {
+        "rust-core".to_string()
+    } else {
+        req.profile.clone()
+    };
+    let purpose = if req.purpose.is_empty() {
+        "contract".to_string()
+    } else {
+        req.purpose.clone()
+    };
+    let group = if req.group.is_empty() {
+        "grp-main".to_string()
+    } else {
+        req.group.clone()
+    };
+    let trust_domain = if req.trust_domain.is_empty() {
+        "ci-tier2".to_string()
+    } else {
+        req.trust_domain.clone()
+    };
+
+    let (nextest_host_bin, exec_cmd_in_sandbox, mut extra_env) = match &req.runner {
+        RustSandboxRunnerKind::CargoTest(_) => {
+            (None, toolchain.sandbox_cargo_bin.clone(), BTreeMap::new())
+        }
+        RustSandboxRunnerKind::Nextest(nx_cfg) => {
+            let mut e = BTreeMap::new();
+            e.insert("NEXTEST_EXPERIMENTAL_LIBTEST_JSON".to_string(), "1".to_string());
+            (
+                Some(nx_cfg.binary_path.as_path()),
+                SANDBOX_NEXTEST_BIN.to_string(),
+                e,
+            )
+        }
+    };
+
+    let mut env_digest_map = BTreeMap::new();
+    env_digest_map.insert(
+        "PATH".to_string(),
+        format!("{SANDBOX_RUST_SYSROOT}/bin:/usr/bin:/bin"),
+    );
+    env_digest_map.insert("HOME".to_string(), "/home".to_string());
+    env_digest_map.insert("TMPDIR".to_string(), "/tmp".to_string());
+    env_digest_map.insert(
+        "CARGO_HOME".to_string(),
+        if ro_cargo_mount.is_some() {
+            SANDBOX_RO_CARGO_HOME.to_string()
+        } else {
+            "/home/.cargo".to_string()
+        },
+    );
+    env_digest_map.insert(
+        "CARGO_TARGET_DIR".to_string(),
+        SANDBOX_CARGO_TARGET_DIR.to_string(),
+    );
+    env_digest_map.insert("RUSTC".to_string(), toolchain.sandbox_rustc_bin.clone());
+    for (k, v) in &extra_env {
+        env_digest_map.insert(k.clone(), v.clone());
+    }
+    let env_digest = hash_env_map(&env_digest_map);
+
+    let command_digest = sha256_file(&primary_cmd_host).map_err(|e| {
+        OathError::gate(
+            GateStatus::Inconclusive,
+            REASON_INFRA_FAULT,
+            format!("hash rust runner binary: {e}"),
+            false,
+        )
+    })?;
+    let bwrap_digest = sha256_file(&bwrap_path).map_err(|e| {
+        OathError::gate(
+            GateStatus::Inconclusive,
+            REASON_INFRA_FAULT,
+            format!("hash bwrap binary: {e}"),
+            false,
+        )
+    })?;
+    let (_, inv_digest) = canonical_json_and_sha256(&InvocationDigestPayload {
+        bwrap_path: &bwrap_path,
+        go_bin: &exec_cmd_in_sandbox,
+        args: &primary_args,
+        limits,
+        platform: &platform,
+        profile: &profile,
+        purpose: &purpose,
+        group: &group,
+        read_only_mounts: mount_digest_slice(&ro_mounts_vec),
+    })?;
+
+    let bwrap_mounts = RustBwrapMounts {
+        src_dir: &src_dir,
+        priv_home: &priv_home,
+        priv_tmp: &priv_tmp,
+        priv_target: &priv_target,
+        priv_cargo_home: &priv_cargo_home,
+        ro_cargo_home: ro_cargo_mount.as_ref(),
+        nextest_host_bin,
+    };
+
+    // For nextest, verify `<bin> nextest --version >= 0.9.132` inside the sandbox first.
+    if matches!(&req.runner, RustSandboxRunnerKind::Nextest(_)) {
+        let ver_bwrap_args = build_rust_bwrap_args(
+            &toolchain,
+            &bwrap_mounts,
+            &BTreeMap::new(),
+            limits,
+            SANDBOX_NEXTEST_BIN,
+            &["nextest".to_string(), "--version".to_string()],
+        );
+        let mut ver_cmd = Command::new(&bwrap_path);
+        ver_cmd.args(&ver_bwrap_args).env_clear();
+        let ver_out = run_command_bounded(&mut ver_cmd, timeout.min(PROBE_TIMEOUT), 64 * 1024, 64 * 1024)
+            .map_err(|e| {
+                OathError::gate(
+                    GateStatus::Inconclusive,
+                    REASON_INFRA_FAULT,
+                    format!("sandbox nextest --version failed: {e}"),
+                    true,
+                )
+            })?;
+        if !ver_out.success() {
+            return Err(OathError::gate(
+                GateStatus::PolicyViolation,
+                REASON_POLICY_VIOLATION,
+                format!(
+                    "sandbox nextest --version failed: {}",
+                    String::from_utf8_lossy(&ver_out.stderr).trim()
+                ),
+                false,
+            ));
+        }
+        let ver_str = String::from_utf8_lossy(&ver_out.stdout);
+        nextest::check_exec_version(ver_str.lines().next().unwrap_or("").trim())?;
+    }
+
+    // Run primary Rust test suite inside bwrap.
+    let primary_bwrap_args = build_rust_bwrap_args(
+        &toolchain,
+        &bwrap_mounts,
+        &extra_env,
+        limits,
+        &exec_cmd_in_sandbox,
+        &primary_args,
+    );
+    let mut cmd = Command::new(&bwrap_path);
+    cmd.args(&primary_bwrap_args).env_clear();
+    let out = run_command_bounded(
+        &mut cmd,
+        timeout,
+        DEFAULT_MAX_OUTPUT_BYTES,
+        DEFAULT_MAX_STDERR_BYTES,
+    )
+    .map_err(|e| {
+        OathError::gate(
+            GateStatus::Inconclusive,
+            REASON_INFRA_FAULT,
+            format!("sandbox spawn rust bwrap failed: {e}"),
+            true,
+        )
+    })?;
+
+    let mut raw_stdout = out.stdout;
+    let mut raw_stderr = out.stderr;
+    let mut timed_out = out.timed_out;
+    let mut truncated = out.stdout_truncated;
+    let mut exit_code = out.status.and_then(|s| s.code()).unwrap_or(-1);
+
+    let mut observed_cases = Vec::new();
+    let mut build_failed_crates = BTreeSet::new();
+    let mut duplicate_cases = BTreeSet::new();
+    let mut stream_valid = true;
+
+    if !timed_out && !truncated {
+        match &req.runner {
+            RustSandboxRunnerKind::CargoTest(_) => {
+                let parsed = CargoTestAdapter::new().parse_output(
+                    &raw_stdout,
+                    &raw_stderr,
+                    &CargoTestParseOptions {
+                        platform: platform.clone(),
+                        purpose: purpose.clone(),
+                        independent_observer: true,
+                        ..Default::default()
+                    },
+                )?;
+                if doc_scope_opt.is_some() {
+                    observed_cases.extend(parsed.observed_cases.into_iter().filter(|c| {
+                        c.status == CaseOutcomeStatus::BuildFail || !c.id.starts_with("doctest::")
+                    }));
+                    duplicate_cases.extend(
+                        parsed
+                            .duplicate_cases
+                            .into_iter()
+                            .filter(|d| !d.starts_with("doctest::")),
+                    );
+                } else {
+                    observed_cases.extend(parsed.observed_cases);
+                    duplicate_cases.extend(parsed.duplicate_cases);
+                }
+                build_failed_crates.extend(parsed.build_failed_crates);
+            }
+            RustSandboxRunnerKind::Nextest(nx_cfg) => {
+                let expected_partitions = nx_cfg
+                    .partition
+                    .as_ref()
+                    .map(|p| vec![p.clone()])
+                    .unwrap_or_default();
+                let (parsed, parse_err) = NextestAdapter::new().parse_stream_opt(
+                    Some(Cursor::new(&raw_stdout)),
+                    &NextestParseOptions {
+                        platform: platform.clone(),
+                        purpose: purpose.clone(),
+                        independent_observer: true,
+                        max_bytes: DEFAULT_MAX_OUTPUT_BYTES,
+                        expected_format_version: nextest::PINNED_FORMAT_VERSION.to_string(),
+                        require_format_version: true,
+                        allow_missing_format_version: false,
+                        expected_suites: Vec::new(),
+                        expected_partitions,
+                        expected_cases: Vec::new(),
+                        pre_declared_platforms: BTreeMap::new(),
+                        claim_mappings: BTreeMap::new(),
+                    },
+                );
+                if parse_err.is_err() || !parsed.stream_valid {
+                    stream_valid = false;
+                }
+                observed_cases.extend(parsed.observed_cases);
+                duplicate_cases.extend(parsed.duplicate_cases);
+                if !parsed.retried_cases.is_empty()
+                    || !parsed.flaky_cases.is_empty()
+                    || !parsed.incomplete_cases.is_empty()
+                    || !parsed.missing_partitions.is_empty()
+                {
+                    stream_valid = false;
+                }
+            }
+        }
+    }
+
+    // Optional dedicated `cargo test --locked --offline --doc` pass inside the SAME sandbox mount config.
+    if !timed_out
+        && !truncated
+        && let Some(ref doc_scope) = doc_scope_opt
+    {
+        extra_env.clear();
+        let doc_args = cargotest::build_cargo_doctest_args(doc_scope, true)?;
+        let doc_mounts = RustBwrapMounts {
+            nextest_host_bin: None,
+            ..bwrap_mounts
+        };
+        let doc_bwrap_args = build_rust_bwrap_args(
+            &toolchain,
+            &doc_mounts,
+            &BTreeMap::new(),
+            limits,
+            &toolchain.sandbox_cargo_bin,
+            &doc_args,
+        );
+        let mut doc_cmd = Command::new(&bwrap_path);
+        doc_cmd.args(&doc_bwrap_args).env_clear();
+        let doc_out = run_command_bounded(
+            &mut doc_cmd,
+            timeout,
+            DEFAULT_MAX_OUTPUT_BYTES,
+            DEFAULT_MAX_STDERR_BYTES,
+        )
+        .map_err(|e| {
+            OathError::gate(
+                GateStatus::Inconclusive,
+                REASON_INFRA_FAULT,
+                format!("sandbox spawn cargo test --doc failed: {e}"),
+                true,
+            )
+        })?;
+        raw_stdout.extend_from_slice(&doc_out.stdout);
+        raw_stderr.extend_from_slice(&doc_out.stderr);
+        if doc_out.timed_out {
+            timed_out = true;
+            exit_code = -1;
+        } else if doc_out.stdout_truncated {
+            truncated = true;
+        } else {
+            let doc_exit = doc_out.status.and_then(|s| s.code()).unwrap_or(-1);
+            if doc_exit != 0 && exit_code == 0 {
+                exit_code = doc_exit;
+            }
+            let parsed_doc = CargoTestAdapter::new().parse_output(
+                &doc_out.stdout,
+                &doc_out.stderr,
+                &CargoTestParseOptions {
+                    platform: platform.clone(),
+                    purpose: purpose.clone(),
+                    independent_observer: true,
+                    ..Default::default()
+                },
+            )?;
+            build_failed_crates.extend(parsed_doc.build_failed_crates);
+            let mut seen_ids: BTreeSet<String> =
+                observed_cases.iter().map(|c| c.id.clone()).collect();
+            for mut dc in parsed_doc.observed_cases {
+                if dc.status != CaseOutcomeStatus::BuildFail && !dc.id.starts_with("doctest::") {
+                    dc.id = format!("doctest::{}", dc.id);
+                }
+                if !seen_ids.insert(dc.id.clone()) {
+                    duplicate_cases.insert(dc.id.clone());
+                    dc.status = CaseOutcomeStatus::Duplicate;
+                }
+                observed_cases.push(dc);
+            }
+            for dup in parsed_doc.duplicate_cases {
+                duplicate_cases.insert(if dup.starts_with("doctest::") {
+                    dup
+                } else {
+                    format!("doctest::{dup}")
+                });
+            }
+        }
+    }
+
+    observed_cases.sort_by(|a, b| a.id.cmp(&b.id));
+    let zero_case_suite = !observed_cases
+        .iter()
+        .any(|o| o.status != CaseOutcomeStatus::BuildFail);
+
+    let full_opts = CargoTestParseOptions {
+        platform: platform.clone(),
+        purpose: purpose.clone(),
+        independent_observer: true,
+        expected_cases: req.expected_cases.clone(),
+        pre_declared_platforms: BTreeMap::new(),
+        claim_mappings: req.claim_mappings.clone(),
+    };
+    let (missing_cases, case_claim_links, unmapped_claims) =
+        cargotest::reconcile_cases(&observed_cases, &full_opts);
+
+    let mut has_fail = false;
+    let mut has_skip = false;
+    let mut has_build_fail = !build_failed_crates.is_empty();
+    for obs in &observed_cases {
+        match obs.status {
+            CaseOutcomeStatus::Pass => {}
+            CaseOutcomeStatus::Skip => has_skip = true,
+            CaseOutcomeStatus::BuildFail => has_build_fail = true,
+            _ => has_fail = true,
+        }
+    }
+
+    let (domain_verdict, run_exec_error, outcome_exec_error, complete, reason_code) = if timed_out {
+        (
+            DomainVerdict::Timeout,
+            NullableError::some("timeout"),
+            NullableError::some("timeout"),
+            false,
+            REASON_INCOMPLETE_EXECUTION.to_string(),
+        )
+    } else if truncated {
+        (
+            DomainVerdict::Unknown,
+            NullableError::some(REASON_STREAM_TRUNCATED),
+            NullableError::some(REASON_STREAM_TRUNCATED),
+            false,
+            REASON_STREAM_TRUNCATED.to_string(),
+        )
+    } else if !stream_valid {
+        (
+            DomainVerdict::Fail,
+            NullableError::some(REASON_INCOMPLETE_EXECUTION),
+            NullableError::null(),
+            false,
+            REASON_INCOMPLETE_EXECUTION.to_string(),
+        )
+    } else if has_build_fail {
+        (
+            DomainVerdict::Fail,
+            NullableError::null(),
+            NullableError::null(),
+            true,
+            REASON_BUILD_FAILED.to_string(),
+        )
+    } else if !duplicate_cases.is_empty() {
+        (
+            DomainVerdict::Fail,
+            NullableError::null(),
+            NullableError::null(),
+            true,
+            REASON_DUPLICATE_TERMINAL_EVENT.to_string(),
+        )
+    } else if has_fail {
+        (
+            DomainVerdict::Fail,
+            NullableError::null(),
+            NullableError::null(),
+            true,
+            REASON_REQUIRED_CASE_FAILED.to_string(),
+        )
+    } else if !missing_cases.is_empty() {
+        (
+            DomainVerdict::Fail,
+            NullableError::some(REASON_REQUIRED_CASE_MISSING),
+            NullableError::null(),
+            true,
+            REASON_REQUIRED_CASE_MISSING.to_string(),
+        )
+    } else if has_skip {
+        (
+            DomainVerdict::Fail,
+            NullableError::null(),
+            NullableError::null(),
+            true,
+            REASON_REQUIRED_CASE_SKIPPED.to_string(),
+        )
+    } else if zero_case_suite {
+        (
+            DomainVerdict::Fail,
+            NullableError::null(),
+            NullableError::null(),
+            true,
+            REASON_ZERO_TEST_SUITE.to_string(),
+        )
+    } else if !unmapped_claims.is_empty()
+        || case_claim_links.iter().any(|l| !l.satisfied)
+        || exit_code != 0
+    {
+        (
+            DomainVerdict::Fail,
+            NullableError::null(),
+            NullableError::null(),
+            true,
+            REASON_REQUIRED_CASE_FAILED.to_string(),
+        )
+    } else {
+        (
+            DomainVerdict::Pass,
+            NullableError::null(),
+            NullableError::null(),
+            true,
+            REASON_OK.to_string(),
+        )
+    };
+
+    let run_result = RunResult {
+        run_id: req.run_id.clone(),
+        exit_code,
+        timed_out,
+        stream_truncated: truncated,
+        stream_closed_cleanly: complete,
+        infra_fault: false,
+        infra_fault_reason: String::new(),
+        environment_digest: env_digest.clone(),
+        invocation_digest: inv_digest.clone(),
+        command_digest: command_digest.clone(),
+        raw_stdout,
+        raw_stderr,
+        observed_cases: observed_cases.clone(),
+        case_claim_links: case_claim_links.clone(),
+        unmapped_claims,
+        execution_error: run_exec_error,
+        domain_verdict,
+    };
+
+    let mut verifier_bin_digest = command_digest.clone();
+    if let Ok(exe) = std::env::current_exe()
+        && let Ok(d) = sha256_file(&exe)
+    {
+        verifier_bin_digest = d;
+    }
+    let checker_digest =
+        sha256_hex(format!("rust-adapter-v1|{checker_id}|{bwrap_digest}|{command_digest}").as_bytes());
+    let dep_digest = sha256_hex(format!("deps|{}", manifest.digest).as_bytes());
+    let policy_digest = sha256_hex(format!("rust-policy|{profile}|{}", req.base_commit).as_bytes());
+    let spec_identity = sha256_hex(format!("rust-spec|{}|{profile}", req.project_id).as_bytes());
+    let eff_cfg_digest = sha256_hex(format!("{env_digest}|{inv_digest}").as_bytes());
+
+    let (_, obs_inputs_digest) = canonical_json_and_sha256(&ObservableInputsPayload {
+        manifest_digest: &manifest.digest,
+        commit_oid: &req.candidate_commit,
+        tree_oid: &manifest.tree_oid,
+        salt: &req.salt,
+        environment_digest: &env_digest,
+        invocation_digest: &inv_digest,
+        platform: &platform,
+        profile: &profile,
+        purpose: &purpose,
+        read_only_mounts: mount_digest_slice(&ro_mounts_vec),
+    })?;
+
+    let mut scope_set = BTreeSet::new();
+    for ec in &req.expected_cases {
+        let trimmed = ec.trim();
+        if !trimmed.is_empty() {
+            scope_set.insert(trimmed.to_string());
+        }
+    }
+    let expected_scope = if scope_set.is_empty() {
+        None
+    } else {
+        Some(scope_set.into_iter().collect())
+    };
+    let obs_opt = if observed_cases.is_empty() {
+        None
+    } else {
+        Some(observed_cases)
+    };
+    let links_opt = if case_claim_links.is_empty() {
+        None
+    } else {
+        Some(case_claim_links)
+    };
+    let obl_rev = if let Some(ts) = req.now {
+        format!("rev-{}", ts.timestamp())
+    } else {
+        "rev-1".to_string()
+    };
+
+    let outcome = VerifierOutcome {
+        schema_version: SCHEMA_VERSION_VERIFIER_OUTCOME.to_string(),
+        project_id: req.project_id.clone(),
+        subject_kind: SubjectKind::Implementation,
+        manifest_digest: manifest.digest.clone(),
+        purpose,
+        group,
+        obligation_revision: obl_rev,
+        dependency_manifest_digest: dep_digest,
+        policy_digest,
+        spec_identity,
+        trust_epoch: Counter(1),
+        salt: req.salt.clone(),
+        observable_inputs_digest: obs_inputs_digest.clone(),
+        run_id: req.run_id.clone(),
+        shard_id: "shard-0".to_string(),
+        verifier_id: format!("{checker_id}-tier2"),
+        verifier_binary_digest: verifier_bin_digest,
+        checker_id: checker_id.to_string(),
+        checker_digest,
+        invocation_digest: inv_digest,
+        environment_digest: env_digest,
+        platform,
+        profile,
+        actual_isolation_tier: IsolationTier::Tier2,
+        actual_isolation_props: props,
+        trust_domain,
+        evidence_kind: evidence_kind.to_string(),
+        coverage_mode: "enumerated".to_string(),
+        toolchain_constraint: String::new(),
+        proof_format: String::new(),
+        oracle_independence: "protected_blackbox".to_string(),
+        independent_observer: true,
+        complete,
+        bounds: Counter(1),
+        seed: String::new(),
+        replay_status: "not_applicable".to_string(),
+        observed_assumptions: None,
+        permitted_assumptions: None,
+        observed_axioms: None,
+        permitted_axioms: None,
+        domain_verdict,
+        execution_error: outcome_exec_error,
+        design: None,
+        implementation: Some(ImplOutcomePayload {
+            producing_commit: req.candidate_commit.clone(),
+            candidate_tree: manifest.tree_oid.clone(),
+            tested_object_digest: manifest.tree_oid.clone(),
+            build_provenance_digest: String::new(),
+            source_manifest: manifest.clone(),
+            effective_config_digest: eff_cfg_digest,
+            observable_git_inputs: Some(vec![
+                req.candidate_commit.clone(),
+                manifest.tree_oid.clone(),
+            ]),
+            expected_scope,
+            observed_cases: obs_opt,
+            case_claim_links: links_opt,
+        }),
+    };
+
+    let raw_outcome = serde_json::to_vec(&outcome).map_err(|e| {
+        OathError::gate(
+            GateStatus::PolicyViolation,
+            REASON_INVALID_SIGNATURE_OR_SCHEMA,
+            format!("sandbox: marshal Rust VerifierOutcome: {e}"),
+            false,
+        )
+    })?;
+    let canon_outcome = canonicalize_json(&raw_outcome)?;
+    let validated = validate_verifier_outcome(&canon_outcome, &req.salt, &obs_inputs_digest)
+        .map_err(|e| {
+            OathError::gate(
+                GateStatus::PolicyViolation,
+                REASON_INVALID_SIGNATURE_OR_SCHEMA,
+                format!("sandbox: self-validate Rust outcome: {e}"),
+                false,
+            )
+        })?;
+    let canon_str = String::from_utf8(canon_outcome).map_err(|e| {
+        OathError::gate(
+            GateStatus::PolicyViolation,
+            REASON_INVALID_SIGNATURE_OR_SCHEMA,
+            format!("sandbox: canonical Rust outcome not UTF-8: {e}"),
+            false,
+        )
+    })?;
+    let predicate = serde_json::value::RawValue::from_string(canon_str).map_err(|e| {
+        OathError::gate(
+            GateStatus::PolicyViolation,
+            REASON_INVALID_SIGNATURE_OR_SCHEMA,
+            format!("sandbox: build raw Rust predicate: {e}"),
+            false,
+        )
+    })?;
+
+    let mut subject_digest = BTreeMap::new();
+    subject_digest.insert("sha256".to_string(), manifest.digest);
+    let stmt = InTotoStatement {
+        statement_type: IN_TOTO_STATEMENT_TYPE_V1.to_string(),
+        subject: vec![InTotoSubject {
+            name: req.project_id.clone(),
+            digest: subject_digest,
+        }],
+        predicate_type: PREDICATE_TYPE_VERIFIER_OUTCOME.to_string(),
+        predicate,
+    };
+    let envelope = sign_statement(
+        &stmt,
+        SSHSIG_NAMESPACE_VERIFIER,
+        &req.signer_key_id,
+        &req.signer_priv_key,
+    )?;
+
+    Ok(AttestResult {
+        outcome: validated,
+        envelope,
+        run_result,
+        missing_cases,
+        reason_code,
+    })
+}
+
 fn hash_env_map(env_map: &BTreeMap<String, String>) -> String {
     let mut hasher = Sha256::new();
     for (k, v) in env_map {
@@ -2764,6 +3889,319 @@ func TestSigningKeyAbsentFromEnvAndFS(t *testing.T) {{
         assert_eq!(
             expected.verifier_binary_digest,
             outcome.verifier_binary_digest
+        );
+    }
+
+    fn make_rust_workspace_repo(
+        member_b_passes: bool,
+        include_isolation_probes: bool,
+    ) -> (TempDir, String) {
+        let dir = TempDir::new().expect("tempdir");
+        let root = dir.path();
+        run_git_test(root, &["init", "-b", "main"]);
+
+        fs::write(
+            root.join("Cargo.toml"),
+            r#"[workspace]
+resolver = "2"
+members = ["member_a", "member_b"]
+default-members = ["member_a"]
+"#,
+        )
+        .unwrap();
+        fs::create_dir_all(root.join("member_a/src")).unwrap();
+        fs::write(
+            root.join("member_a/Cargo.toml"),
+            "[package]\nname = \"member_a\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+        )
+        .unwrap();
+
+        let iso_tests = if include_isolation_probes {
+            r#"
+    #[test]
+    fn network_denied_in_bwrap() {
+        let addr: std::net::SocketAddr = "1.1.1.1:53".parse().unwrap();
+        let res = std::net::TcpStream::connect_timeout(&addr, std::time::Duration::from_millis(500));
+        assert!(res.is_err(), "SECURITY FAILURE: outbound TCP succeeded inside bwrap");
+    }
+
+    #[test]
+    fn workspace_read_only_in_bwrap() {
+        let res = std::fs::write("/workspace/tamper.txt", b"pwned");
+        assert!(res.is_err(), "SECURITY FAILURE: write to /workspace succeeded inside bwrap");
+        let res2 = std::fs::write("/workspace/Cargo.toml", b"pwned");
+        assert!(res2.is_err(), "SECURITY FAILURE: overwrite /workspace/Cargo.toml succeeded");
+    }
+
+    #[test]
+    fn root_absent_in_bwrap() {
+        assert!(!std::path::Path::new("/root").exists(), "SECURITY FAILURE: /root visible in bwrap");
+    }
+"#
+        } else {
+            ""
+        };
+
+        fs::write(
+            root.join("member_a/src/lib.rs"),
+            format!(
+                r#"/// Adds two numbers.
+///
+/// ```
+/// assert_eq!(member_a::add(2, 3), 5);
+/// ```
+pub fn add(a: i32, b: i32) -> i32 {{
+    a + b
+}}
+
+#[cfg(test)]
+mod tests {{
+    #[test]
+    fn member_a_ok() {{
+        assert_eq!(super::add(2, 3), 5);
+    }}
+{iso_tests}
+}}
+"#
+            ),
+        )
+        .unwrap();
+
+        fs::create_dir_all(root.join("member_b/src")).unwrap();
+        fs::write(
+            root.join("member_b/Cargo.toml"),
+            "[package]\nname = \"member_b\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+        )
+        .unwrap();
+        let assert_b = if member_b_passes {
+            "assert_eq!(super::mul(3, 4), 12);"
+        } else {
+            "assert_eq!(super::mul(3, 4), 999);"
+        };
+        fs::write(
+            root.join("member_b/src/lib.rs"),
+            format!(
+                r#"/// Multiplies two numbers.
+///
+/// ```
+/// assert_eq!(member_b::mul(2, 5), 10);
+/// ```
+pub fn mul(a: i32, b: i32) -> i32 {{
+    a * b
+}}
+
+#[cfg(test)]
+mod tests {{
+    #[test]
+    fn member_b_case() {{
+        {assert_b}
+    }}
+}}
+"#
+            ),
+        )
+        .unwrap();
+
+        let st = Command::new("cargo")
+            .args(["generate-lockfile", "--offline"])
+            .current_dir(root)
+            .status()
+            .expect("cargo generate-lockfile");
+        assert!(st.success(), "cargo generate-lockfile failed");
+
+        run_git_test(root, &["add", "."]);
+        run_git_test(root, &["commit", "-m", "init rust workspace"]);
+        let oid = run_git_test(root, &["rev-parse", "HEAD"]);
+        (dir, oid)
+    }
+
+    #[test]
+    fn test_build_protected_rust_args_rejects_injection() {
+        let ok = build_protected_cargo_test_args(
+            &CargoTestScope {
+                workspace: true,
+                all_targets: true,
+                ..Default::default()
+            },
+            &[],
+        )
+        .expect("valid cargo args");
+        assert!(ok.contains(&"--locked".to_string()));
+        assert!(ok.contains(&"--offline".to_string()));
+        assert!(ok.contains(&"--workspace".to_string()));
+
+        assert!(
+            build_protected_cargo_test_args(&CargoTestScope::default(), &["--skip=x".into()])
+                .is_err()
+        );
+        assert!(
+            build_protected_nextest_args(&NextestRunConfig {
+                packages: vec!["--filterset=none()".into()],
+                ..Default::default()
+            })
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn test_attest_rust_run_real_bwrap_pass_fail_missing_and_isolation() {
+        let (_pub_key, priv_key, pub_line) = generate_ed25519_keypair();
+        let (_vk, key_id) = parse_openssh_public_key(&pub_line).expect("parse pubkey");
+        let allowed = vec![SignerIdentity {
+            principal: "ci-rust@oath.dev".to_string(),
+            role: "verifier".to_string(),
+            public_key: pub_line,
+            key_id: key_id.clone(),
+            namespaces: Vec::new(),
+            valid_after: None,
+            valid_before: None,
+            revoked: false,
+        }];
+
+        // 1. Clean two-member --workspace + --doc + isolation probes (network denied, /workspace RO, /root absent).
+        let (pass_repo, pass_oid) = make_rust_workspace_repo(true, true);
+        let pass_res = attest_rust_run(&RustAttestRequest {
+            repo_dir: pass_repo.path().to_path_buf(),
+            base_commit: pass_oid.clone(),
+            candidate_commit: pass_oid.clone(),
+            project_id: "example/rust-ws".into(),
+            run_id: "rust-bwrap-pass-1".into(),
+            profile: "rust-core".into(),
+            purpose: "contract".into(),
+            group: "grp-rust".into(),
+            trust_domain: "ci-tier2".into(),
+            salt: "salt-rust-pass".into(),
+            signer_key_id: key_id.clone(),
+            signer_priv_key: priv_key.clone(),
+            runner: RustSandboxRunnerKind::CargoTest(CargoTestScope {
+                workspace: true,
+                all_targets: true,
+                include_doctests: true,
+                offline: true,
+                ..Default::default()
+            }),
+            cargo_bin: None,
+            ro_cargo_home: None,
+            expected_cases: vec![
+                "member_a::tests::member_a_ok".into(),
+                "member_a::tests::network_denied_in_bwrap".into(),
+                "member_a::tests::workspace_read_only_in_bwrap".into(),
+                "member_a::tests::root_absent_in_bwrap".into(),
+                "member_b::tests::member_b_case".into(),
+            ],
+            claim_mappings: BTreeMap::new(),
+            limits: default_resource_limits(),
+            timeout: Duration::from_secs(120),
+            now: None,
+        })
+        .expect("attest_rust_run clean pass");
+        assert_eq!(
+            pass_res.outcome.domain_verdict,
+            DomainVerdict::Pass,
+            "reason={} stdout:\n{}\nstderr:\n{}",
+            pass_res.reason_code,
+            String::from_utf8_lossy(&pass_res.run_result.raw_stdout),
+            String::from_utf8_lossy(&pass_res.run_result.raw_stderr),
+        );
+        assert_eq!(pass_res.outcome.actual_isolation_tier, IsolationTier::Tier2);
+        assert!(pass_res.outcome.actual_isolation_props.verified_tier2());
+        assert!(pass_res.outcome.actual_isolation_props.network_denied);
+        assert!(pass_res.outcome.execution_error.is_explicit_null());
+        assert_eq!(pass_res.reason_code, REASON_OK);
+        let (stmt, _) =
+            verify_envelope(&pass_res.envelope, SSHSIG_NAMESPACE_VERIFIER, &allowed, &["verifier"])
+                .expect("verify rust DSSE envelope");
+        assert_eq!(
+            stmt.subject[0].digest.get("sha256").map(String::as_str),
+            Some(pass_res.outcome.manifest_digest.as_str())
+        );
+        let doc_count = pass_res
+            .run_result
+            .observed_cases
+            .iter()
+            .filter(|c| c.id.starts_with("doctest::") && c.status == CaseOutcomeStatus::Pass)
+            .count();
+        assert_eq!(doc_count, 2, "expected 2 doctest:: cases in bwrap");
+
+        // 2. Omitted workspace member (default-members only while sibling is in expected_cases) -> required_case_missing!
+        let miss_res = attest_rust_run(&RustAttestRequest {
+            repo_dir: pass_repo.path().to_path_buf(),
+            base_commit: pass_oid.clone(),
+            candidate_commit: pass_oid,
+            project_id: "example/rust-ws".into(),
+            run_id: "rust-bwrap-miss-1".into(),
+            profile: "rust-core".into(),
+            purpose: "contract".into(),
+            group: "grp-rust".into(),
+            trust_domain: "ci-tier2".into(),
+            salt: "salt-rust-miss".into(),
+            signer_key_id: key_id.clone(),
+            signer_priv_key: priv_key.clone(),
+            runner: RustSandboxRunnerKind::CargoTest(CargoTestScope {
+                workspace: false,
+                offline: true,
+                ..Default::default()
+            }),
+            cargo_bin: None,
+            ro_cargo_home: None,
+            expected_cases: vec![
+                "member_a::tests::member_a_ok".into(),
+                "member_b::tests::member_b_case".into(),
+            ],
+            claim_mappings: BTreeMap::new(),
+            limits: default_resource_limits(),
+            timeout: Duration::from_secs(120),
+            now: None,
+        })
+        .expect("attest_rust_run omitted member");
+        assert_eq!(miss_res.outcome.domain_verdict, DomainVerdict::Fail);
+        assert_eq!(miss_res.reason_code, REASON_REQUIRED_CASE_MISSING);
+        assert_eq!(
+            miss_res.missing_cases,
+            vec!["member_b::tests::member_b_case".to_string()]
+        );
+        assert!(miss_res.outcome.execution_error.is_explicit_null());
+
+        // 3. Broken member -> domain failure with exact failing case ID!
+        let (fail_repo, fail_oid) = make_rust_workspace_repo(false, false);
+        let fail_res = attest_rust_run(&RustAttestRequest {
+            repo_dir: fail_repo.path().to_path_buf(),
+            base_commit: fail_oid.clone(),
+            candidate_commit: fail_oid,
+            project_id: "example/rust-ws".into(),
+            run_id: "rust-bwrap-fail-1".into(),
+            profile: "rust-core".into(),
+            purpose: "contract".into(),
+            group: "grp-rust".into(),
+            trust_domain: "ci-tier2".into(),
+            salt: "salt-rust-fail".into(),
+            signer_key_id: key_id,
+            signer_priv_key: priv_key,
+            runner: RustSandboxRunnerKind::CargoTest(CargoTestScope {
+                workspace: true,
+                offline: true,
+                ..Default::default()
+            }),
+            cargo_bin: None,
+            ro_cargo_home: None,
+            expected_cases: vec![
+                "member_a::tests::member_a_ok".into(),
+                "member_b::tests::member_b_case".into(),
+            ],
+            claim_mappings: BTreeMap::new(),
+            limits: default_resource_limits(),
+            timeout: Duration::from_secs(120),
+            now: None,
+        })
+        .expect("attest_rust_run broken member");
+        assert_eq!(fail_res.outcome.domain_verdict, DomainVerdict::Fail);
+        assert_eq!(fail_res.reason_code, REASON_REQUIRED_CASE_FAILED);
+        assert!(
+            fail_res
+                .run_result
+                .observed_cases
+                .iter()
+                .any(|c| c.id == "member_b::tests::member_b_case" && c.status == CaseOutcomeStatus::Fail)
         );
     }
 }

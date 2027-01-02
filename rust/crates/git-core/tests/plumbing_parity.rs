@@ -3,16 +3,25 @@
 
 use git_core::{
     canonical_collision_key, is_escaping_rel_path, is_escaping_rel_path_bytes,
-    is_escaping_symlink_target, is_lfs_pointer, is_path_within_root, is_valid_git_ref_name,
-    meets_min_git_version, parse_git_major_minor, run_hardened_git, validate_symlink_tree,
-    DiffBackendPolicy, GitError, GitSession, Oid, PathBlobLookup, MAX_SYMLINK_HOPS,
+    is_escaping_symlink_target, is_path_within_root, is_valid_git_ref_name, run_hardened_git,
+    validate_symlink_tree, MAX_SYMLINK_HOPS,
+};
+#[cfg(feature = "gitoxide")]
+use git_core::{
+    is_lfs_pointer, meets_min_git_version, parse_git_major_minor, DiffBackendPolicy, GitError,
+    GitSession, Oid, PathBlobLookup,
 };
 use std::collections::BTreeMap;
+#[cfg(feature = "gitoxide")]
 use std::fs;
+#[cfg(feature = "gitoxide")]
 use std::io::Write;
+#[cfg(feature = "gitoxide")]
 use std::os::unix::fs::{symlink, PermissionsExt};
 use std::path::Path;
-use std::process::{Command, Stdio};
+use std::process::Command;
+#[cfg(feature = "gitoxide")]
+use std::process::Stdio;
 use tempfile::TempDir;
 
 fn run_git(dir: &Path, args: &[&str]) -> String {
@@ -37,6 +46,7 @@ fn run_git(dir: &Path, args: &[&str]) -> String {
     String::from_utf8_lossy(&out.stdout).trim().to_string()
 }
 
+#[cfg(feature = "gitoxide")]
 fn run_git_stdin(dir: &Path, stdin: &[u8], args: &[&str]) -> String {
     let mut child = Command::new("git")
         .arg("-C")
@@ -67,6 +77,7 @@ fn init_repo(dir: &Path) {
     run_git(dir, &["config", "commit.gpgsign", "false"]);
 }
 
+#[cfg(feature = "gitoxide")]
 fn write_file(dir: &Path, rel: &str, content: &str, mode: u32) {
     let full = dir.join(rel);
     if let Some(parent) = full.parent() {
@@ -76,6 +87,7 @@ fn write_file(dir: &Path, rel: &str, content: &str, mode: u32) {
     fs::set_permissions(&full, fs::Permissions::from_mode(mode)).unwrap();
 }
 
+#[cfg(feature = "gitoxide")]
 #[test]
 fn new_and_hardened_env_ignores_hostile_repo_config() {
     assert!(GitSession::open("").is_err());
@@ -117,6 +129,7 @@ fn new_and_hardened_env_ignores_hostile_repo_config() {
     assert_eq!(report.entries[0].new_path, b"b.txt");
 }
 
+#[cfg(feature = "gitoxide")]
 #[test]
 fn version_rev_parse_tree_parents_ancestor() {
     let tmp = TempDir::new().unwrap();
@@ -183,6 +196,7 @@ fn version_rev_parse_tree_parents_ancestor() {
     assert!(!sess.is_ancestor(m, c1).unwrap());
 }
 
+#[cfg(feature = "gitoxide")]
 #[test]
 fn read_blob_at_tree_and_rejects_symlink_p116() {
     let tmp = TempDir::new().unwrap();
@@ -227,6 +241,7 @@ fn read_blob_at_tree_and_rejects_symlink_p116() {
     ));
 }
 
+#[cfg(feature = "gitoxide")]
 #[test]
 fn diff_tree_parity() {
     let tmp = TempDir::new().unwrap();
@@ -300,6 +315,7 @@ fn diff_tree_parity() {
     assert_eq!(tc.symlink_target, b"keep.txt");
 }
 
+#[cfg(feature = "gitoxide")]
 #[test]
 fn materialize_isolated_checkout_and_rejections() {
     let tmp = TempDir::new().unwrap();
@@ -389,6 +405,7 @@ fn materialize_isolated_checkout_and_rejections() {
     ));
 }
 
+#[cfg(feature = "gitoxide")]
 #[test]
 fn chained_symlink_escape_and_cycle_rejected_p008() {
     let tmp = TempDir::new().unwrap();
@@ -463,6 +480,7 @@ fn chained_symlink_escape_and_cycle_rejected_p008() {
     );
 }
 
+#[cfg(feature = "gitoxide")]
 #[test]
 fn materialize_rejects_submodule_and_lfs_p125() {
     let tmp = TempDir::new().unwrap();
@@ -510,6 +528,7 @@ fn materialize_rejects_submodule_and_lfs_p125() {
     ));
 }
 
+#[cfg(feature = "gitoxide")]
 #[test]
 fn trailing_dot_space_collision_dir_collision_and_invalid_utf8_p201() {
     let tmp = TempDir::new().unwrap();
@@ -596,6 +615,7 @@ fn trailing_dot_space_collision_dir_collision_and_invalid_utf8_p201() {
     ));
 }
 
+#[cfg(all(feature = "gitoxide", feature = "plumbing-write"))]
 #[test]
 fn conditional_update_ref_parity() {
     let tmp = TempDir::new().unwrap();
@@ -648,6 +668,7 @@ fn conditional_update_ref_parity() {
     assert_eq!(sess.resolve_rev_cli(r).unwrap(), c2);
 }
 
+#[cfg(feature = "gitoxide")]
 #[test]
 fn probe_capabilities_parity() {
     let tmp = TempDir::new().unwrap();

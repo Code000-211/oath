@@ -20,13 +20,14 @@ use oath_core::{
     PolicyResolutionMode, RunSpec, SubjectKind, REASON_BASELINE_UNAVAILABLE, REASON_BUILD_FAILED,
     REASON_CACHE_ISOLATION_VIOLATION, REASON_ESCAPING_SYMLINK_OR_COLLISION,
     REASON_INCOMPLETE_EXECUTION, REASON_INFRA_FAULT, REASON_INVALID_SIGNATURE_OR_SCHEMA, REASON_OK,
-    REASON_POLICY_VIOLATION, REASON_REQUIRED_CASE_FAILED, REASON_REQUIRED_CASE_SKIPPED,
-    REASON_SPEC_UNAPPROVED_EDIT, REASON_ZERO_TEST_SUITE,
+    REASON_POLICY_VIOLATION, REASON_REQUIRED_CASE_FAILED, REASON_REQUIRED_CASE_MISSING,
+    REASON_REQUIRED_CASE_SKIPPED, REASON_SPEC_UNAPPROVED_EDIT, REASON_ZERO_TEST_SUITE,
 };
 use oath_evidence::decode_strict_json;
-use oath_runner::adapter::cargotest::Adapter as CargoTestAdapter;
+use oath_runner::adapter::cargotest::{Adapter as CargoTestAdapter, CargoTestScope};
 use oath_runner::adapter::gotest::Adapter as GoTestAdapter;
 use oath_runner::adapter::is_case_platform_exempt;
+use oath_runner::adapter::nextest::{Adapter as NextestAdapter, NextestRunConfig};
 use oath_runner::cache::validate_cache_config;
 use oath_runner::supervisor::Supervisor;
 use serde::{Deserialize, Serialize};
@@ -127,6 +128,10 @@ pub fn cmd_check<W1: Write, W2: Write, R: Read>(
         .bool_flag("quiet", false)
         .bool_flag("no-cache", false)
         .bool_flag("classify-only", false)
+        .bool_flag("workspace", false)
+        .bool_flag("doc", false)
+        .string_flag("nextest-bin", "")
+        .string_flag("nextest-sha256", "")
         .string_flag("repo", ".")
         .string_flag("base", "")
         .string_flag("candidate", "")
@@ -149,10 +154,28 @@ pub fn cmd_check<W1: Write, W2: Write, R: Read>(
     let quiet = flags.get_bool("quiet");
     let no_cache = flags.get_bool("no-cache");
     let classify_only = flags.get_bool("classify-only");
+    let rust_workspace = flags.get_bool("workspace");
+    let rust_doc = flags.get_bool("doc");
+    let nextest_bin = flags.get_string("nextest-bin");
+    let nextest_sha256 = flags.get_string("nextest-sha256");
     let repo_dir = flags.get_string("repo");
     let base_rev = flags.get_string("base");
     let cand_rev = flags.get_string("candidate");
     let spec_src = flags.get_string("spec");
+
+    if !nextest_sha256.is_empty() && nextest_bin.is_empty() {
+        return emit_check_error(
+            json_out,
+            quiet,
+            stdout,
+            stderr,
+            GateStatus::PolicyViolation,
+            REASON_INVALID_SIGNATURE_OR_SCHEMA,
+            "",
+            "",
+            "--nextest-sha256 requires --nextest-bin",
+        );
+    }
     let diff_backend = match flags.get_string("diff-backend") {
         "auto" => DiffBackendPolicy::Auto,
         "reference" => DiffBackendPolicy::ReferenceOnly,
@@ -555,13 +578,56 @@ pub fn cmd_check<W1: Write, W2: Write, R: Read>(
             pre_declared_platforms: BTreeMap::new(),
             claim_mappings: BTreeMap::new(),
         };
-        log_diag(
-            stderr,
-            quiet,
-            "running advisory local check (mode=A, tier=1, runner=cargo-test)",
-        );
-        let adapter = CargoTestAdapter::new();
-        match adapter.run_cargo_test(&spec, packages) {
+        let runner_res = if !nextest_bin.is_empty() {
+            log_diag(
+                stderr,
+                quiet,
+                "running advisory local check (mode=A, tier=1, runner=cargo-nextest)",
+            );
+            let nx_cfg = NextestRunConfig {
+                binary_path: PathBuf::from(nextest_bin),
+                expected_sha256: if nextest_sha256.is_empty() {
+                    None
+                } else {
+                    Some(nextest_sha256.to_string())
+                },
+                workspace: rust_workspace,
+                packages: if rust_workspace {
+                    Vec::new()
+                } else {
+                    packages.to_vec()
+                },
+                include_doctests: rust_doc,
+                locked: run_dir.join("Cargo.lock").is_file(),
+                ..Default::default()
+            };
+            NextestAdapter::new().run_nextest(&spec, &nx_cfg)
+        } else if rust_workspace || rust_doc {
+            log_diag(
+                stderr,
+                quiet,
+                "running advisory local check (mode=A, tier=1, runner=cargo-test-scoped)",
+            );
+            let scope = CargoTestScope {
+                workspace: rust_workspace,
+                packages: if rust_workspace {
+                    Vec::new()
+                } else {
+                    packages.to_vec()
+                },
+                include_doctests: rust_doc,
+                ..Default::default()
+            };
+            CargoTestAdapter::new().run_cargo_test_scoped(&spec, &scope)
+        } else {
+            log_diag(
+                stderr,
+                quiet,
+                "running advisory local check (mode=A, tier=1, runner=cargo-test)",
+            );
+            CargoTestAdapter::new().run_cargo_test(&spec, packages)
+        };
+        match runner_res {
             Ok(res) => {
                 apply_run_result(
                     Some(&res),
@@ -578,7 +644,7 @@ pub fn cmd_check<W1: Write, W2: Write, R: Read>(
                 log_diag(
                     stderr,
                     quiet,
-                    &format!("local cargo test execution error: {err}"),
+                    &format!("local rust test execution error: {err}"),
                 );
                 apply_run_result(
                     None,
@@ -592,7 +658,12 @@ pub fn cmd_check<W1: Write, W2: Write, R: Read>(
                 );
             }
         }
-        if run_pkgs.is_empty() {
+        if rust_workspace {
+            full_scope = true;
+            if run_pkgs.is_empty() {
+                run_pkgs.push("--workspace".to_string());
+            }
+        } else if run_pkgs.is_empty() {
             run_pkgs.push(".".to_string());
         }
     }
@@ -676,7 +747,19 @@ fn apply_run_result(
                         _ => {}
                     }
                 }
-                if res.observed_cases.is_empty() {
+                if res.execution_error.value.as_deref() == Some(REASON_REQUIRED_CASE_MISSING) {
+                    test_reason = REASON_REQUIRED_CASE_MISSING;
+                    findings.push(DiagnosticFinding {
+                        reason_code: REASON_REQUIRED_CASE_MISSING.to_string(),
+                        case_id: String::new(),
+                        path: String::new(),
+                        retryable: false,
+                        counterexample: String::new(),
+                    });
+                }
+                if res.observed_cases.is_empty()
+                    && res.execution_error.value.as_deref() != Some(REASON_REQUIRED_CASE_MISSING)
+                {
                     test_reason = REASON_ZERO_TEST_SUITE;
                     findings.push(DiagnosticFinding {
                         reason_code: REASON_ZERO_TEST_SUITE.to_string(),

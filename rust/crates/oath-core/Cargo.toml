@@ -7,7 +7,7 @@ description = "Pure-Rust Oath types, manifests, RFC 8785 JCS, policy evaluation,
 [dependencies]
 base64.workspace = true
 chrono.workspace = true
-git-core = { path = "../git-core" }
+git-core = { path = "../git-core", default-features = false, features = ["gitoxide"] }
 hex.workspace = true
 regex.workspace = true
 ryu.workspace = true

@@ -1,6 +1,9 @@
+#[cfg(feature = "gitoxide")]
 use crate::error::GitError;
+#[cfg(feature = "gitoxide")]
 use crate::objects::BoundedBlobCache;
 use crate::oid::Oid;
+#[cfg(feature = "gitoxide")]
 use crate::session::GitSession;
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -41,6 +44,7 @@ pub struct WalkedTree {
     pub stats: WalkStats,
 }
 
+#[cfg(feature = "gitoxide")]
 impl GitSession {
     /// Walk an entire tree recursively using Gitoxide only (zero subprocesses, zero worktree reads).
     ///

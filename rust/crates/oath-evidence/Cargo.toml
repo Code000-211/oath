@@ -4,13 +4,17 @@ version.workspace = true
 edition.workspace = true
 description = "Strict RFC 8785 JCS, OpenSSH SSHSIG, DSSE v1 / in-toto v1 signing & verification, and audit storage for Oath"
 
+[features]
+default = []
+signing = ["dep:rand", "ed25519-dalek/rand_core", "ed25519-dalek/pkcs8", "ed25519-dalek/pem"]
+
 [dependencies]
 base64.workspace = true
 chrono.workspace = true
 ed25519-dalek.workspace = true
 hex.workspace = true
 oath-core = { path = "../oath-core" }
-rand.workspace = true
+rand = { workspace = true, optional = true }
 regex.workspace = true
 serde.workspace = true
 serde_json.workspace = true

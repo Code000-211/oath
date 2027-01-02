@@ -7,11 +7,11 @@ description = "Multi-language test adapters, independent supervisor, scheduler, 
 [dependencies]
 base64.workspace = true
 chrono.workspace = true
-git-core = { path = "../git-core" }
+git-core = { path = "../git-core", default-features = false, features = ["gitoxide"] }
 hex.workspace = true
 libc.workspace = true
 oath-core = { path = "../oath-core" }
-oath-evidence = { path = "../oath-evidence" }
+oath-evidence = { path = "../oath-evidence", default-features = false }
 quick-xml.workspace = true
 regex.workspace = true
 serde.workspace = true
@@ -19,3 +19,6 @@ serde_json.workspace = true
 sha2.workspace = true
 tempfile.workspace = true
 thiserror.workspace = true
+
+[dev-dependencies]
+oath-evidence = { path = "../oath-evidence", features = ["signing"] }

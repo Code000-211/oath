@@ -1,7 +1,31 @@
+use crate::diff::{DiffBackendPolicy, DiffReport};
 use crate::error::GitError;
-use crate::oid::{is_valid_hex_oid, HashKind, Oid};
+use crate::objects::{PathBlobLookup, SnapshotPair};
+#[cfg(feature = "gitoxide")]
+use crate::oid::is_valid_hex_oid;
+use crate::oid::{HashKind, Oid};
+use crate::walk::WalkedTree;
+#[cfg(feature = "gitoxide")]
 use std::fs;
-use std::path::{Path, PathBuf};
+#[cfg(feature = "gitoxide")]
+use std::path::Path;
+use std::path::PathBuf;
+
+/// Read-only interface over immutable Git commits, trees, blobs, and controlled diffs.
+///
+/// Implemented by [`GitSession`] when the `gitoxide` feature is enabled.
+pub trait GitObjectReader {
+    fn hash_kind(&self) -> HashKind;
+    fn open_snapshot(&self, base_hex: &str, candidate_hex: &str) -> Result<SnapshotPair, GitError>;
+    fn walk_tree(&self, tree_oid: Oid) -> Result<WalkedTree, GitError>;
+    fn read_blob_at_tree(&self, tree_oid: Oid, rel_path: &str) -> Result<PathBlobLookup, GitError>;
+    fn diff_trees(
+        &self,
+        base_tree: Oid,
+        cand_tree: Oid,
+        policy: DiffBackendPolicy,
+    ) -> Result<DiffReport, GitError>;
+}
 
 /// Resource limits applied to every object read and tree traversal.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -46,6 +70,7 @@ pub struct RepoIdentity {
 /// Opening with `gix::open::Options::isolated()` ignores user/system/environment Git config
 /// and disables replacement objects (`core.useReplaceRefs=false`). It explicitly rejects
 /// shallow repositories, object alternates, and partial-clone promisor repositories.
+#[cfg(feature = "gitoxide")]
 pub struct GitSession {
     pub(crate) repo: gix::Repository,
     identity: RepoIdentity,
@@ -53,6 +78,7 @@ pub struct GitSession {
     repo_root_input: PathBuf,
 }
 
+#[cfg(feature = "gitoxide")]
 impl GitSession {
     /// Open a controller-selected repository with default safety limits.
     pub fn open(path: impl AsRef<Path>) -> Result<Self, GitError> {
@@ -262,6 +288,35 @@ impl GitSession {
     }
 }
 
+#[cfg(feature = "gitoxide")]
+impl GitObjectReader for GitSession {
+    fn hash_kind(&self) -> HashKind {
+        GitSession::hash_kind(self)
+    }
+
+    fn open_snapshot(&self, base_hex: &str, candidate_hex: &str) -> Result<SnapshotPair, GitError> {
+        GitSession::open_snapshot(self, base_hex, candidate_hex)
+    }
+
+    fn walk_tree(&self, tree_oid: Oid) -> Result<WalkedTree, GitError> {
+        GitSession::walk_tree(self, tree_oid)
+    }
+
+    fn read_blob_at_tree(&self, tree_oid: Oid, rel_path: &str) -> Result<PathBlobLookup, GitError> {
+        GitSession::read_blob_at_tree(self, tree_oid, rel_path)
+    }
+
+    fn diff_trees(
+        &self,
+        base_tree: Oid,
+        cand_tree: Oid,
+        policy: DiffBackendPolicy,
+    ) -> Result<DiffReport, GitError> {
+        GitSession::diff_trees(self, base_tree, cand_tree, policy)
+    }
+}
+
+#[cfg(feature = "gitoxide")]
 fn parse_simple_ancestry(rev: &str) -> (&str, usize) {
     if let Some((base, n_str)) = rev.rsplit_once('~')
         && !base.is_empty()

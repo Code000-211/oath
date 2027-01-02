@@ -7,12 +7,17 @@
 //! - `conditional_update_ref` (`git update-ref --stdin -z` with explicit zero-OID create)
 //! - `probe_capabilities` (Phase 0 / R49 honest B1 probe)
 
+#[cfg(all(feature = "gitoxide", feature = "plumbing-write"))]
 use crate::collisions::is_valid_git_ref_name;
 use crate::error::GitError;
+#[cfg(feature = "gitoxide")]
 use crate::oid::Oid;
+#[cfg(feature = "gitoxide")]
 use crate::session::GitSession;
 use serde::{Deserialize, Serialize};
-use std::collections::{HashSet, VecDeque};
+use std::collections::HashSet;
+#[cfg(feature = "gitoxide")]
+use std::collections::VecDeque;
 use std::env;
 use std::ffi::OsStr;
 use std::fs;
@@ -244,6 +249,7 @@ pub(crate) fn look_path_in_clean_path(file: &str, clean_path: &str) -> Result<Pa
     )))
 }
 
+#[cfg(all(feature = "gitoxide", feature = "plumbing-write"))]
 fn validate_update_ref_name(ref_name: &str) -> Result<(), GitError> {
     if ref_name.is_empty() || !ref_name.starts_with("refs/") {
         return Err(GitError::InvalidRefName(format!(
@@ -258,6 +264,7 @@ fn validate_update_ref_name(ref_name: &str) -> Result<(), GitError> {
     Ok(())
 }
 
+#[cfg(feature = "gitoxide")]
 impl GitSession {
     /// Returns the Git binary version string (with `"git version "` prefix stripped).
     pub fn git_version(&self) -> Result<String, GitError> {
@@ -342,6 +349,7 @@ impl GitSession {
     /// would skip checking the old value!).
     ///
     /// Maps ref-lock, expected-OID mismatch, and already-exists errors to [`GitError::RefStale`].
+    #[cfg(feature = "plumbing-write")]
     pub fn conditional_update_ref(
         &self,
         ref_name: &str,

@@ -3,7 +3,7 @@ use serde::{Deserialize, Serialize};
 use std::fmt;
 
 /// Supported Git object hash formats.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum HashKind {
     Sha1,
@@ -11,11 +11,19 @@ pub enum HashKind {
 }
 
 impl HashKind {
+    #[cfg(feature = "gitoxide")]
     pub fn from_gix(kind: gix::hash::Kind) -> Self {
         match kind {
             gix::hash::Kind::Sha1 => HashKind::Sha1,
             gix::hash::Kind::Sha256 => HashKind::Sha256,
             _ => HashKind::Sha1,
+        }
+    }
+
+    pub fn byte_len(self) -> usize {
+        match self {
+            HashKind::Sha1 => 20,
+            HashKind::Sha256 => 32,
         }
     }
 
@@ -36,31 +44,50 @@ impl HashKind {
 
 /// Validated Git object identifier (SHA-1 or SHA-256).
 #[derive(Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
-pub struct Oid(gix::ObjectId);
+pub struct Oid {
+    kind: HashKind,
+    /// Raw digest bytes; for SHA-1 only the first 20 bytes are used and the tail is zeroed.
+    bytes: [u8; 32],
+}
 
 impl Oid {
+    #[cfg(feature = "gitoxide")]
     pub fn from_gix(id: gix::ObjectId) -> Self {
-        Self(id)
+        let kind = HashKind::from_gix(id.kind());
+        let slice = id.as_bytes();
+        let mut bytes = [0u8; 32];
+        bytes[..slice.len()].copy_from_slice(slice);
+        Self { kind, bytes }
     }
 
+    #[cfg(feature = "gitoxide")]
     pub fn as_gix(&self) -> gix::ObjectId {
-        self.0
+        gix::ObjectId::from_bytes_or_panic(&self.bytes[..self.kind.byte_len()])
     }
 
     pub fn hash_kind(&self) -> HashKind {
-        HashKind::from_gix(self.0.kind())
+        self.kind
     }
 
     pub fn from_hex(s: &str) -> Result<Self, GitError> {
-        if !is_valid_hex_oid(s) {
+        let kind = match s.len() {
+            40 => HashKind::Sha1,
+            64 => HashKind::Sha256,
+            _ => {
+                return Err(GitError::InvalidOid(format!(
+                    "expected 40- or 64-character hex OID, got {s:?}"
+                )));
+            }
+        };
+        if !s.bytes().all(|b| b.is_ascii_hexdigit()) {
             return Err(GitError::InvalidOid(format!(
                 "expected 40- or 64-character hex OID, got {s:?}"
             )));
         }
-        let lower = s.to_ascii_lowercase();
-        let parsed = gix::ObjectId::from_hex(lower.as_bytes())
+        let mut bytes = [0u8; 32];
+        hex::decode_to_slice(s, &mut bytes[..kind.byte_len()])
             .map_err(|e| GitError::InvalidOid(format!("{s:?}: {e}")))?;
-        Ok(Self(parsed))
+        Ok(Self { kind, bytes })
     }
 
     pub fn from_hex_for_kind(s: &str, expected: HashKind) -> Result<Self, GitError> {
@@ -76,11 +103,13 @@ impl Oid {
     }
 
     pub fn to_hex_string(&self) -> String {
-        self.0.to_hex().to_string()
+        hex::encode(&self.bytes[..self.kind.byte_len()])
     }
 
     pub fn is_zero(&self) -> bool {
-        self.0.is_null()
+        self.bytes[..self.kind.byte_len()]
+            .iter()
+            .all(|&b| b == 0)
     }
 }
 

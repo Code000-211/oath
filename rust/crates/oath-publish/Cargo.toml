@@ -7,10 +7,10 @@ description = "Write-once admission receipt binding, atomic push, GitHub/Forgejo
 [dependencies]
 base64.workspace = true
 chrono.workspace = true
-git-core = { path = "../git-core" }
+git-core = { path = "../git-core", features = ["gitoxide", "plumbing-write"] }
 hex.workspace = true
 oath-core = { path = "../oath-core" }
-oath-evidence = { path = "../oath-evidence" }
+oath-evidence = { path = "../oath-evidence", default-features = false }
 oath-gate = { path = "../oath-gate" }
 serde.workspace = true
 serde_json.workspace = true
@@ -18,3 +18,6 @@ sha2.workspace = true
 tempfile.workspace = true
 thiserror.workspace = true
 ureq.workspace = true
+
+[dev-dependencies]
+oath-evidence = { path = "../oath-evidence", features = ["signing"] }

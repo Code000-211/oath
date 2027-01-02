@@ -20,7 +20,7 @@ license = "MIT OR Apache-2.0"
 [workspace.dependencies]
 base64 = "0.22"
 chrono = { version = "0.4", features = ["serde"] }
-ed25519-dalek = { version = "2", features = ["rand_core", "pkcs8", "pem"] }
+ed25519-dalek = { version = "2" }
 gix = { version = "=0.91.0", default-features = false, features = ["sha1", "sha256"] }
 hex = "0.4"
 libc = "0.2"

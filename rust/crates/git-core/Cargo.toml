@@ -4,8 +4,13 @@ version.workspace = true
 edition.workspace = true
 description = "Read-only Git object, tree, and controlled diff backend for Oath using Gitoxide"
 
+[features]
+default = ["gitoxide", "plumbing-write"]
+gitoxide = ["dep:gix"]
+plumbing-write = []
+
 [dependencies]
-gix.workspace = true
+gix = { workspace = true, optional = true }
 hex.workspace = true
 serde.workspace = true
 thiserror.workspace = true

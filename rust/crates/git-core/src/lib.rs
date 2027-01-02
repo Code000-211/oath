@@ -19,16 +19,49 @@ pub use collisions::{
 pub use diff::{DiffBackendPolicy, DiffBackendUsed, DiffProvenance, DiffReport, RawDiffEntry};
 pub use error::GitError;
 pub use materialize::{is_lfs_pointer, is_path_within_root};
-pub use objects::{BoundedBlobCache, CommitSnapshot, PathBlobLookup, SnapshotPair};
+#[cfg(feature = "gitoxide")]
+pub use objects::BoundedBlobCache;
+pub use objects::{CommitSnapshot, PathBlobLookup, SnapshotPair};
 pub use oid::{is_valid_hex_oid, HashKind, Oid};
 pub use ops::{
     meets_min_git_version, parse_git_major_minor, run_hardened_git, GitProbeResult,
     HardenedGitOutput, MIN_GIT_MAJOR, MIN_GIT_MINOR,
 };
-pub use session::{validate_rev_arg, GitSession, RepoIdentity, RepoLimits};
+#[cfg(feature = "gitoxide")]
+pub use session::GitSession;
+pub use session::{validate_rev_arg, GitObjectReader, RepoIdentity, RepoLimits};
 pub use walk::{RawTreeEntry, WalkStats, WalkedTree};
 
 #[cfg(test)]
+mod pure_tests {
+    use super::*;
+
+    #[test]
+    fn raw_oid_and_reader_trait_work_without_gitoxide() {
+        let sha1_hex = "0123456789abcdef0123456789abcdef01234567";
+        let sha256_hex = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+        let o1 = Oid::from_hex(&sha1_hex.to_ascii_uppercase()).unwrap();
+        assert_eq!(o1.hash_kind(), HashKind::Sha1);
+        assert_eq!(o1.to_hex_string(), sha1_hex);
+        assert!(!o1.is_zero());
+
+        let z1 = Oid::from_hex(HashKind::Sha1.zero_hex()).unwrap();
+        assert!(z1.is_zero());
+
+        let o2 = Oid::from_hex_for_kind(sha256_hex, HashKind::Sha256).unwrap();
+        assert_eq!(o2.hash_kind(), HashKind::Sha256);
+        assert_eq!(o2.to_hex_string(), sha256_hex);
+        assert!(Oid::from_hex_for_kind(sha1_hex, HashKind::Sha256).is_err());
+
+        assert!(meets_min_git_version("2.38.0"));
+        assert!(!meets_min_git_version("2.37.9"));
+
+        // Ensure GitObjectReader is usable as a trait bound/object.
+        fn _assert_object_safe(_: &dyn GitObjectReader) {}
+    }
+}
+
+#[cfg(all(test, feature = "gitoxide"))]
 mod tests {
     use super::*;
     use std::fs;

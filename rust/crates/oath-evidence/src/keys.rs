@@ -3,20 +3,30 @@
 
 use base64::engine::general_purpose::STANDARD as BASE64_STD;
 use base64::Engine;
+#[cfg(feature = "signing")]
 use ed25519_dalek::pkcs8::DecodePrivateKey;
-use ed25519_dalek::{SigningKey, VerifyingKey, PUBLIC_KEY_LENGTH, SECRET_KEY_LENGTH};
+#[cfg(feature = "signing")]
+use ed25519_dalek::{SigningKey, SECRET_KEY_LENGTH};
+use ed25519_dalek::{VerifyingKey, PUBLIC_KEY_LENGTH};
 use oath_core::{
     GateStatus, OathError, SignerIdentity, REASON_INVALID_SIGNATURE_OR_SCHEMA,
 };
+#[cfg(feature = "signing")]
 use rand::rngs::OsRng;
 use sha2::{Digest, Sha256};
+#[cfg(feature = "signing")]
 use std::fs::{self, OpenOptions};
+#[cfg(feature = "signing")]
 use std::io::Read;
+#[cfg(feature = "signing")]
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+#[cfg(feature = "signing")]
 use std::path::Path;
 
 pub const SSH_KEY_TYPE_ED25519: &str = "ssh-ed25519";
+#[cfg(feature = "signing")]
 const MAX_PRIVATE_KEY_FILE_BYTES: u64 = 64 * 1024;
+#[cfg(feature = "signing")]
 const ED25519_KEYPAIR_LEN: usize = SECRET_KEY_LENGTH + PUBLIC_KEY_LENGTH;
 
 #[cfg(any(target_os = "linux", target_os = "android"))]
@@ -41,6 +51,7 @@ pub(crate) const O_NOFOLLOW: i32 = 0x0100;
 pub(crate) const O_NOFOLLOW: i32 = 0;
 
 /// Generates a fresh Ed25519 keypair and its canonical OpenSSH `ssh-ed25519` public key line.
+#[cfg(feature = "signing")]
 pub fn generate_ed25519_keypair() -> (VerifyingKey, SigningKey, String) {
     let signing = SigningKey::generate(&mut OsRng);
     let verifying = signing.verifying_key();
@@ -170,6 +181,7 @@ pub fn parse_ssh_public_key_blob(blob: &[u8]) -> Result<VerifyingKey, OathError>
 /// owner-only permissions (`mode & 0o077 == 0`, P2-01).
 ///
 /// Supports PKCS#8 PEM, 32-byte seed hex (64 chars), and 64-byte Go-style keypair hex (128 chars).
+#[cfg(feature = "signing")]
 pub fn load_ed25519_private_key(path: impl AsRef<Path>) -> Result<SigningKey, OathError> {
     let path = path.as_ref();
     let raw_str = path.to_str().unwrap_or("");
@@ -519,6 +531,7 @@ pub(crate) fn decode_single_pem_block(input: &[u8]) -> Result<(String, Vec<u8>),
 }
 
 /// Encodes a DER/binary blob as PEM with 64-char base64 lines (byte-identical to Go `encoding/pem`).
+#[cfg(feature = "signing")]
 pub(crate) fn encode_pem_block(label: &str, data: &[u8]) -> Vec<u8> {
     let b64 = BASE64_STD.encode(data);
     let mut out = String::with_capacity(b64.len() + 64 + label.len() * 2);

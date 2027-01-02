@@ -1,3 +1,5 @@
+#![cfg(feature = "signing")]
+
 //! Bidirectional Go <-> Rust cryptographic & wire interoperability test.
 //!
 //! Copies the unmodified Go `pkg/oath` and `internal/receipt` packages into a

@@ -1,13 +1,16 @@
 //! OpenSSH `PROTOCOL.sshsig` (version 1, `ssh-ed25519`, SHA-512) signing,
 //! verification, and strict `allowed_signers` parsing matching `internal/receipt/sshsig.go`.
 
+#[cfg(feature = "signing")]
+use crate::keys::{encode_pem_block, encode_ssh_public_key_blob, write_ssh_uint32};
 use crate::keys::{
-    constant_time_eq, decode_single_pem_block, encode_pem_block, encode_ssh_public_key_blob,
-    parse_openssh_public_key, parse_ssh_public_key_blob, write_ssh_string, write_ssh_uint32,
-    SshReader, SSH_KEY_TYPE_ED25519,
+    constant_time_eq, decode_single_pem_block, parse_openssh_public_key, parse_ssh_public_key_blob,
+    write_ssh_string, SshReader, SSH_KEY_TYPE_ED25519,
 };
 use chrono::{DateTime, NaiveDate, NaiveDateTime, Utc};
-use ed25519_dalek::{Signature, Signer, SigningKey, VerifyingKey, SIGNATURE_LENGTH};
+#[cfg(feature = "signing")]
+use ed25519_dalek::{Signer, SigningKey};
+use ed25519_dalek::{Signature, VerifyingKey, SIGNATURE_LENGTH};
 use oath_core::{GateStatus, OathError, SignerIdentity, REASON_INVALID_SIGNATURE_OR_SCHEMA};
 use sha2::{Digest, Sha256, Sha512};
 
@@ -17,6 +20,7 @@ const SSHSIG_PEM_TYPE: &str = "SSH SIGNATURE";
 
 /// Signs `msg` with `priv_key` under `namespace` using OpenSSH `PROTOCOL.sshsig`
 /// wire format (version 1, `ssh-ed25519`, `sha512`) and returns PEM-armored bytes.
+#[cfg(feature = "signing")]
 pub fn sign_sshsig(
     priv_key: &SigningKey,
     namespace: &str,

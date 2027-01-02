@@ -2,15 +2,25 @@
 //! per-signer namespace/validity enforcement, and quorum verification matching
 //! `internal/receipt/dsse.go`.
 
-use crate::keys::{key_id_for_verifying_key, parse_openssh_public_key};
-use crate::sshsig::{sign_sshsig, verify_sshsig};
+#[cfg(feature = "signing")]
+use crate::keys::key_id_for_verifying_key;
+use crate::keys::parse_openssh_public_key;
+#[cfg(feature = "signing")]
+use crate::sshsig::sign_sshsig;
+use crate::sshsig::verify_sshsig;
 use base64::engine::general_purpose::STANDARD as BASE64_STD;
 use base64::Engine;
 use chrono::{DateTime, Utc};
-use ed25519_dalek::{SigningKey, VerifyingKey};
-use oath_core::jcs::{canonicalize_json, validate_strict_json_no_case_collisions};
+#[cfg(feature = "signing")]
+use ed25519_dalek::SigningKey;
+use ed25519_dalek::VerifyingKey;
+#[cfg(feature = "signing")]
+use oath_core::jcs::canonicalize_json;
+use oath_core::jcs::validate_strict_json_no_case_collisions;
+#[cfg(feature = "signing")]
+use oath_core::DSSESignature;
 use oath_core::{
-    DSSEEnvelope, DSSESignature, GateStatus, InTotoStatement, OathError, SignerIdentity,
+    DSSEEnvelope, GateStatus, InTotoStatement, OathError, SignerIdentity,
     DSSE_PAYLOAD_TYPE_IN_TOTO, IN_TOTO_STATEMENT_TYPE_V1, PREDICATE_TYPE_ADMISSION,
     PREDICATE_TYPE_GATE_EVALUATION, PREDICATE_TYPE_PROVENANCE, PREDICATE_TYPE_SPEC_CHANGE,
     PREDICATE_TYPE_VERIFIER_OUTCOME, PREDICATE_TYPE_WAIVER, REASON_INVALID_SIGNATURE_OR_SCHEMA,
@@ -70,6 +80,7 @@ pub fn dsse_pae(payload_type: &str, payload: &[u8]) -> Vec<u8> {
 /// Canonicalizes `stmt` per RFC 8785 (rejecting duplicate keys), validates the
 /// in-toto v1 header/subject/predicateType/namespace binding, and signs the DSSE PAE
 /// using OpenSSH SSHSIG with `namespace`.
+#[cfg(feature = "signing")]
 pub fn sign_statement(
     stmt: &InTotoStatement,
     namespace: &str,
@@ -115,6 +126,7 @@ pub fn sign_statement(
 
 /// Appends an additional Ed25519 SSHSIG signature over an existing DSSE envelope's
 /// payload (used for multi-signer cryptographic quorums).
+#[cfg(feature = "signing")]
 pub fn add_statement_signature(
     env: &mut DSSEEnvelope,
     namespace: &str,

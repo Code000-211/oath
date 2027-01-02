@@ -1,7 +1,11 @@
+#[cfg(feature = "gitoxide")]
 use crate::error::GitError;
 use crate::oid::Oid;
+#[cfg(feature = "gitoxide")]
 use crate::session::{GitSession, RepoLimits};
+#[cfg(feature = "gitoxide")]
 use std::collections::HashMap;
+#[cfg(feature = "gitoxide")]
 use std::sync::Arc;
 
 /// Immutable commit identity and its root tree OID.
@@ -39,6 +43,7 @@ pub enum PathBlobLookup {
 }
 
 /// Request-scoped deduplicating blob reader enforcing strict memory and decode limits.
+#[cfg(feature = "gitoxide")]
 pub struct BoundedBlobCache<'a> {
     session: &'a GitSession,
     limits: RepoLimits,
@@ -47,6 +52,7 @@ pub struct BoundedBlobCache<'a> {
     retained_bytes: u64,
 }
 
+#[cfg(feature = "gitoxide")]
 impl<'a> BoundedBlobCache<'a> {
     pub fn new(session: &'a GitSession) -> Self {
         Self {
@@ -146,6 +152,7 @@ impl<'a> BoundedBlobCache<'a> {
     }
 }
 
+#[cfg(feature = "gitoxide")]
 impl GitSession {
     /// Resolve a full commit OID strictly to an immutable `CommitSnapshot`.
     /// Requires the target object to exist and be a Git commit object (`find_commit`).

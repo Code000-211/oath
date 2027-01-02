@@ -4,12 +4,16 @@
 
 use crate::diff::RawDiffEntry;
 use crate::error::GitError;
+#[cfg(feature = "gitoxide")]
 use crate::oid::{is_valid_hex_oid, Oid};
+#[cfg(feature = "gitoxide")]
 use crate::ops::run_hardened_git;
+#[cfg(feature = "gitoxide")]
 use crate::session::GitSession;
 
 /// Executes the hardened Git reference `diff-tree` command over two tree OIDs
 /// and resolves any new symlink targets directly through Gitoxide.
+#[cfg(feature = "gitoxide")]
 pub fn diff_trees_reference(
     session: &GitSession,
     base_tree: Oid,

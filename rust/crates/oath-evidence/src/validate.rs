@@ -1,22 +1,32 @@
 //! Strict schema, semantic, cryptographic, and waiver validation matching
 //! `internal/receipt/validate.go` and `cmd/oath/helpers.go` (admission envelope helpers).
 
-use crate::dsse::{decode_strict_json, is_lower_hex64, sign_statement, verify_envelope};
+use crate::dsse::{decode_strict_json, is_lower_hex64, verify_envelope};
+#[cfg(feature = "signing")]
+use crate::dsse::sign_statement;
 use chrono::{DateTime, Datelike, Timelike, Utc};
+#[cfg(feature = "signing")]
 use ed25519_dalek::SigningKey;
-use oath_core::jcs::{canonicalize_json, sha256_hex};
+#[cfg(feature = "signing")]
+use oath_core::jcs::canonicalize_json;
+use oath_core::jcs::sha256_hex;
+#[cfg(feature = "signing")]
+use oath_core::{InTotoStatement, InTotoSubject, IN_TOTO_STATEMENT_TYPE_V1};
 use oath_core::{
     is_allowlisted_reason_code, AdmissionReceipt, DSSEEnvelope, DomainVerdict, GateEvaluation,
-    GateStatus, InTotoStatement, InTotoSubject, OathError, Policy, SignerIdentity, SubjectKind,
-    VerifierOutcome, Waiver, IN_TOTO_STATEMENT_TYPE_V1, PREDICATE_TYPE_ADMISSION,
-    REASON_BASELINE_UNAVAILABLE, REASON_HARD_FLOOR_VIOLATION, REASON_INVALID_SIGNATURE_OR_SCHEMA,
-    REASON_MISSING_EXECUTION_ERROR_FIELD, REASON_OBSERVABLE_INPUTS_MISMATCH, REASON_SALT_MISMATCH,
-    REASON_SPEC_MISMATCH, REASON_SUBJECT_KIND_MISMATCH, REASON_WAIVER_EXPIRED,
-    REASON_WAIVER_INVALID, SCHEMA_VERSION_ADMISSION, SCHEMA_VERSION_GATE_EVALUATION,
-    SCHEMA_VERSION_VERIFIER_OUTCOME, SCHEMA_VERSION_WAIVER, SSHSIG_NAMESPACE_ADMISSION,
+    GateStatus, OathError, Policy, SignerIdentity, SubjectKind, VerifierOutcome, Waiver,
+    PREDICATE_TYPE_ADMISSION, REASON_BASELINE_UNAVAILABLE, REASON_HARD_FLOOR_VIOLATION,
+    REASON_INVALID_SIGNATURE_OR_SCHEMA, REASON_MISSING_EXECUTION_ERROR_FIELD,
+    REASON_OBSERVABLE_INPUTS_MISMATCH, REASON_SALT_MISMATCH, REASON_SPEC_MISMATCH,
+    REASON_SUBJECT_KIND_MISMATCH, REASON_WAIVER_EXPIRED, REASON_WAIVER_INVALID,
+    SCHEMA_VERSION_ADMISSION, SCHEMA_VERSION_GATE_EVALUATION, SCHEMA_VERSION_VERIFIER_OUTCOME,
+    SCHEMA_VERSION_WAIVER, SSHSIG_NAMESPACE_ADMISSION,
 };
+#[cfg(feature = "signing")]
 use serde_json::value::RawValue;
-use std::collections::{BTreeMap, HashMap, HashSet};
+#[cfg(feature = "signing")]
+use std::collections::BTreeMap;
+use std::collections::{HashMap, HashSet};
 
 /// Strict human role allowlist for waiver signers (P0-12).
 pub const ALLOWED_WAIVER_ROLES: &[&str] = &["maintainer", "publisher", "owner", "security"];
@@ -807,6 +817,7 @@ pub fn validate_waiver_crypto_context(
 
 /// Wraps `rec` in an `in-toto` v1 statement and signs a DSSE envelope under
 /// `SSHSIG_NAMESPACE_ADMISSION` (P0-11, matches `cmd/oath/helpers.go`).
+#[cfg(feature = "signing")]
 pub fn sign_admission_receipt_envelope(
     rec: &AdmissionReceipt,
     key_id: &str,

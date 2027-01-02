@@ -15,11 +15,11 @@ path = "src/bin/oath_bench.rs"
 [dependencies]
 base64.workspace = true
 chrono.workspace = true
-ed25519-dalek.workspace = true
-git-core = { path = "../git-core" }
+ed25519-dalek = { workspace = true, features = ["rand_core", "pkcs8", "pem"] }
+git-core = { path = "../git-core", features = ["gitoxide", "plumbing-write"] }
 hex.workspace = true
 oath-core = { path = "../oath-core" }
-oath-evidence = { path = "../oath-evidence" }
+oath-evidence = { path = "../oath-evidence", features = ["signing"] }
 oath-gate = { path = "../oath-gate" }
 oath-publish = { path = "../oath-publish" }
 oath-runner = { path = "../oath-runner" }
